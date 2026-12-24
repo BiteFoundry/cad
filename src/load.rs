@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+use std::path::PathBuf;
 
 use acadrust::entities::mtext_format::parse_mtext;
 use acadrust::entities::{
@@ -29,8 +32,35 @@ const DEFAULT_LINEWEIGHT_MM: f32 = 0.25;
 
 /// Load a DWG or DXF file into an unindexed [`Drawing`] (`spatial::index_drawing` builds bottom-up
 /// block bounding boxes, `FlatBvh` indices, and circular-block cycle diagnostics).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawing> {
     let doc = read_document(path)?;
+    Ok(translate_document(
+        doc,
+        path.to_path_buf(),
+        input_unit_override,
+    ))
+}
+
+/// [`load_raw`] for the `bytes` of a drawing named `file_name`, whose extension tells DWG from DXF.
+pub fn load_raw_bytes(
+    file_name: &str,
+    bytes: &[u8],
+    input_unit_override: Option<Unit>,
+) -> Result<Drawing> {
+    let doc = read_document_bytes(file_name, bytes)?;
+    Ok(translate_document(
+        doc,
+        PathBuf::from(file_name),
+        input_unit_override,
+    ))
+}
+
+fn translate_document(
+    doc: CadDocument,
+    source_path: PathBuf,
+    input_unit_override: Option<Unit>,
+) -> Drawing {
     let (unit, unit_assumed) = match input_unit_override {
         Some(unit) => (unit, false),
         None => match Unit::from_insunits(doc.header.insertion_units) {
@@ -38,7 +68,7 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
             None => (Unit::Millimeters, true),
         },
     };
-    let mut drawing = Drawing::empty(path.to_path_buf(), unit, unit_assumed);
+    let mut drawing = Drawing::empty(source_path, unit, unit_assumed);
     drawing.version = SmolStr::new(format!("{:?}", doc.version));
     drawing.code_page = SmolStr::new(&doc.header.code_page);
     drawing.layers = doc
@@ -145,16 +175,43 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
         );
     }
     drawing.attrs = attrs;
-    Ok(drawing)
+    drawing
 }
 
 /// Load a DWG or DXF file and build all spatial indices (`load_raw` + `spatial::index_drawing`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_drawing(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawing> {
     let mut drawing = load_raw(path, input_unit_override)?;
     crate::spatial::index_drawing(&mut drawing);
     Ok(drawing)
 }
 
+/// [`load_drawing`] for the `bytes` of a drawing named `file_name`.
+pub fn load_drawing_bytes(
+    file_name: &str,
+    bytes: &[u8],
+    input_unit_override: Option<Unit>,
+) -> Result<Drawing> {
+    let mut drawing = load_raw_bytes(file_name, bytes, input_unit_override)?;
+    crate::spatial::index_drawing(&mut drawing);
+    Ok(drawing)
+}
+
+fn read_document_bytes(file_name: &str, bytes: &[u8]) -> Result<CadDocument> {
+    let (_, ext) = file_name.rsplit_once('.').unwrap_or_default();
+    let doc = match ext.to_ascii_lowercase().as_str() {
+        "dwg" => DwgReader::from_stream_with_options(
+            Cursor::new(bytes),
+            DwgReadOptions::default().without_roundtrip_data(),
+        )
+        .read(),
+        "dxf" => DxfReader::from_reader(Cursor::new(bytes.to_vec())).and_then(|r| r.read()),
+        _ => bail!("cannot read {file_name}: expected a .dwg or .dxf file"),
+    };
+    doc.map_err(|cause| anyhow!("cannot read {file_name}: {cause}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_document(path: &Path) -> Result<CadDocument> {
     let ext = path
         .extension()

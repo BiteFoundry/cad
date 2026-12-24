@@ -5,9 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-use anyhow::{Context, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use anyhow::Result;
 use bitefoundry_xlsx::{
     AxisEdit, BorderEdge, BorderLineStyle, CalcDiff, CellCoord, CellRange, EditOptions, EditValue,
     PaneEdit, PatchField, SheetEdit, StyleColor, StylePatch, XlsxEdit, XlsxWorkbook,
@@ -923,6 +926,7 @@ fn changes_table(changes: &[TextChange]) -> Table {
 /// Write a styled `.xlsx` workbook via `bitefoundry-xlsx v0.20.3` 3-phase batching.
 /// Produces 3 sheets (`Summary`, `Blocks`, `Layers_Length_Area`) or 4 sheets (`Summary_Delta`)
 /// when `delta` is `Some`. An existing `dst` is replaced only if it is a readable workbook.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_takeoff_xlsx(
     report: &TakeoffReport,
     delta: Option<&TakeoffDiff>,
@@ -932,6 +936,7 @@ pub fn write_takeoff_xlsx(
 }
 
 /// [`write_takeoff_xlsx`] with `delta`, plus a `Changes` sheet listing text and dimension `changes`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_diff_xlsx(
     report: &TakeoffReport,
     delta: &TakeoffDiff,
@@ -941,6 +946,21 @@ pub fn write_diff_xlsx(
     write_workbook(report, Some(delta), Some(changes), dst)
 }
 
+/// [`write_takeoff_xlsx`] as the bytes of the workbook.
+pub fn takeoff_xlsx_bytes(report: &TakeoffReport, delta: Option<&TakeoffDiff>) -> Result<Vec<u8>> {
+    workbook_bytes(report, delta, None)
+}
+
+/// [`write_diff_xlsx`] as the bytes of the workbook.
+pub fn diff_xlsx_bytes(
+    report: &TakeoffReport,
+    delta: &TakeoffDiff,
+    changes: &[TextChange],
+) -> Result<Vec<u8>> {
+    workbook_bytes(report, Some(delta), Some(changes))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn write_workbook(
     report: &TakeoffReport,
     delta: Option<&TakeoffDiff>,
@@ -958,7 +978,29 @@ fn write_workbook(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
+    let (workbook, styling) = build_workbook(report, delta, changes)?;
+    workbook
+        .apply_edits_save(dst, &styling, EditOptions::default())
+        .with_context(|| format!("cannot save {}", dst.display()))?;
+    Ok(())
+}
 
+fn workbook_bytes(
+    report: &TakeoffReport,
+    delta: Option<&TakeoffDiff>,
+    changes: Option<&[TextChange]>,
+) -> Result<Vec<u8>> {
+    let (workbook, styling) = build_workbook(report, delta, changes)?;
+    let (bytes, _) = workbook.apply_edits_bytes(&styling, EditOptions::default())?;
+    Ok(bytes)
+}
+
+/// The workbook with its sheets and values, and the styling edits that finish it.
+fn build_workbook(
+    report: &TakeoffReport,
+    delta: Option<&TakeoffDiff>,
+    changes: Option<&[TextChange]>,
+) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)> {
     let mut tables = vec![
         summary_table(report),
         blocks_table(report),
@@ -1007,10 +1049,7 @@ fn write_workbook(
     let mut workbook = XlsxWorkbook::create_blank()?;
     workbook.apply_in_memory(&structure, &CalcDiff::default(), opts)?;
     workbook.apply_in_memory(&values, &CalcDiff::default(), opts)?;
-    workbook
-        .apply_edits_save(dst, &styling, opts)
-        .with_context(|| format!("cannot save {}", dst.display()))?;
-    Ok(())
+    Ok((workbook, styling))
 }
 
 fn add_sheet(name: &str, sheet_id: u32) -> XlsxEdit {

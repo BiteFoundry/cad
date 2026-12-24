@@ -744,6 +744,7 @@ fn export(call: &Call) -> McpResult<Value> {
     let cover = ReportOptions {
         title,
         inspector: call.args.optional_str("inspector")?,
+        ..ReportOptions::default()
     };
     let default_size = PngOptions::default();
     let image = call.png_options(default_size.width, default_size.height)?;

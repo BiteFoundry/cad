@@ -8,18 +8,15 @@ description = "Pure-Rust 2D CAD diff, quantity takeoff, field markup, viewer, an
 [lints.rust]
 unsafe_code = "forbid"
 
+[workspace]
+members = [".", "crates/cad-wasm"]
+default-members = ["."]
+
 [dependencies]
-acadrust = { version = "=0.6.9", default-features = false, features = ["parallel"] }
 anyhow = "1.0"
-axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.3", default-features = false }
-bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6" }
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6", default-features = false, features = ["cli", "desktop"] }
-bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6", features = ["mcp"] }
 bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.3", default-features = false }
-clap = { version = "4.6", features = ["derive"] }
-cosmic-text = "0.19"
 foldhash = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
@@ -27,8 +24,22 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 smol_str = { version = "0.3", features = ["serde"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+acadrust = { version = "=0.6.9", default-features = false, features = ["parallel"] }
+axum = { version = "0.8", features = ["multipart"] }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6" }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6", default-features = false, features = ["cli", "desktop"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6", features = ["mcp"] }
+clap = { version = "4.6", features = ["derive"] }
+cosmic-text = "0.19"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+acadrust = { version = "=0.6.9", default-features = false }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "wasm-web"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 
 [profile.dev.package.tiny-skia]
 opt-level = 3
@@ -56,3 +67,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

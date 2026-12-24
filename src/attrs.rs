@@ -1,9 +1,12 @@
 //! Block attributes of a drawing or a whole folder, one table and one `.xlsx` sheet per block name.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-use anyhow::{Context, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use anyhow::Result;
 use bitefoundry_xlsx::{
     AxisEdit, BorderEdge, BorderLineStyle, CalcDiff, CellCoord, CellRange, EditOptions, EditValue,
     PaneEdit, PatchField, SheetEdit, StyleColor, StylePatch, XlsxEdit, XlsxWorkbook,
@@ -11,8 +14,11 @@ use bitefoundry_xlsx::{
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::batch::{FileError, collect_cad_files, display_name, map_cad_files};
-use crate::model::{AttrInstance, Drawing, Unit};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::batch::{collect_cad_files, display_name, map_cad_files};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::Unit;
+use crate::model::{AttrInstance, Drawing, FileError};
 
 /// One `INSERT` with attributes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +52,7 @@ pub struct AttrsReport {
 
 /// Collect the block attributes of the drawing at `path`, or of every drawing below it. Files are
 /// named relative to a folder `path`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn extract_attrs(path: &Path, input_unit: Option<Unit>) -> Result<AttrsReport> {
     let files = collect_cad_files(path)?;
     let base = path.is_dir().then_some(path);
@@ -126,6 +133,7 @@ const COLUMNS: [(&str, f64); 7] = [
 const TAG_WIDTH: f64 = 24.0;
 
 /// Write one sheet per block. An existing `dst` is replaced only if it is a readable workbook.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_attrs_xlsx(report: &AttrsReport, dst: &Path) -> Result<()> {
     if dst.exists() {
         XlsxWorkbook::open(dst).with_context(|| {
@@ -138,7 +146,22 @@ pub fn write_attrs_xlsx(report: &AttrsReport, dst: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
+    let (workbook, styling) = attrs_workbook(report)?;
+    workbook
+        .apply_edits_save(dst, &styling, EditOptions::default())
+        .with_context(|| format!("cannot save {}", dst.display()))?;
+    Ok(())
+}
 
+/// [`write_attrs_xlsx`] as the bytes of the workbook.
+pub fn attrs_xlsx_bytes(report: &AttrsReport) -> Result<Vec<u8>> {
+    let (workbook, styling) = attrs_workbook(report)?;
+    let (bytes, _) = workbook.apply_edits_bytes(&styling, EditOptions::default())?;
+    Ok(bytes)
+}
+
+/// The workbook with its sheets and values, and the styling edits that finish it.
+fn attrs_workbook(report: &AttrsReport) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)> {
     let no_attributes = [BlockAttrSheet {
         block_name: SmolStr::new_static("Attributes"),
         tags: Vec::new(),
@@ -173,10 +196,7 @@ pub fn write_attrs_xlsx(report: &AttrsReport, dst: &Path) -> Result<()> {
     let mut workbook = XlsxWorkbook::create_blank()?;
     workbook.apply_in_memory(&structure, &CalcDiff::default(), opts)?;
     workbook.apply_in_memory(&values, &CalcDiff::default(), opts)?;
-    workbook
-        .apply_edits_save(dst, &styling, opts)
-        .with_context(|| format!("cannot save {}", dst.display()))?;
-    Ok(())
+    Ok((workbook, styling))
 }
 
 fn push_values(sheet_id: u32, sheet: &BlockAttrSheet, edits: &mut Vec<XlsxEdit>) {

@@ -21,36 +21,33 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
-use bitefoundry_runtime::{PathScope, hex_encode, sanitize_filename};
+use bitefoundry_runtime::{PathScope, hex_encode};
 use bitefoundry_serve::{ApiError, HardenedServeConfig, ServeOptions};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use smol_str::SmolStr;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::attrs::{
-    AttrsReport, attrs_from_drawing, drawing_attr_rows, group_attr_rows, write_attrs_xlsx,
+    AttrsReport, attrs_from_drawing, attrs_xlsx_bytes, drawing_attr_rows, group_attr_rows,
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
-use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use crate::load::load_drawing;
 use crate::markup::{
     MarkupFile, OwnershipError, SaveCondition, SaveError, load_markup, photos_dir_for,
     resolve_photo_path, save_markup, store_field_photo,
 };
-use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, Unit};
-use crate::pdf::{PdfOptions, write_diff_pdf, write_drawing_pdf};
-use crate::render::{ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv};
-use crate::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
-use crate::spatial::{Aabb, Affine2d, Point, walk_viewport};
-use crate::takeoff::{
-    TakeoffDiff, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff, write_diff_xlsx,
-    write_takeoff_xlsx,
+use crate::mcp;
+use crate::model::Unit;
+use crate::report::ReportOptions;
+use crate::spatial::{Aabb, Point};
+use crate::workspace::{
+    ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
+    export_tab_bytes, file_name, folder_upload_name, is_cad_name, pick_entity, sanitize_name,
+    viewport_cadv,
 };
-use crate::{geom, mcp};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
@@ -224,13 +221,7 @@ struct TabEntry {
     path: PathBuf,
     /// The older revision of a Diff tab.
     old_path: Option<PathBuf>,
-    /// Sent by the browser, so `path` lies in the session directory.
-    uploaded: bool,
-    drawing: Drawing,
-    diff: Option<DiffReport>,
-    takeoff: TakeoffReport,
-    takeoff_delta: Option<TakeoffDiff>,
-    info: Value,
+    core: TabCore,
 }
 
 struct FolderEntry {
@@ -339,7 +330,7 @@ impl Workspace {
     fn attrs(&self, scope: Scope, tab: Option<&str>) -> Api<AttrsReport> {
         if scope == Scope::Tab {
             let tab = self.tab(tab)?;
-            return Ok(attrs_from_drawing(&file_name(&tab.path), &tab.drawing));
+            return Ok(attrs_from_drawing(&tab.core.file_name, &tab.core.drawing));
         }
         let folder = self.read().folder.clone();
         Ok(folder.map_or_else(
@@ -351,7 +342,7 @@ impl Workspace {
     /// Keep an uploaded drawing at `<session>/<content hash>/<name>`: two revisions with one name
     /// stay apart, and the same file sent again finds its markup.
     fn store_upload(&self, (sent_as, bytes): &Sent) -> Api<PathBuf> {
-        let name = sanitize_filename(sent_as, "drawing");
+        let name = sanitize_name(sent_as, "drawing");
         if !is_cad_name(&name) {
             let message = format!("{name} is not a .dwg or .dxf drawing");
             return Err(ApiError::bad_request(message));
@@ -386,14 +377,7 @@ impl Workspace {
             let Some(name) = folder_upload_name(raw) else {
                 continue;
             };
-            // A second file with the same name is kept beside the first, as `plan_2.dwg`.
-            let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
-            let mut unique = name.clone();
-            let mut n = 2;
-            while !used.insert(unique.clone()) {
-                unique = format!("{stem}_{n}.{extension}");
-                n += 1;
-            }
+            let unique = dedup_folder_name(&name, &mut used);
             let subdir = format!("folder-{seq}/{:04}", entries.len());
             let base = unique.rsplit('/').next().unwrap_or(&unique);
             let stored = self.session_tmp.store(&subdir, base, bytes);
@@ -416,7 +400,7 @@ impl WorkspaceState {
         self.next_id += 1;
         let id = format!("t{}", self.next_id);
         tab.id.clone_from(&id);
-        tab.info["tab_id"] = json!(id);
+        tab.core.info["tab_id"] = json!(id);
         self.tabs.insert(index, Arc::new(tab));
         id
     }
@@ -425,13 +409,6 @@ impl WorkspaceState {
     fn plain_tab(&self, path: &Path) -> Option<&Arc<TabEntry>> {
         let is_plain = |tab: &&Arc<TabEntry>| tab.path == path && tab.old_path.is_none();
         self.tabs.iter().find(is_plain)
-    }
-}
-
-impl TabEntry {
-    /// The Diff report when `mode` asks for it and one is loaded.
-    fn diff_for(&self, mode: Mode) -> Option<&DiffReport> {
-        self.diff.as_ref().filter(|_| mode == Mode::Diff)
     }
 }
 
@@ -454,34 +431,11 @@ fn load_tab(
     };
     let drawing = load(path)?;
     let old = old_path.map(load).transpose()?;
-    let options = TakeoffOptions::default();
-    let mut takeoff = compute_takeoff(&drawing, options);
-    let mut diff = old
-        .as_ref()
-        .map(|old| diff_drawings(old, &drawing, DiffOptions::default()));
-    let mut takeoff_delta = old
-        .as_ref()
-        .map(|old| diff_takeoff(&compute_takeoff(old, options), &takeoff));
-    if uploaded {
-        takeoff.file = file_name(path);
-        if let (Some(diff), Some(delta), Some(old_path)) = (&mut diff, &mut takeoff_delta, old_path)
-        {
-            (diff.old_file, diff.new_file) = (file_name(old_path), file_name(path));
-            (delta.old_file, delta.new_file) = (file_name(old_path), file_name(path));
-        }
-    }
-    let mut info = info_json(&drawing, &takeoff, old.as_ref().zip(diff.as_ref()));
-    info["uploaded"] = json!(uploaded);
     Ok(TabEntry {
         id: String::new(),
         path: path.to_path_buf(),
         old_path: old_path.map(Path::to_path_buf),
-        uploaded,
-        drawing,
-        diff,
-        takeoff,
-        takeoff_delta,
-        info,
+        core: build_tab_core(drawing, old, uploaded),
     })
 }
 
@@ -534,32 +488,14 @@ fn load_folder(
     }
 }
 
-fn is_cad_name(name: &str) -> bool {
-    let extension = Path::new(name).extension();
-    extension.is_some_and(|e| e.eq_ignore_ascii_case("dwg") || e.eq_ignore_ascii_case("dxf"))
-}
-
-/// The name, with `/` separators, of a drawing uploaded as the path `raw` below its folder, or
-/// `None` for a file that is not a drawing. The path may come from Windows or from Unix; `.`,
-/// `..`, and a drive prefix are dropped, so the name stays below the folder.
-fn folder_upload_name(raw: &str) -> Option<String> {
-    let parts = raw.split(['/', '\\']).enumerate();
-    let kept = parts.filter(|(i, part)| {
-        let is_drive = *i == 0 && part.contains(':');
-        !(part.is_empty() || *part == "." || *part == ".." || is_drive)
-    });
-    let parts: Vec<String> = kept.map(|(_, part)| sanitize_filename(part, "_")).collect();
-    is_cad_name(parts.last()?).then(|| parts.join("/"))
-}
-
 fn workspace_json(state: &WorkspaceState) -> Value {
     let tab = |tab: &Arc<TabEntry>| {
         json!({
             "id": tab.id,
-            "file": file_name(&tab.path),
-            "old_file": tab.old_path.as_deref().map(file_name),
-            "diff_mode": tab.diff.is_some(),
-            "uploaded": tab.uploaded,
+            "file": tab.core.file_name,
+            "old_file": tab.core.old_file_name,
+            "diff_mode": tab.core.diff.is_some(),
+            "uploaded": tab.core.uploaded,
         })
     };
     let folder = |folder: &Arc<FolderState>| {
@@ -573,60 +509,6 @@ fn workspace_json(state: &WorkspaceState) -> Value {
         "tabs": state.tabs.iter().map(tab).collect::<Vec<_>>(),
         "folder": state.folder.as_ref().map(folder),
     })
-}
-
-/// `layers` and `diff_layers` are in the `layer_id` order of normal and Diff `CADV` payloads.
-fn info_json(
-    drawing: &Drawing,
-    takeoff: &TakeoffReport,
-    diff: Option<(&Drawing, &DiffReport)>,
-) -> Value {
-    let layer_row = |name: &SmolStr, def: Option<&LayerDef>| {
-        let color = def.map_or(crate::model::Rgba::WHITE, |l| l.color);
-        json!({
-            "name": name,
-            "color": format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b),
-            "visible": def.is_none_or(LayerDef::is_visible),
-        })
-    };
-    let layers = drawing
-        .layers
-        .iter()
-        .map(|(name, def)| layer_row(name, Some(def)));
-    let world_bbox = diff.map_or(drawing.world_bbox, |(_, report)| report.world_bbox);
-    let mut info = json!({
-        "file": file_name(&drawing.source_path),
-        "diff_mode": diff.is_some(),
-        "old_file": diff.map(|(old, _)| file_name(&old.source_path)),
-        "unit": drawing.unit.short_name(),
-        "unit_to_m": drawing.unit.to_meters(),
-        "unit_assumed": drawing.unit_assumed,
-        "world_bbox": world_bbox.map(bbox_json),
-        "layers": layers.collect::<Vec<_>>(),
-        "takeoff": takeoff,
-    });
-    if let Some((old, report)) = diff {
-        let layers = report.by_layer.keys().map(|name| {
-            layer_row(
-                name,
-                drawing.layers.get(name).or_else(|| old.layers.get(name)),
-            )
-        });
-        info["diff_layers"] = layers.collect();
-        info["diff_summary"] = json!(report.summary);
-        info["clusters"] = json!(report.clusters);
-        info["text_changes"] = json!(report.text_changes);
-    }
-    info
-}
-
-fn file_name(path: &Path) -> String {
-    let name = path.file_name().unwrap_or_default();
-    name.to_string_lossy().into_owned()
-}
-
-fn bbox_json(b: Aabb) -> Value {
-    json!({ "min_x": b.min_x, "min_y": b.min_y, "max_x": b.max_x, "max_y": b.max_y })
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────────
@@ -646,30 +528,6 @@ fn internal(e: anyhow::Error) -> ApiError {
 
 fn bad_request(e: anyhow::Error) -> ApiError {
     ApiError::bad_request(format!("{e:#}"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Mode {
-    #[default]
-    Normal,
-    Diff,
-}
-
-/// What is shown, shared by `/api/viewport` and `/api/pick`.
-#[derive(Debug, Deserialize)]
-struct Visibility {
-    /// Comma-separated names (a comma is not allowed in CAD layer names).
-    layers: Option<String>,
-    #[serde(default)]
-    mode: Mode,
-}
-
-impl Visibility {
-    fn layer_set(&self) -> Option<HashSet<String>> {
-        let layers = self.layers.as_ref()?;
-        Some(layers.split(',').map(str::to_string).collect())
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -703,14 +561,6 @@ fn finite_view(view: Aabb) -> Api<Aabb> {
 #[derive(Debug, Deserialize)]
 struct TabParam {
     tab: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Scope {
-    #[default]
-    Tab,
-    Folder,
 }
 
 async fn get_workspace(State(ws): State<Arc<Workspace>>) -> Json<Value> {
@@ -811,7 +661,7 @@ async fn post_swap(
     let input_unit = ws.input_unit;
     let swapped = blocking(move || {
         let (new, old) = (old_path, &original.path);
-        load_tab(&new, Some(old), original.uploaded, input_unit).map_err(bad_request)
+        load_tab(&new, Some(old), original.core.uploaded, input_unit).map_err(bad_request)
     })
     .await?;
     let mut state = ws.write();
@@ -871,7 +721,7 @@ async fn get_info(
     State(ws): State<Arc<Workspace>>,
     Query(TabParam { tab }): Query<TabParam>,
 ) -> Api<Json<Value>> {
-    Ok(Json(ws.tab(tab.as_deref())?.info.clone()))
+    Ok(Json(ws.tab(tab.as_deref())?.core.info.clone()))
 }
 
 async fn get_viewport(
@@ -881,25 +731,15 @@ async fn get_viewport(
     Query(shown): Query<Visibility>,
 ) -> Api<Response> {
     let tab = ws.tab(tab.as_deref())?;
-    let query = ViewportQuery {
-        view: finite_view(Aabb::new(
-            params.min_x,
-            params.min_y,
-            params.max_x,
-            params.max_y,
-        ))?,
-        px_w: params.px_w,
-        px_h: params.px_h,
-        visible_layers: shown.layer_set(),
-        overscan: OVERSCAN,
-    };
-    let bytes = blocking(move || {
-        Ok(match tab.diff_for(shown.mode) {
-            Some(report) => pack_diff_viewport_cadv(report, &query),
-            None => pack_drawing_viewport_cadv(&tab.drawing, &query),
-        })
-    })
-    .await?;
+    let view = finite_view(Aabb::new(
+        params.min_x,
+        params.min_y,
+        params.max_x,
+        params.max_y,
+    ))?;
+    let (px_w, px_h) = (params.px_w, params.px_h);
+    let pack = move || Ok(viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN));
+    let bytes = blocking(pack).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
 
@@ -912,91 +752,9 @@ async fn get_pick(
     let tab = ws.tab(tab.as_deref())?;
     let at = Point::new(params.x, params.y);
     let near = finite_view(Aabb::from_point(at).expand(params.tol))?;
-    let hit = blocking(move || Ok(pick(&tab, at, params.tol, near, &shown))).await?;
+    let pick = move || Ok(pick_entity(&tab.core, at, params.tol, near, &shown));
+    let hit = blocking(pick).await?;
     Ok(Json(json!({ "hit": hit })))
-}
-
-struct Hit<'a> {
-    distance: f64,
-    handle: u64,
-    kind: &'a EntityKind,
-    xform: Affine2d,
-    layer: SmolStr,
-    bbox: Aabb,
-    status: Option<DiffStatus>,
-}
-
-/// Nearest leaf within `tol` that `/api/viewport` shows for the same `shown`; equally near ones
-/// resolve to the one drawn last. `spatial::pick_nearest` always skips layers that are off in the
-/// file, but the viewport shows those once the user switches them on.
-fn pick(tab: &TabEntry, at: Point, tol: f64, near: Aabb, shown: &Visibility) -> Option<Value> {
-    let layers = shown.layer_set();
-    let is_shown = |style: &EffectiveStyle| match &layers {
-        Some(layers) => layers.contains(style.layer.as_str()),
-        None => style.visible,
-    };
-    let mut hits: Vec<Hit> = Vec::new();
-    if let Some(report) = tab.diff_for(shown.mode) {
-        for item in &report.items {
-            let is_old_drawn = matches!(item.status, DiffStatus::Removed | DiffStatus::Modified);
-            let old = item.old.as_ref().filter(|_| is_old_drawn);
-            for leaf in old.into_iter().chain(&item.new) {
-                if leaf.world_bbox.intersects(near) && is_shown(&leaf.style) {
-                    hits.push(Hit {
-                        distance: geom::point_to_entity_distance(at, &leaf.kind, leaf.xform),
-                        handle: leaf.key.handle,
-                        kind: &leaf.kind,
-                        xform: leaf.xform,
-                        layer: leaf.style.layer.clone(),
-                        bbox: leaf.world_bbox,
-                        status: Some(item.status),
-                    });
-                }
-            }
-        }
-    } else {
-        walk_viewport(&tab.drawing, near, 0.0, &mut |leaf| {
-            if is_shown(&leaf.style) {
-                hits.push(Hit {
-                    distance: geom::point_to_entity_distance(at, &leaf.entity.kind, leaf.xform),
-                    handle: leaf.entity.handle,
-                    kind: &leaf.entity.kind,
-                    xform: leaf.xform,
-                    layer: leaf.style.layer,
-                    bbox: leaf.world_bbox,
-                    status: None,
-                });
-            }
-        });
-    }
-    let hit = hits
-        .into_iter()
-        .rev()
-        .filter(|hit| hit.distance <= tol)
-        .min_by(|a, b| a.distance.total_cmp(&b.distance))?;
-    let mut json = json!({
-        "handle": format!("{:X}", hit.handle),
-        "type": hit.kind.type_name(),
-        "layer": hit.layer,
-        "distance": hit.distance,
-        "bbox": bbox_json(hit.bbox),
-    });
-    if let EntityKind::Text { content, .. } = hit.kind {
-        json["text"] = json!(content);
-    }
-    if let Some(status) = hit.status {
-        json["diff_status"] = json!(status);
-    }
-    // In drawing units; a hatch has no length and an open curve no area.
-    let length = geom::entity_length(hit.kind, hit.xform);
-    if length > 0.0 {
-        json["length"] = json!(length);
-    }
-    let area = geom::entity_closed_area(hit.kind, hit.xform);
-    if area > 0.0 {
-        json["area"] = json!(area);
-    }
-    Some(json)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1032,7 +790,10 @@ async fn get_grep(
     }
     if scope == Scope::Tab {
         let tab = ws.tab(tab.as_deref())?;
-        let search = move || Ok(grep_drawing(&file_name(&tab.path), &tab.drawing, &q));
+        let search = move || {
+            let core = &tab.core;
+            Ok(grep_drawing(&core.file_name, &core.drawing, &q))
+        };
         return Ok(Json(blocking(search).await?));
     }
     let folder = ws.read().folder.clone();
@@ -1061,8 +822,10 @@ async fn get_markup(
     Query(TabParam { tab }): Query<TabParam>,
 ) -> Api<Json<Value>> {
     let tab = ws.tab(tab.as_deref())?;
-    let load =
-        move || load_markup(&tab.path, tab.drawing.unit).map_err(|e| markup_error(e, internal));
+    let load = move || {
+        let loaded = load_markup(&tab.path, tab.core.drawing.unit);
+        loaded.map_err(|e| markup_error(e, internal))
+    };
     let loaded = blocking(load).await?;
     Ok(Json(json!({ "etag": loaded.etag, "file": loaded.file })))
 }
@@ -1159,35 +922,6 @@ async fn get_photo(
 
 // ── Exports ─────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ExportKind {
-    DiffPdf,
-    DiffXlsx,
-    TakeoffXlsx,
-    AttrsXlsx,
-    DrawingPdf,
-    ReportDocx,
-    ReportPdf,
-}
-
-impl ExportKind {
-    /// File extension and `Content-Type`.
-    fn file_type(self) -> (&'static str, &'static str) {
-        match self {
-            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf => ("pdf", "application/pdf"),
-            Self::DiffXlsx | Self::TakeoffXlsx | Self::AttrsXlsx => (
-                "xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            ),
-            Self::ReportDocx => (
-                "docx",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            ),
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct ExportParams {
     kind: ExportKind,
@@ -1248,16 +982,19 @@ async fn export(
         Exported::Tab(ws.tab(tab)?)
     };
     let (extension, content_type) = kind.file_type();
-    let bytes = blocking(move || {
-        let name = format!(
-            "cad-{}.{extension}",
-            bitefoundry_serve::generate_session_token()
-        );
-        let path = std::env::temp_dir().join(name);
-        let written = write_export(kind, &exported, &path);
-        let bytes = written.and_then(|()| fs::read(&path).map_err(|e| internal(e.into())));
-        let _ = fs::remove_file(&path);
-        bytes
+    let bytes = blocking(move || match &exported {
+        Exported::FolderAttrs(report) => attrs_xlsx_bytes(report).map_err(internal),
+        Exported::Tab(tab) => {
+            let markup = || Ok(load_markup(&tab.path, tab.core.drawing.unit)?.file);
+            let photo = |photo: &str| Ok(fs::read(resolve_photo_path(&tab.path, photo)?)?);
+            let report = ReportOptions::default();
+            let bytes = export_tab_bytes(kind, &tab.core, &report, markup, photo);
+            bytes.map_err(|e| match e {
+                ExportError::BadRequest(message) => ApiError::bad_request(message),
+                ExportError::Conflict(message) => ApiError::conflict(message),
+                ExportError::Internal(message) => ApiError::internal(message),
+            })
+        }
     })
     .await?;
     let disposition = format!("attachment; filename=\"{download}.{extension}\"");
@@ -1266,38 +1003,4 @@ async fn export(
         (header::CONTENT_DISPOSITION, disposition),
     ];
     Ok((headers, bytes).into_response())
-}
-
-fn write_export(kind: ExportKind, exported: &Exported, dst: &Path) -> Api<()> {
-    let tab = match exported {
-        Exported::FolderAttrs(report) => return write_attrs_xlsx(report, dst).map_err(internal),
-        Exported::Tab(tab) => tab,
-    };
-    let diff = || {
-        let diff = tab.diff.as_ref().zip(tab.takeoff_delta.as_ref());
-        diff.ok_or_else(|| ApiError::bad_request("this tab does not compare two drawings"))
-    };
-    let markup = || {
-        let loaded = load_markup(&tab.path, tab.drawing.unit);
-        loaded.map_err(|e| markup_error(e, internal))
-    };
-    let (pdf, report) = (PdfOptions::default(), ReportOptions::default());
-    let written = match kind {
-        ExportKind::DiffPdf => write_diff_pdf(diff()?.0, &pdf, dst),
-        ExportKind::DiffXlsx => {
-            let (diff, delta) = diff()?;
-            write_diff_xlsx(&tab.takeoff, delta, &diff.text_changes, dst)
-        }
-        ExportKind::TakeoffXlsx => write_takeoff_xlsx(&tab.takeoff, None, dst),
-        ExportKind::AttrsXlsx => {
-            let attrs = attrs_from_drawing(&file_name(&tab.path), &tab.drawing);
-            write_attrs_xlsx(&attrs, dst)
-        }
-        ExportKind::DrawingPdf => write_drawing_pdf(&tab.drawing, &pdf, dst),
-        ExportKind::ReportDocx => {
-            write_inspection_docx(&tab.drawing, &markup()?.file, &report, dst)
-        }
-        ExportKind::ReportPdf => write_inspection_pdf(&tab.drawing, &markup()?.file, &report, dst),
-    };
-    written.map_err(internal)
 }

@@ -7,17 +7,10 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use bitefoundry_runtime::PathScope;
-use serde::{Deserialize, Serialize};
 
 use crate::load::load_drawing;
+pub use crate::model::FileError;
 use crate::model::{Drawing, Unit};
-
-/// A drawing that could not be read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileError {
-    pub file: String,
-    pub error: String,
-}
 
 /// `root` itself when it is a file, else every `.dwg` / `.dxf` below it, sorted by path.
 /// Linked directories are not entered, so a link cycle cannot trap the walk.

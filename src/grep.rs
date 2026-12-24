@@ -1,13 +1,18 @@
 //! Case-insensitive text search over a drawing or a whole folder.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use crate::batch::{FileError, collect_cad_files, display_name, map_cad_files};
-use crate::model::{Drawing, EntityKind, Unit};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::batch::{collect_cad_files, display_name, map_cad_files};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::Unit;
+use crate::model::{Drawing, EntityKind, FileError};
 use crate::spatial::{VisitedLeaf, walk_all_leaves, walk_layout_leaves};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +39,7 @@ pub struct GrepReport {
 
 /// Search the drawing at `path`, or every drawing below it, for text containing `query`. Files are
 /// named relative to a folder `path`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn grep_path(path: &Path, query: &str, input_unit: Option<Unit>) -> Result<GrepReport> {
     ensure!(!query.is_empty(), "the text to search for is empty");
     let files = collect_cad_files(path)?;
@@ -43,6 +49,7 @@ pub fn grep_path(path: &Path, query: &str, input_unit: Option<Unit>) -> Result<G
 
 /// Search `files` for text containing the non-empty `query`, naming them relative to `base_dir`.
 /// Matches keep the order of `files`, Model Space before layouts, then drawing order.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn grep_files(
     files: &[PathBuf],
     base_dir: Option<&Path>,

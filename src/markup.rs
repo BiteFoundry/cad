@@ -5,14 +5,17 @@
 //!
 //! Implemented by Wave 3A Worker 7 (`M4-Markup-Report`).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
-use std::io::{Cursor, ErrorKind};
+use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::ErrorKind;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use bitefoundry_runtime::{
-    PathScope, check_unlinked, hex_encode, sanitize_filename, write_atomic_no_follow,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use bitefoundry_runtime::{PathScope, check_unlinked, sanitize_filename, write_atomic_no_follow};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -149,6 +152,66 @@ impl std::fmt::Display for OwnershipError {
 
 impl std::error::Error for OwnershipError {}
 
+/// Hex SHA-256 of `bytes`: the ETag of a sidecar, and the content hash in upload and photo names.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Turn an uploaded field photo upright and into a JPEG (q=85) of at most 1600 px on its long side.
+pub fn encode_field_photo(raw_bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()?
+        .into_decoder()
+        .context("cannot read the photo")?;
+    // Phones store portrait shots sideways plus an EXIF flag, which re-encoding drops.
+    let orientation = decoder.orientation()?;
+    let mut photo = DynamicImage::from_decoder(decoder).context("cannot decode the photo")?;
+    photo.apply_orientation(orientation);
+    if photo.width().max(photo.height()) > PHOTO_MAX_PX {
+        photo = photo.resize(PHOTO_MAX_PX, PHOTO_MAX_PX, FilterType::Lanczos3);
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, PHOTO_JPEG_QUALITY).encode_image(&photo.to_rgb8())?;
+    Ok(jpeg)
+}
+
+/// `owner`, the `drawing_file` of a markup, has to name the drawing `drawing_name`. Letter case is
+/// not compared, since `PLAN.DXF` opens `plan.dxf` on Windows and macOS.
+pub fn check_owner_name(
+    drawing_name: &str,
+    owner: &str,
+) -> std::result::Result<(), OwnershipError> {
+    if owner.to_lowercase() == drawing_name.to_lowercase() {
+        return Ok(());
+    }
+    Err(OwnershipError {
+        drawing_file: drawing_name.to_owned(),
+        owner: owner.to_owned(),
+    })
+}
+
+/// `<drawing_stem>.cad-photos`, the photo folder of the drawing named `drawing_name`.
+pub fn photos_dir_name(drawing_name: &str) -> String {
+    let stem = drawing_name.rsplit_once('.').map_or(drawing_name, |s| s.0);
+    format!("{stem}.cad-photos")
+}
+
+/// The file name of a relative `photo_path`, which has to be `<drawing_stem>.cad-photos/<name>`.
+pub fn validate_relative_photo_path(drawing_name: &str, photo_path: &str) -> Result<String> {
+    let dir = photos_dir_name(drawing_name);
+    let name = photo_path
+        .strip_prefix(dir.as_str())
+        .and_then(|rest| rest.strip_prefix('/'));
+    match name {
+        Some(name) if !(matches!(name, "" | "." | "..") || name.contains(['/', '\\'])) => {
+            Ok(name.to_owned())
+        }
+        _ => bail!("photo path '{photo_path}' is outside {dir}"),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sidecar_path_for(drawing_path: &Path) -> PathBuf {
     let stem = drawing_path
         .file_stem()
@@ -157,6 +220,7 @@ pub fn sidecar_path_for(drawing_path: &Path) -> PathBuf {
     drawing_path.with_file_name(format!("{stem}.cad-markup.json"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lock_path_for(sidecar_path: &Path) -> PathBuf {
     let name = sidecar_path
         .file_name()
@@ -168,6 +232,7 @@ pub fn lock_path_for(sidecar_path: &Path) -> PathBuf {
     sidecar_path.with_file_name(lock_name)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn photos_dir_for(drawing_path: &Path) -> PathBuf {
     let stem = drawing_path
         .file_stem()
@@ -177,6 +242,7 @@ pub fn photos_dir_for(drawing_path: &Path) -> PathBuf {
 }
 
 /// Read the sidecar of `drawing_path`, or an empty one with `etag: None` when there is none yet.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_markup(drawing_path: &Path, default_unit: Unit) -> Result<LoadedMarkup> {
     let sidecar = sidecar_path_for(drawing_path);
     let Some(bytes) = read_sidecar(&sidecar)? else {
@@ -202,6 +268,7 @@ pub fn load_markup(drawing_path: &Path, default_unit: Unit) -> Result<LoadedMark
 }
 
 /// Replace the sidecar if `condition` holds for the file on disk, returning its new ETag.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_markup(
     drawing_path: &Path,
     markup: &MarkupFile,
@@ -228,6 +295,7 @@ pub fn save_markup(
 }
 
 /// Add one defect to the latest sidecar on disk, returning its new ETag.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn append_defect(drawing_path: &Path, default_unit: Unit, defect: Defect) -> Result<String> {
     check_photo_paths(drawing_path, std::slice::from_ref(&defect))?;
     let sidecar = sidecar_path_for(drawing_path);
@@ -242,23 +310,12 @@ pub fn append_defect(drawing_path: &Path, default_unit: Unit, defect: Defect) ->
 ///
 /// The name holds a hash of the content, so a replacement never overwrites the photo the sidecar
 /// still refers to.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn store_field_photo(drawing_path: &Path, defect_id: &str, raw_bytes: &[u8]) -> Result<String> {
     if let Some(bytes) = read_sidecar(&sidecar_path_for(drawing_path))? {
         check_sidecar_owner(drawing_path, &bytes)?;
     }
-    let mut decoder = ImageReader::new(Cursor::new(raw_bytes))
-        .with_guessed_format()?
-        .into_decoder()
-        .context("cannot read the photo")?;
-    // Phones store portrait shots sideways plus an EXIF flag, which re-encoding drops.
-    let orientation = decoder.orientation()?;
-    let mut photo = DynamicImage::from_decoder(decoder).context("cannot decode the photo")?;
-    photo.apply_orientation(orientation);
-    if photo.width().max(photo.height()) > PHOTO_MAX_PX {
-        photo = photo.resize(PHOTO_MAX_PX, PHOTO_MAX_PX, FilterType::Lanczos3);
-    }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, PHOTO_JPEG_QUALITY).encode_image(&photo.to_rgb8())?;
+    let jpeg = encode_field_photo(raw_bytes)?;
 
     let id = sanitize_filename(defect_id, "photo");
     let name = format!("{id}_{}.jpg", &sha256_hex(&jpeg)[..8]);
@@ -274,6 +331,7 @@ pub fn store_field_photo(drawing_path: &Path, defect_id: &str, raw_bytes: &[u8])
 
 /// Resolve and confine a relative `photo_path` strictly inside `<drawing_stem>.cad-photos/`.
 /// The photo itself does not have to exist.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_photo_path(drawing_path: &Path, photo_path: &str) -> Result<PathBuf> {
     let photos_dir = photos_dir_for(drawing_path);
     let raw = Path::new(photo_path);
@@ -300,6 +358,7 @@ pub fn resolve_photo_path(drawing_path: &Path, photo_path: &str) -> Result<PathB
         .with_context(context)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check_photo_paths(drawing_path: &Path, defects: &[Defect]) -> Result<()> {
     for defect in defects {
         if let Some(photo) = &defect.photo_path {
@@ -310,21 +369,15 @@ fn check_photo_paths(drawing_path: &Path, defects: &[Defect]) -> Result<()> {
     Ok(())
 }
 
-/// `owner`, the `drawing_file` of a sidecar, has to name `drawing_path`. Letter case is not
-/// compared, since `PLAN.DXF` opens `plan.dxf` on Windows and macOS.
+/// [`check_owner_name`] for the drawing at `drawing_path`.
+#[cfg(not(target_arch = "wasm32"))]
 fn check_owner(drawing_path: &Path, owner: &str) -> std::result::Result<(), OwnershipError> {
     let name = drawing_path.file_name().unwrap_or_default();
-    let name = name.to_string_lossy();
-    if owner.to_lowercase() == name.to_lowercase() {
-        return Ok(());
-    }
-    Err(OwnershipError {
-        drawing_file: name.into_owned(),
-        owner: owner.to_owned(),
-    })
+    check_owner_name(&name.to_string_lossy(), owner)
 }
 
 /// [`check_owner`] for the sidecar `bytes` on disk; one that names no drawing has no owner yet.
+#[cfg(not(target_arch = "wasm32"))]
 fn check_sidecar_owner(
     drawing_path: &Path,
     bytes: &[u8],
@@ -341,10 +394,7 @@ fn check_sidecar_owner(
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex_encode(Sha256::digest(bytes))
-}
-
+#[cfg(not(target_arch = "wasm32"))]
 fn read_sidecar(sidecar: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(sidecar) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -354,6 +404,7 @@ fn read_sidecar(sidecar: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Write the sidecar and return its ETag; the caller holds the lock.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_sidecar(sidecar: &Path, markup: &MarkupFile) -> Result<String> {
     let bytes = serde_json::to_vec_pretty(markup)?;
     write_atomic_no_follow(sidecar, &bytes)
@@ -363,6 +414,7 @@ fn write_sidecar(sidecar: &Path, markup: &MarkupFile) -> Result<String> {
 
 /// Exclusive cross-process lock, held until the returned file is dropped. It is a separate file
 /// because every save replaces the sidecar itself.
+#[cfg(not(target_arch = "wasm32"))]
 fn lock_sidecar(sidecar: &Path) -> Result<File> {
     let path = lock_path_for(sidecar);
     let lock = File::options()

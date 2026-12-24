@@ -394,6 +394,13 @@ impl Drawing {
     }
 }
 
+/// A drawing that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileError {
+    pub file: String,
+    pub error: String,
+}
+
 /// Unique hierarchical path key for a visited leaf placement (disambiguates block handles).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LeafKey {

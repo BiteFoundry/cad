@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(not(target_arch = "wasm32"))]
 use bitefoundry_runtime::write_atomic_config;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Wrap, fontdb};
 use krilla::Document;
@@ -151,7 +152,17 @@ pub struct PdfOptions {
 }
 
 /// Export a single indexed [`Drawing`] to a pure-Rust vector PDF.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_drawing_pdf(drawing: &Drawing, opts: &PdfOptions, dst: &Path) -> Result<()> {
+    drawing_sheet(drawing, opts).write(opts.fit, dst)
+}
+
+/// [`write_drawing_pdf`] as the bytes of the PDF.
+pub fn drawing_pdf_bytes(drawing: &Drawing, opts: &PdfOptions) -> Result<Vec<u8>> {
+    drawing_sheet(drawing, opts).into_bytes(opts.fit)
+}
+
+fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
     let mut bbox = Aabb::EMPTY;
     let mut shapes = Vec::new();
     spatial::walk_all_leaves(drawing, &mut |leaf| {
@@ -192,11 +203,20 @@ pub fn write_drawing_pdf(drawing: &Drawing, opts: &PdfOptions, dst: &Path) -> Re
         passes: vec![shapes],
         callouts: Vec::new(),
     }
-    .write(opts.fit, dst)
 }
 
 /// Export a geometric [`DiffReport`] to a color-overlay vector PDF with title block and legend.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_diff_pdf(report: &DiffReport, opts: &PdfOptions, dst: &Path) -> Result<()> {
+    diff_sheet(report, opts).write(opts.fit, dst)
+}
+
+/// [`write_diff_pdf`] as the bytes of the PDF.
+pub fn diff_pdf_bytes(report: &DiffReport, opts: &PdfOptions) -> Result<Vec<u8>> {
+    diff_sheet(report, opts).into_bytes(opts.fit)
+}
+
+fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
     const MAX_CALLOUTS: usize = 20;
     let mut bbox = Aabb::EMPTY;
     let mut pass = |status: DiffStatus, use_old: bool, rgba: Rgba, width_factor: f64| {
@@ -264,7 +284,6 @@ pub fn write_diff_pdf(report: &DiffReport, opts: &PdfOptions, dst: &Path) -> Res
         passes,
         callouts,
     }
-    .write(opts.fit, dst)
 }
 
 const fn with_alpha(c: Rgba, a: u8) -> Rgba {
@@ -408,7 +427,13 @@ struct Sheet<'a> {
 }
 
 impl Sheet<'_> {
-    fn write(mut self, fit: PageFit, dst: &Path) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write(self, fit: PageFit, dst: &Path) -> Result<()> {
+        let bytes = self.into_bytes(fit)?;
+        write_atomic_config(dst, &bytes).with_context(|| format!("writing {}", dst.display()))
+    }
+
+    fn into_bytes(mut self, fit: PageFit) -> Result<Vec<u8>> {
         let content = (!self.bbox.is_empty()).then_some(self.bbox);
         let aspect = content.map_or(1.0, |b| b.width() / b.height());
         let (page_w, page_h) = fit.size_pt(aspect);
@@ -456,10 +481,9 @@ impl Sheet<'_> {
         surface.finish();
         page.finish();
 
-        let bytes = document
+        document
             .finish()
-            .map_err(|e| anyhow!("generating PDF: {e}"))?;
-        write_atomic_config(dst, &bytes).with_context(|| format!("writing {}", dst.display()))
+            .map_err(|e| anyhow!("generating PDF: {e}"))
     }
 
     fn draw_title_block(&self, s: &mut Surface, text: &mut TextEngine, block: Aabb, k: f64) {
@@ -720,22 +744,11 @@ const CAP_HEIGHT_EM: f64 = 0.72;
 const LINE_PITCH: f64 = 5.0 / 3.0;
 const DESCENDER: f64 = 0.35;
 
-/// First installed family wins; other scripts and missing glyphs use cosmic-text's fallback.
-const PREFERRED_FAMILIES: [&str; 7] = [
-    "Malgun Gothic",
-    "Apple SD Gothic Neo",
-    "Noto Sans CJK KR",
-    "Noto Sans KR",
-    "NanumGothic",
-    "Nanum Gothic",
-    "DejaVu Sans",
-];
-
 /// System fonts, shaping, and the faces already loaded for embedding.
 struct TextEngine {
     system: FontSystem,
     buffer: Buffer,
-    family: Family<'static>,
+    family: Option<String>,
     faces: HashMap<(fontdb::ID, fontdb::Weight), Option<Font>>,
 }
 
@@ -755,15 +768,7 @@ struct GlyphRun {
 
 impl TextEngine {
     fn new() -> Self {
-        let system = FontSystem::new();
-        let is_installed = |name: &str| {
-            let mut faces = system.db().faces();
-            faces.any(|face| face.families.iter().any(|(family, _)| family == name))
-        };
-        let family = PREFERRED_FAMILIES
-            .into_iter()
-            .find(|name| is_installed(name))
-            .map_or(Family::SansSerif, Family::Name);
+        let (system, family) = crate::fonts::new_font_system();
         let mut buffer = Buffer::new_empty(Metrics::new(Self::SHAPE_SIZE, Self::SHAPE_SIZE));
         buffer.set_wrap(Wrap::None);
         Self {
@@ -784,7 +789,8 @@ impl TextEngine {
         }
         // Control characters and paragraph separators would split the line again.
         let text = line.replace(|c: char| c.is_control() || c == '\u{2029}', " ");
-        let attrs = Attrs::new().family(self.family);
+        let family = self.family.as_deref();
+        let attrs = Attrs::new().family(family.map_or(Family::SansSerif, Family::Name));
         self.buffer.set_text(&text, &attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.system, false);
 

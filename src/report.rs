@@ -6,12 +6,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bitefoundry_docx::{
     DocEdit, DocxDocument, EditOptions, ParagraphAlign, PropChange, StyledRunInput,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use bitefoundry_runtime::write_atomic_config;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, fontdb};
 use image::{ImageFormat, ImageReader};
@@ -25,7 +27,9 @@ use krilla::paint::{Fill, Stroke};
 use krilla::surface::Surface;
 use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
-use crate::markup::{Defect, DefectGeometry, DefectKind, MarkupFile, resolve_photo_path};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::markup::resolve_photo_path;
+use crate::markup::{Defect, DefectGeometry, DefectKind, MarkupFile};
 use crate::model::Drawing;
 use crate::render::{OverlayMarker, PngOptions, RenderTheme, render_drawing_png};
 use crate::spatial::{Aabb, Point};
@@ -49,6 +53,9 @@ const MARKER_COLOR: (u8, u8, u8) = (0xDC, 0x26, 0x26);
 pub struct ReportOptions {
     pub title: Option<String>,
     pub inspector: Option<String>,
+    /// `YYYY-MM-DDTHH:MM:SSZ` stamped into a `.docx`. `None` reads the system clock, which a
+    /// browser does not have.
+    pub timestamp_utc: Option<String>,
 }
 
 /// Everything both report formats print.
@@ -80,7 +87,13 @@ struct Picture {
 }
 
 impl ReportData {
-    fn build(drawing: &Drawing, markup: &MarkupFile, opts: &ReportOptions) -> Result<Self> {
+    /// `read_photo` gives the bytes of a defect's `photo_path`.
+    fn build(
+        drawing: &Drawing,
+        markup: &MarkupFile,
+        opts: &ReportOptions,
+        read_photo: &impl Fn(&str) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         let markers: Vec<OverlayMarker> = markup.defects.iter().map(marker).collect();
         let points = markers.iter().flat_map(|m| m.points.iter().copied());
         // Defects marked outside the linework stay visible on the overview.
@@ -102,7 +115,7 @@ impl ReportData {
                 memo: clean(&defect.memo),
                 inspection: clean(format!("{} {}", defect.inspector, defect.updated_at).trim()),
                 crop: render(drawing, CROP_PX, crop.or(extent), vec![marker.clone()])?,
-                photo: field_photo(drawing, defect)?,
+                photo: field_photo(defect, read_photo)?,
             });
         }
 
@@ -215,16 +228,25 @@ fn render(
     Picture::new(render_drawing_png(drawing, &opts)?)
 }
 
-fn field_photo(drawing: &Drawing, defect: &Defect) -> Result<Option<Picture>> {
+/// A photo that is referred to but cannot be read fails the report.
+fn field_photo(
+    defect: &Defect,
+    read_photo: &impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Option<Picture>> {
     let Some(photo_path) = &defect.photo_path else {
         return Ok(None);
     };
-    let path = resolve_photo_path(&drawing.source_path, photo_path)?;
-    std::fs::read(&path)
-        .map_err(anyhow::Error::from)
+    read_photo(photo_path)
         .and_then(Picture::new)
         .map(Some)
-        .with_context(|| format!("defect {}: cannot read {}", defect.code, path.display()))
+        .with_context(|| format!("defect {}: cannot read {photo_path}", defect.code))
+}
+
+/// The photo `photo_path` in the folder beside `drawing`.
+#[cfg(not(target_arch = "wasm32"))]
+fn disk_photo(drawing: &Drawing, photo_path: &str) -> Result<Vec<u8>> {
+    let path = resolve_photo_path(&drawing.source_path, photo_path)?;
+    Ok(std::fs::read(path)?)
 }
 
 fn measurements(defect: &Defect) -> String {
@@ -265,13 +287,49 @@ fn clean(text: &str) -> String {
 }
 
 /// Write an A4 inspection `.docx` report using `bitefoundry-docx v0.20.3`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_inspection_docx(
     drawing: &Drawing,
     markup: &MarkupFile,
     opts: &ReportOptions,
     dst: &Path,
 ) -> Result<()> {
-    let data = ReportData::build(drawing, markup, opts)?;
+    let data = ReportData::build(drawing, markup, opts, &|photo| disk_photo(drawing, photo))?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create directory {}", parent.display()))?;
+    }
+    DocxDocument::create_blank()?
+        .apply_edits_save(dst, &docx_edits(&data), &edit_options(opts))
+        .with_context(|| format!("cannot save {}", dst.display()))?;
+    Ok(())
+}
+
+/// [`write_inspection_docx`] as the bytes of the report, with each photo read by `read_photo` from
+/// the `photo_path` of its defect.
+pub fn inspection_docx_bytes<F>(
+    drawing: &Drawing,
+    markup: &MarkupFile,
+    opts: &ReportOptions,
+    read_photo: F,
+) -> Result<Vec<u8>>
+where
+    F: Fn(&str) -> Result<Vec<u8>>,
+{
+    let data = ReportData::build(drawing, markup, opts, &read_photo)?;
+    let (bytes, _) =
+        DocxDocument::create_blank()?.apply_edits_bytes(&docx_edits(&data), &edit_options(opts))?;
+    Ok(bytes)
+}
+
+fn edit_options(opts: &ReportOptions) -> EditOptions {
+    EditOptions {
+        timestamp_utc: opts.timestamp_utc.clone(),
+        ..EditOptions::default()
+    }
+}
+
+fn docx_edits(data: &ReportData) -> Vec<DocEdit> {
     let mut docx = DocxBuilder::new(&data.title);
     for line in data.metadata.lines() {
         docx.paragraph(line, None);
@@ -311,15 +369,7 @@ pub fn write_inspection_docx(
             docx.image(cell(2), photo, CARD_IMAGE_MM, &alt);
         }
     }
-
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create directory {}", parent.display()))?;
-    }
-    DocxDocument::create_blank()?
-        .apply_edits_save(dst, &docx.edits, &EditOptions::default())
-        .with_context(|| format!("cannot save {}", dst.display()))?;
-    Ok(())
+    docx.edits
 }
 
 /// One batch of edits that only ever appends to the body, so every path is known up front.
@@ -510,13 +560,29 @@ const LINE_EM: f32 = 1.45;
 const BASELINE_EM: f32 = 1.08;
 
 /// Write an A4 inspection `.pdf` report using `krilla 0.8` directly from the same report data.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_inspection_pdf(
     drawing: &Drawing,
     markup: &MarkupFile,
     opts: &ReportOptions,
     dst: &Path,
 ) -> Result<()> {
-    let data = ReportData::build(drawing, markup, opts)?;
+    let bytes = inspection_pdf_bytes(drawing, markup, opts, |photo| disk_photo(drawing, photo))?;
+    write_atomic_config(dst, &bytes).with_context(|| format!("cannot write {}", dst.display()))
+}
+
+/// [`write_inspection_pdf`] as the bytes of the report, with each photo read by `read_photo` from
+/// the `photo_path` of its defect.
+pub fn inspection_pdf_bytes<F>(
+    drawing: &Drawing,
+    markup: &MarkupFile,
+    opts: &ReportOptions,
+    read_photo: F,
+) -> Result<Vec<u8>>
+where
+    F: Fn(&str) -> Result<Vec<u8>>,
+{
+    let data = ReportData::build(drawing, markup, opts, &read_photo)?;
     let mut pdf = PdfLayout::new();
     pdf.text(&data.title, TITLE_PT);
     pdf.y += PAD;
@@ -554,8 +620,7 @@ pub fn write_inspection_pdf(
         pdf.text(&card.details(), BODY_PT);
         pdf.text(&card.memo_line(), BODY_PT);
     }
-    let bytes = pdf.finish(&data.title)?;
-    write_atomic_config(dst, &bytes).with_context(|| format!("cannot write {}", dst.display()))
+    pdf.finish(&data.title)
 }
 
 /// The start of a memo on one line; the defect card prints all of it.
@@ -775,20 +840,10 @@ impl Picture {
     }
 }
 
-/// First installed family wins; missing glyphs use cosmic-text's fallback.
-const PREFERRED_FAMILIES: [&str; 6] = [
-    "Malgun Gothic",
-    "Apple SD Gothic Neo",
-    "Noto Sans CJK KR",
-    "Noto Sans KR",
-    "NanumGothic",
-    "DejaVu Sans",
-];
-
 /// System fonts and the faces already loaded for embedding.
 struct TextShaper {
     system: FontSystem,
-    family: Family<'static>,
+    family: Option<String>,
     faces: HashMap<(fontdb::ID, fontdb::Weight), Option<Font>>,
 }
 
@@ -807,15 +862,7 @@ struct GlyphRun {
 
 impl TextShaper {
     fn new() -> Self {
-        let system = FontSystem::new();
-        let is_installed = |name: &str| {
-            let mut faces = system.db().faces();
-            faces.any(|face| face.families.iter().any(|(family, _)| family == name))
-        };
-        let family = PREFERRED_FAMILIES
-            .into_iter()
-            .find(|name| is_installed(name))
-            .map_or(Family::SansSerif, Family::Name);
+        let (system, family) = crate::fonts::new_font_system();
         Self {
             system,
             family,
@@ -830,7 +877,8 @@ impl TextShaper {
         }
         let mut buffer = Buffer::new_empty(Metrics::new(size, size * LINE_EM));
         buffer.set_size(Some(width), None);
-        let attrs = Attrs::new().family(self.family);
+        let family = self.family.as_deref();
+        let attrs = Attrs::new().family(family.map_or(Family::SansSerif, Family::Name));
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.system, false);
 

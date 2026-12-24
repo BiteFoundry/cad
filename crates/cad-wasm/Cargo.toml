@@ -1,0 +1,23 @@
+[package]
+name = "cad-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "In-memory CAD workspace for the browser, built on the cad core"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+anyhow = "1.0"
+cad = { path = "../.." }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+wasm-bindgen = "=0.2.131"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

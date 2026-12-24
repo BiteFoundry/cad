@@ -1,0 +1,198 @@
+//! `cad` in the browser: [`WasmEngine`] answers what the HTTP API of `cad serve` answers, from an
+//! in-memory [`MemWorkspace`], so that `web/` runs unchanged without a server.
+//!
+//! JSON answers are returned as text. A refusal is thrown as the JSON text
+//! `{"status": 404, "message": "..."}`, with the status `cad serve` gives for it.
+
+mod workspace;
+
+use cad::spatial::Aabb;
+use serde_json::{Value, json};
+use wasm_bindgen::prelude::*;
+
+pub use crate::workspace::{MemError, MemResult, MemWorkspace, export_file_type};
+
+type Js<T> = Result<T, JsValue>;
+
+fn thrown(e: MemError) -> JsValue {
+    JsValue::from_str(&json!(e).to_string())
+}
+
+fn text(answer: MemResult<Value>) -> Js<String> {
+    answer.map(|json| json.to_string()).map_err(thrown)
+}
+
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct WasmEngine {
+    ws: MemWorkspace,
+}
+
+#[wasm_bindgen]
+impl WasmEngine {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Use a font file for the text of PDF and report exports, returning its face count. Bytes
+    /// that hold no font face are refused.
+    pub fn register_font(&mut self, bytes: &[u8]) -> Js<usize> {
+        self.ws.register_font(bytes.to_vec()).map_err(thrown)
+    }
+
+    /// `GET /api/workspace`.
+    pub fn workspace_json(&self) -> String {
+        self.ws.workspace_json().to_string()
+    }
+
+    /// `POST /api/open` with `file`.
+    pub fn open_file(&mut self, name: &str, bytes: &[u8]) -> Js<String> {
+        text(self.ws.open_file(name, bytes))
+    }
+
+    /// `POST /api/open` with `old` and `new`.
+    pub fn open_diff(
+        &mut self,
+        old_name: &str,
+        old_bytes: &[u8],
+        new_name: &str,
+        new_bytes: &[u8],
+    ) -> Js<String> {
+        text(self.ws.open_diff(old_name, old_bytes, new_name, new_bytes))
+    }
+
+    /// `POST /api/open` with `mode=folder`, in three steps: this one, then
+    /// `push_folder_file` for each of the `paths` and `files` pairs, then `finish_folder`.
+    pub fn begin_folder(&mut self, folder_name: Option<String>) {
+        self.ws.begin_folder(folder_name);
+    }
+
+    pub fn push_folder_file(&mut self, path: &str, bytes: &[u8]) {
+        self.ws.push_folder_file(path, bytes.to_vec());
+    }
+
+    pub fn finish_folder(&mut self) -> Js<String> {
+        text(self.ws.finish_folder())
+    }
+
+    /// `DELETE /api/tabs/{id}`.
+    pub fn close_tab(&mut self, id: &str) -> Js<String> {
+        text(self.ws.close_tab(id))
+    }
+
+    /// `POST /api/tabs/{id}/swap`.
+    pub fn swap_tab(&mut self, id: &str) -> Js<String> {
+        text(self.ws.swap_tab(id))
+    }
+
+    /// `POST /api/folder/open` with the JSON field `file`.
+    pub fn open_folder_file(&mut self, file: &str) -> Js<String> {
+        text(self.ws.open_folder_file(file))
+    }
+
+    /// `GET /api/info`.
+    pub fn info_json(&self, tab: Option<String>) -> Js<String> {
+        text(self.ws.info_json(tab.as_deref()))
+    }
+
+    /// `GET /api/viewport`: the `CADV` bytes of `view`, which is
+    /// `[min_x, min_y, max_x, max_y]`.
+    pub fn viewport_cadv(
+        &self,
+        tab: Option<String>,
+        view: &[f64],
+        px_w: u32,
+        px_h: u32,
+        mode: Option<String>,
+        layers: Option<String>,
+    ) -> Js<Vec<u8>> {
+        let view = match *view {
+            [min_x, min_y, max_x, max_y] => Aabb::new(min_x, min_y, max_x, max_y),
+            // Not finite, so it is refused as any other bad coordinate.
+            _ => Aabb::new(f64::NAN, f64::NAN, f64::NAN, f64::NAN),
+        };
+        let (tab, mode, layers) = (tab.as_deref(), mode.as_deref(), layers.as_deref());
+        let cadv = self.ws.viewport_cadv(tab, view, px_w, px_h, mode, layers);
+        cadv.map_err(thrown)
+    }
+
+    /// `GET /api/pick`.
+    pub fn pick_json(
+        &self,
+        tab: Option<String>,
+        x: f64,
+        y: f64,
+        tol: f64,
+        mode: Option<String>,
+        layers: Option<String>,
+    ) -> Js<String> {
+        let (tab, mode, layers) = (tab.as_deref(), mode.as_deref(), layers.as_deref());
+        text(self.ws.pick_json(tab, x, y, tol, mode, layers))
+    }
+
+    /// `GET /api/attrs`.
+    pub fn attrs_json(&self, scope: Option<String>, tab: Option<String>) -> Js<String> {
+        text(self.ws.attrs_json(scope.as_deref(), tab.as_deref()))
+    }
+
+    /// `GET /api/grep`.
+    pub fn grep_json(&self, q: &str, scope: Option<String>, tab: Option<String>) -> Js<String> {
+        text(self.ws.grep_json(q, scope.as_deref(), tab.as_deref()))
+    }
+
+    /// `GET /api/markup`.
+    pub fn get_markup(&self, tab: Option<String>) -> Js<String> {
+        text(self.ws.get_markup(tab.as_deref()))
+    }
+
+    /// `PUT /api/markup` with the `If-Match` or `If-None-Match` header and the JSON body.
+    pub fn put_markup(
+        &mut self,
+        tab: Option<String>,
+        if_match: Option<String>,
+        if_none_match: Option<String>,
+        body: &str,
+    ) -> Js<String> {
+        let (if_match, if_none_match) = (if_match.as_deref(), if_none_match.as_deref());
+        let saved = self
+            .ws
+            .put_markup(tab.as_deref(), if_match, if_none_match, body);
+        text(saved)
+    }
+
+    /// `POST /api/photos` with the fields `defect_id` and `file`.
+    pub fn upload_photo(
+        &mut self,
+        tab: Option<String>,
+        defect_id: &str,
+        bytes: &[u8],
+    ) -> Js<String> {
+        text(self.ws.upload_photo(tab.as_deref(), defect_id, bytes))
+    }
+
+    /// `GET /api/photos/{name}`: the JPEG bytes. `name` is the URL-decoded path segment.
+    pub fn get_photo(&self, tab: Option<String>, name: &str) -> Js<Vec<u8>> {
+        self.ws.get_photo(tab.as_deref(), name).map_err(thrown)
+    }
+
+    /// `POST /api/export`: the bytes of the export `kind`. `timestamp_utc` is the time now as
+    /// `YYYY-MM-DDTHH:MM:SSZ`.
+    pub fn export_bytes(
+        &self,
+        kind: &str,
+        scope: Option<String>,
+        tab: Option<String>,
+        timestamp_utc: &str,
+    ) -> Js<Vec<u8>> {
+        let (scope, tab) = (scope.as_deref(), tab.as_deref());
+        let bytes = self.ws.export_bytes(kind, scope, tab, timestamp_utc);
+        bytes.map_err(thrown)
+    }
+
+    /// The file extension and `Content-Type` of the export `kind`, as the JSON text
+    /// `{"extension": "pdf", "content_type": "application/pdf"}`.
+    pub fn export_file_type(kind: &str) -> Js<String> {
+        text(export_file_type(kind))
+    }
+}

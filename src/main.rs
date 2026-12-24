@@ -615,7 +615,11 @@ fn run_report(
     } else {
         load_markup(file, drawing.unit)?.file
     };
-    let opts = ReportOptions { title, inspector };
+    let opts = ReportOptions {
+        title,
+        inspector,
+        ..ReportOptions::default()
+    };
     if let Some(docx_dst) = docx_out {
         write_inspection_docx(&drawing, &markup, &opts, docx_dst)?;
         println!("Wrote DOCX: {}", docx_dst.display());

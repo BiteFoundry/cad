@@ -1,0 +1,654 @@
+//! The in-memory workspace answers as the HTTP API of `cad serve` does: tabs, same-named
+//! revisions, a folder sent file by file, viewport and pick, attributes and search, markup ETags,
+//! field photos, a registered font, and the seven exports.
+
+use std::fmt::Debug;
+use std::fs;
+use std::io::Cursor;
+
+use cad::spatial::Aabb;
+use cad_wasm::{MemError, MemWorkspace, export_file_type};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use serde_json::json;
+
+const GROUND: &str = "fixtures/open/contoso-cc0/Ground.dwg";
+const LEVEL_2: &str = "fixtures/open/contoso-cc0/Level_2.dwg";
+const REV1: &str = "fixtures/local/demo-office-rev1.dxf";
+const REV2: &str = "fixtures/local/demo-office-rev2.dxf";
+const BRIDGE: &str = "fixtures/local/sample-bridge-pier.dxf";
+const FONT: &str = "web/fonts/cad-kr.ttf";
+const NOW: &str = "2026-12-25T00:00:00Z";
+
+fn fixture(path: &str) -> Vec<u8> {
+    fs::read(format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// A drawing in millimeters with the text `SLAB D13`, a circle of radius 10 at (50, 200), and one
+/// horizontal line from x = 0 to 100 for each `(layer, y)`, with a handle that follows from y.
+/// `GRID` is off.
+fn lines_dxf(lines: &[(&str, f64)]) -> Vec<u8> {
+    let mut dxf = String::from(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+         0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n3\n",
+    );
+    for (name, color) in [("WALL", 7), ("GRID", -3), ("DIMS", 5)] {
+        dxf += &format!("0\nLAYER\n2\n{name}\n70\n0\n62\n{color}\n6\nCONTINUOUS\n");
+    }
+    dxf += "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n";
+    dxf += "0\nTEXT\n5\nFFF0\n8\nDIMS\n10\n5.0\n20\n300.0\n40\n2.5\n1\nSLAB D13\n";
+    dxf += "0\nCIRCLE\n5\nFFF1\n8\nWALL\n10\n50.0\n20\n200.0\n40\n10.0\n";
+    for (layer, y) in lines {
+        let handle = 0xA0 + *y as u32;
+        dxf += &format!(
+            "0\nLINE\n5\n{handle:X}\n8\n{layer}\n10\n0.0\n20\n{y:.1}\n11\n100.0\n21\n{y:.1}\n"
+        );
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    dxf.into_bytes()
+}
+
+fn plan() -> Vec<u8> {
+    lines_dxf(&[("WALL", 0.0), ("GRID", 50.0), ("DIMS", 80.0)])
+}
+
+fn status<T: Debug>(answer: Result<T, MemError>) -> u16 {
+    answer.unwrap_err().status
+}
+
+/// Open `bytes` under `name` and return the id of its tab.
+fn open(ws: &mut MemWorkspace, name: &str, bytes: &[u8]) -> String {
+    let opened = ws.open_file(name, bytes).unwrap();
+    opened["opened_tab"].as_str().unwrap().to_owned()
+}
+
+fn tab_ids(ws: &MemWorkspace) -> Vec<String> {
+    let tabs = ws.workspace_json()["tabs"].clone();
+    let ids = tabs.as_array().unwrap().iter();
+    ids.map(|tab| tab["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A markup of one crack for `drawing_file`, as the page sends it.
+fn markup(drawing_file: &str, memo: &str, photo_path: Option<&str>) -> String {
+    let defect = json!({
+        "id": "def_1",
+        "code": "C-01",
+        "kind": "C",
+        "geometry": "line",
+        "points": [[10.0, 0.0], [90.0, 0.0]],
+        "width_mm": 0.3,
+        "length_m": 0.08,
+        "area_m2": null,
+        "count_ea": null,
+        "member": "교각 P1",
+        "memo": memo,
+        "photo_path": photo_path,
+        "inspector": "홍길동",
+        "updated_at": NOW,
+    });
+    let file = json!({
+        "schema_version": 1,
+        "drawing_file": drawing_file,
+        "unit": "millimeters",
+        "defects": [defect],
+    });
+    file.to_string()
+}
+
+/// Save `body` as the first markup of `tab` and return its ETag.
+fn create_markup(ws: &mut MemWorkspace, tab: &str, body: &str) -> String {
+    let saved = ws.put_markup(Some(tab), None, Some("*"), body).unwrap();
+    saved["etag"].as_str().unwrap().to_owned()
+}
+
+fn photo(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+    let pixels = RgbImage::from_fn(width, height, |x, y| {
+        Rgb([(x * 255 / width) as u8, (y * 255 / height) as u8, 90])
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::from(pixels)
+        .write_to(&mut bytes, format)
+        .unwrap();
+    bytes.into_inner()
+}
+
+fn seg_cnt(cadv: &[u8]) -> u32 {
+    assert_eq!(&cadv[..4], b"CADV");
+    u32::from_le_bytes(cadv[28..32].try_into().unwrap())
+}
+
+#[test]
+fn a_drawing_opens_as_a_tab_known_by_its_file_name() {
+    let mut ws = MemWorkspace::default();
+    assert_eq!(ws.workspace_json(), json!({ "tabs": [], "folder": null }));
+    assert_eq!(status(ws.info_json(None)), 404);
+
+    let opened = ws.open_file(r"C:\site\lines.dxf", &plan()).unwrap();
+    assert_eq!(opened["opened_tab"], "t1");
+    let tab = json!({
+        "id": "t1",
+        "file": "lines.dxf",
+        "old_file": null,
+        "diff_mode": false,
+        "uploaded": true,
+    });
+    assert_eq!(
+        opened["workspace"],
+        json!({ "tabs": [tab], "folder": null })
+    );
+
+    let info = ws.info_json(Some("t1")).unwrap();
+    assert_eq!(info["tab_id"], "t1");
+    assert_eq!(info["uploaded"], true);
+    assert_eq!(info["file"], "lines.dxf");
+    assert_eq!(info["unit"], "mm");
+    assert_eq!(info["diff_mode"], false);
+    assert_eq!(info["takeoff"]["file"], "lines.dxf");
+    // Without an id the first tab answers.
+    assert_eq!(ws.info_json(None).unwrap(), info);
+    assert_eq!(status(ws.info_json(Some("t9"))), 404);
+
+    let not_cad = ws.open_file("notes.txt", b"memo").unwrap_err();
+    assert_eq!(not_cad.status, 400);
+    assert!(not_cad.message.contains("notes.txt"), "{not_cad:?}");
+    assert_eq!(status(ws.open_file("broken.dwg", b"not a drawing")), 400);
+
+    let dwg = open(&mut ws, "Ground.dwg", &fixture(GROUND));
+    assert_eq!(tab_ids(&ws), ["t1", dwg.as_str()]);
+    let info = ws.info_json(Some(&dwg)).unwrap();
+    assert!(info["takeoff"]["total_length"].as_f64().unwrap() > 0.0);
+    let all = info["world_bbox"].clone();
+    let view = Aabb::new(
+        all["min_x"].as_f64().unwrap(),
+        all["min_y"].as_f64().unwrap(),
+        all["max_x"].as_f64().unwrap(),
+        all["max_y"].as_f64().unwrap(),
+    );
+    let cadv = ws.viewport_cadv(Some(&dwg), view, 1440, 900, None, None);
+    assert!(seg_cnt(&cadv.unwrap()) > 1000);
+
+    let closed = ws.close_tab("t1").unwrap();
+    assert_eq!(closed["workspace"]["tabs"][0]["id"], dwg.as_str());
+    assert_eq!(status(ws.close_tab("t1")), 404);
+}
+
+#[test]
+fn revisions_with_one_name_compare_and_swap_in_place() {
+    let mut ws = MemWorkspace::default();
+    let old = lines_dxf(&[("WALL", 0.0), ("DIMS", 40.0)]);
+    let new = lines_dxf(&[("WALL", 0.0), ("WALL", 9000.0)]);
+    let first = open(&mut ws, "first.dxf", &plan());
+    let opened = ws.open_diff("plan.dxf", &old, "plan.dxf", &new).unwrap();
+    let diff = opened["opened_tab"].as_str().unwrap().to_owned();
+    let last = open(&mut ws, "last.dxf", &plan());
+
+    let info = ws.info_json(Some(&diff)).unwrap();
+    assert_eq!(info["diff_mode"], true);
+    assert_eq!(
+        (&info["file"], &info["old_file"]),
+        (&json!("plan.dxf"), &json!("plan.dxf"))
+    );
+    assert_eq!(info["diff_summary"]["added"], 1);
+    assert_eq!(info["diff_summary"]["removed"], 1);
+    assert_eq!(info["takeoff"]["file"], "plan.dxf");
+    let status_at_40 = |ws: &MemWorkspace, tab: &str, mode: &str| {
+        let hit = ws.pick_json(Some(tab), 50.0, 40.0, 0.5, Some(mode), None);
+        hit.unwrap()["hit"]["diff_status"].clone()
+    };
+    assert_eq!(status_at_40(&ws, &diff, "diff"), "removed");
+    // The removed line is not in the newer drawing itself.
+    assert!(status_at_40(&ws, &diff, "normal").is_null());
+    let view = Aabb::new(0.0, 30.0, 100.0, 50.0);
+    let cadv = |mode| ws.viewport_cadv(Some(&diff), view, 1000, 200, Some(mode), None);
+    assert_eq!(seg_cnt(&cadv("diff").unwrap()), 1);
+    assert_eq!(seg_cnt(&cadv("normal").unwrap()), 0);
+
+    // The markup of a Diff tab is that of its newer revision.
+    create_markup(&mut ws, &diff, &markup("plan.dxf", "신규", None));
+
+    let swapped = ws.swap_tab(&diff).unwrap();
+    let swapped_tab = swapped["tab_id"].as_str().unwrap().to_owned();
+    assert_ne!(swapped_tab, diff);
+    assert_eq!(
+        tab_ids(&ws),
+        [first.as_str(), swapped_tab.as_str(), last.as_str()]
+    );
+    assert_eq!(status_at_40(&ws, &swapped_tab, "diff"), "added");
+    // The two revisions have one name and a markup each.
+    assert!(ws.get_markup(Some(&swapped_tab)).unwrap()["etag"].is_null());
+    let alone = open(&mut ws, "plan.dxf", &new);
+    let found = ws.get_markup(Some(&alone)).unwrap();
+    assert_eq!(found["file"]["defects"][0]["memo"], "신규");
+
+    assert_eq!(status(ws.swap_tab(&first)), 400);
+    assert_eq!(status(ws.swap_tab(&diff)), 404);
+    assert_eq!(status(ws.open_diff("old.txt", &old, "plan.dxf", &new)), 400);
+}
+
+#[test]
+fn a_folder_is_sent_file_by_file_and_keeps_each_drawing_apart() {
+    let mut ws = MemWorkspace::default();
+    let (plan, dwg) = (plan(), fixture(LEVEL_2));
+    ws.begin_folder(Some("현장".to_owned()));
+    for (path, bytes) in [
+        ("site/A/plan.dwg", &dwg[..]),
+        (r"site\A\plan.dxf", &plan[..]),
+        ("site/notes.txt", b"memo"),
+        ("../../etc/./up.dxf", &plan[..]),
+        (r"C:\Users\me\drive.dxf", &plan[..]),
+        ("/site/A/plan.dxf", &plan[..]),
+        ("site/broken.dwg", b"not a drawing"),
+    ] {
+        ws.push_folder_file(path, bytes.to_vec());
+    }
+    let opened = ws.finish_folder().unwrap();
+    assert!(opened["opened_tab"].is_null());
+    let folder = json!({
+        "label": "현장",
+        "uploaded": true,
+        "files": [
+            "site/A/plan.dwg",
+            "site/A/plan.dxf",
+            "etc/up.dxf",
+            "Users/me/drive.dxf",
+            "site/A/plan_2.dxf",
+            "site/broken.dwg",
+        ],
+    });
+    assert_eq!(opened["workspace"], json!({ "tabs": [], "folder": folder }));
+
+    // The folder answers without any tab.
+    let attrs = ws.attrs_json(Some("folder"), None).unwrap();
+    assert_eq!(attrs["files_scanned"], 6);
+    let errors = attrs["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["file"], "site/broken.dwg");
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("site/broken.dwg")
+    );
+    let found = ws.grep_json("slab", Some("folder"), None).unwrap();
+    assert_eq!(found["files_scanned"], 6);
+    assert_eq!(found["errors"].as_array().unwrap().len(), 1);
+    let matches = found["matches"].as_array().unwrap();
+    let files: Vec<_> = matches.iter().map(|m| &m["file"]).collect();
+    let with_text = [
+        "site/A/plan.dxf",
+        "etc/up.dxf",
+        "Users/me/drive.dxf",
+        "site/A/plan_2.dxf",
+    ];
+    assert_eq!(files, with_text);
+    assert_eq!(status(ws.grep_json("", Some("folder"), None)), 400);
+    assert_eq!(status(ws.grep_json("slab", Some("tab"), None)), 404);
+    assert_eq!(status(ws.attrs_json(None, None)), 404);
+    assert_eq!(status(ws.attrs_json(Some("everything"), None)), 400);
+
+    // A drawing of the folder opens once.
+    let opened = ws.open_folder_file("site/A/plan.dxf").unwrap();
+    let dxf_tab = opened["tab_id"].as_str().unwrap().to_owned();
+    assert_eq!(opened["workspace"]["tabs"][0]["file"], "plan.dxf");
+    assert_eq!(
+        ws.open_folder_file("site/A/plan.dxf").unwrap()["tab_id"],
+        dxf_tab.as_str()
+    );
+    let opened = ws.open_folder_file("site/A/plan.dwg").unwrap();
+    let dwg_tab = opened["tab_id"].as_str().unwrap().to_owned();
+    assert_eq!(tab_ids(&ws), [dxf_tab.as_str(), dwg_tab.as_str()]);
+    let in_tab = ws.grep_json("SLAB", None, Some(&dxf_tab)).unwrap();
+    assert_eq!(in_tab["matches"][0]["file"], "plan.dxf");
+    let tab_attrs = ws.attrs_json(Some("tab"), Some(&dwg_tab)).unwrap();
+    assert_eq!(tab_attrs["files_scanned"], 1);
+
+    // plan.dwg and plan.dxf of one folder have the same stem, and a markup each.
+    create_markup(&mut ws, &dxf_tab, &markup("plan.dxf", "dxf", None));
+    let other = ws.get_markup(Some(&dwg_tab)).unwrap();
+    assert!(other["etag"].is_null());
+    assert_eq!(other["file"]["drawing_file"], "plan.dwg");
+    let not_owner = ws.put_markup(
+        Some(&dwg_tab),
+        None,
+        Some("*"),
+        &markup("plan.dxf", "", None),
+    );
+    assert_eq!(status(not_owner), 409);
+    // The copy with the same name is another drawing again.
+    let copy = ws.open_folder_file("site/A/plan_2.dxf").unwrap();
+    let copy_tab = copy["tab_id"].as_str().unwrap().to_owned();
+    assert!(ws.get_markup(Some(&copy_tab)).unwrap()["etag"].is_null());
+
+    assert_eq!(status(ws.open_folder_file("site/broken.dwg")), 400);
+    assert_eq!(status(ws.open_folder_file("site/none.dxf")), 404);
+
+    // Nothing in a second folder is a drawing, so the first folder stays.
+    ws.begin_folder(None);
+    ws.push_folder_file("site/notes.txt", b"memo".to_vec());
+    assert_eq!(status(ws.finish_folder()), 400);
+    assert_eq!(status(ws.finish_folder()), 400);
+    assert_eq!(ws.workspace_json()["folder"], folder);
+
+    // A folder without a name is labelled by its drawing count.
+    ws.push_folder_file("only.dxf", plan.clone());
+    let unnamed = ws.finish_folder().unwrap();
+    assert_eq!(unnamed["workspace"]["folder"]["label"], "열린 도면 (1개)");
+    assert_eq!(status(ws.open_folder_file("site/A/plan.dxf")), 404);
+}
+
+#[test]
+fn the_demo_sheets_folder_lists_title_blocks_and_finds_text() {
+    let mut ws = MemWorkspace::default();
+    ws.begin_folder(Some("demo-sheets".to_owned()));
+    for name in ["A-101_1F.dxf", "A-102_2F.dxf", "S-201_PIER.dxf"] {
+        let bytes = fixture(&format!("fixtures/local/demo-sheets/{name}"));
+        ws.push_folder_file(&format!("demo-sheets/{name}"), bytes);
+    }
+    ws.finish_folder().unwrap();
+    let attrs = ws.attrs_json(Some("folder"), None).unwrap();
+    assert_eq!(attrs["files_scanned"], 3);
+    let rows: usize = attrs["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sheet| sheet["rows"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(rows, 3);
+    let found = ws.grep_json("SLAB", Some("folder"), None).unwrap();
+    assert!(!found["matches"].as_array().unwrap().is_empty());
+    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW);
+    assert!(xlsx.unwrap().starts_with(b"PK\x03\x04"));
+}
+
+#[test]
+fn pick_finds_exactly_what_the_viewport_shows() {
+    let mut ws = MemWorkspace::default();
+    let tab = open(&mut ws, "lines.dxf", &plan());
+    let shown = |y: f64, layers: Option<&str>| {
+        let view = Aabb::new(0.0, y - 1.0, 100.0, y + 1.0);
+        let cadv = ws.viewport_cadv(Some(&tab), view, 1000, 20, None, layers);
+        seg_cnt(&cadv.unwrap())
+    };
+    let pick = |x: f64, y: f64, layers: Option<&str>| {
+        let hit = ws.pick_json(Some(&tab), x, y, 0.5, None, layers);
+        hit.unwrap()["hit"].clone()
+    };
+
+    let hit = pick(50.0, 0.25, Some("WALL"));
+    assert_eq!(hit["layer"], "WALL");
+    assert_eq!(hit["type"], "LINE");
+    assert_eq!(hit["handle"], "A0");
+    assert_eq!(hit["distance"], 0.25);
+    assert_eq!(hit["bbox"]["max_x"], 100.0);
+    // A line has a length and no area; a circle has both.
+    assert_eq!(hit["length"], 100.0);
+    assert!(hit["area"].is_null());
+    let circle = pick(60.0, 200.0, None);
+    assert_eq!(circle["handle"], "FFF1");
+    let (length, area) = (
+        circle["length"].as_f64().unwrap(),
+        circle["area"].as_f64().unwrap(),
+    );
+    assert!(
+        (length - 20.0 * std::f64::consts::PI).abs() < 1e-6,
+        "{length}"
+    );
+    assert!((area - 100.0 * std::f64::consts::PI).abs() < 1e-6, "{area}");
+    assert_eq!(pick(5.0, 300.0, None)["text"], "SLAB D13");
+
+    // GRID is off in the file: hidden by default, but shown and picked once switched on.
+    for (y, layers, is_shown) in [
+        (0.0, None, true),
+        (0.0, Some("WALL,DIMS"), true),
+        (0.0, Some("DIMS"), false),
+        (0.0, Some(""), false),
+        (50.0, None, false),
+        (50.0, Some("WALL,DIMS"), false),
+        (50.0, Some("WALL,GRID"), true),
+    ] {
+        assert_eq!(shown(y, layers) > 0, is_shown, "viewport y={y} {layers:?}");
+        assert_eq!(
+            !pick(50.0, y, layers).is_null(),
+            is_shown,
+            "pick y={y} {layers:?}"
+        );
+    }
+    assert!(pick(50.0, 20.0, None).is_null());
+
+    let view = Aabb::new(0.0, 0.0, 100.0, 100.0);
+    let infinite = Aabb::new(0.0, 0.0, f64::INFINITY, 100.0);
+    assert_eq!(
+        status(ws.viewport_cadv(Some(&tab), infinite, 100, 100, None, None)),
+        400
+    );
+    assert_eq!(
+        status(ws.viewport_cadv(Some(&tab), view, 100, 100, Some("x-ray"), None)),
+        400
+    );
+    assert_eq!(
+        status(ws.viewport_cadv(Some("t9"), view, 100, 100, None, None)),
+        404
+    );
+    assert_eq!(
+        status(ws.pick_json(Some(&tab), f64::NAN, 0.0, 1.0, None, None)),
+        400
+    );
+    assert_eq!(
+        status(ws.pick_json(Some("t9"), 0.0, 0.0, 1.0, None, None)),
+        404
+    );
+}
+
+#[test]
+fn markup_saves_need_a_condition_the_current_etag_and_the_right_drawing() {
+    let mut ws = MemWorkspace::default();
+    let tab = open(&mut ws, "lines.dxf", &plan());
+    let tab = Some(tab.as_str());
+    let empty = json!({
+        "schema_version": 1,
+        "drawing_file": "lines.dxf",
+        "unit": "millimeters",
+        "defects": [],
+    });
+    assert_eq!(
+        ws.get_markup(tab).unwrap(),
+        json!({ "etag": null, "file": empty })
+    );
+    assert_eq!(status(ws.get_markup(Some("t9"))), 404);
+
+    let first = markup("lines.dxf", "첫 저장", None);
+    assert_eq!(status(ws.put_markup(tab, None, None, &first)), 400);
+    assert_eq!(status(ws.put_markup(tab, None, Some("abc"), &first)), 400);
+    assert_eq!(
+        status(ws.put_markup(tab, None, Some("*"), "{ not json")),
+        400
+    );
+    assert_eq!(
+        status(ws.put_markup(Some("t9"), None, Some("*"), &first)),
+        404
+    );
+    // Nothing is saved yet, so there is no ETag to match.
+    assert_eq!(status(ws.put_markup(tab, Some("abc"), None, &first)), 412);
+
+    let etag = ws.put_markup(tab, None, Some(" * "), &first).unwrap()["etag"].clone();
+    let etag = etag.as_str().unwrap();
+    let loaded = ws.get_markup(tab).unwrap();
+    assert_eq!(loaded["etag"], etag);
+    assert_eq!(loaded["file"]["defects"][0]["memo"], "첫 저장");
+    assert_eq!(status(ws.put_markup(tab, None, Some("*"), &first)), 412);
+    assert_eq!(status(ws.put_markup(tab, Some("stale"), None, &first)), 412);
+
+    // The quotes of an `If-Match` header are not part of the ETag.
+    let second = markup("LINES.DXF", "둘째", None);
+    let quoted = format!("\"{etag}\"");
+    let etag = ws.put_markup(tab, Some(&quoted), None, &second).unwrap()["etag"].clone();
+    let etag = etag.as_str().unwrap();
+    assert_eq!(
+        ws.get_markup(tab).unwrap()["file"]["defects"][0]["memo"],
+        "둘째"
+    );
+
+    for outside in [
+        "lines.cad-photos/../secret.jpg",
+        "lines.cad-photos/a/b.jpg",
+        "lines.cad-photos/",
+        "other.cad-photos/a.jpg",
+        "/etc/passwd",
+    ] {
+        let escaping = markup("lines.dxf", "", Some(outside));
+        assert_eq!(
+            status(ws.put_markup(tab, Some(etag), None, &escaping)),
+            400,
+            "{outside}"
+        );
+    }
+    let not_owner = ws.put_markup(tab, Some(etag), None, &markup("other.dxf", "", None));
+    let not_owner = not_owner.unwrap_err();
+    assert_eq!(not_owner.status, 409);
+    assert!(not_owner.message.contains("other.dxf"), "{not_owner:?}");
+    // Every refusal left the saved markup as it was.
+    assert_eq!(ws.get_markup(tab).unwrap()["etag"], etag);
+}
+
+#[test]
+fn field_photos_are_stored_upright_as_jpeg_for_their_drawing_only() {
+    let mut ws = MemWorkspace::default();
+    let tab = open(&mut ws, "lines.dxf", &plan());
+    let other = open(&mut ws, "other.dxf", &lines_dxf(&[("WALL", 5.0)]));
+    let (tab, other) = (Some(tab.as_str()), Some(other.as_str()));
+    let size = |ws: &MemWorkspace, name: &str| {
+        let jpeg = ws.get_photo(tab, name).unwrap();
+        let photo = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg);
+        photo.unwrap().dimensions()
+    };
+
+    // The page sends the decoded name of `/api/photos/{name}`: spaces and Korean are kept.
+    let large = photo(3200, 1600, ImageFormat::Png);
+    let uploaded = ws.upload_photo(tab, "결함 1", &large).unwrap();
+    let photo_path = uploaded["photo_path"].as_str().unwrap().to_owned();
+    let name = photo_path.strip_prefix("lines.cad-photos/").unwrap();
+    assert!(
+        name.starts_with("결함 1_") && name.ends_with(".jpg"),
+        "{name}"
+    );
+    assert_eq!(size(&ws, name), (1600, 800));
+    // The same photo again has the same name; another one does not replace it.
+    assert_eq!(ws.upload_photo(tab, "결함 1", &large).unwrap(), uploaded);
+    let small = ws.upload_photo(tab, "결함 1", &photo(640, 480, ImageFormat::Jpeg));
+    let small = small.unwrap()["photo_path"].as_str().unwrap().to_owned();
+    assert_ne!(small, photo_path);
+    assert_eq!(
+        size(&ws, small.strip_prefix("lines.cad-photos/").unwrap()),
+        (640, 480)
+    );
+
+    // APP1 Exif segment with Orientation = 6 (rotate 90 degrees clockwise).
+    let jpeg = photo(400, 200, ImageFormat::Jpeg);
+    let mut exif = b"\xFF\xE1\x00\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01".to_vec();
+    exif.extend(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+    let sideways = [&jpeg[..2], &exif, &jpeg[2..]].concat();
+    let stored = ws.upload_photo(tab, r"..\phone", &sideways).unwrap();
+    let stored = stored["photo_path"].as_str().unwrap().to_owned();
+    let stored = stored.strip_prefix("lines.cad-photos/phone_").unwrap();
+    assert_eq!(size(&ws, &format!("phone_{stored}")), (200, 400));
+
+    assert_eq!(status(ws.upload_photo(tab, "x", b"not a photo")), 400);
+    assert_eq!(status(ws.upload_photo(Some("t9"), "x", &jpeg)), 404);
+    assert_eq!(status(ws.get_photo(tab, "none.jpg")), 404);
+    assert_eq!(status(ws.get_photo(other, name)), 404);
+    assert_eq!(status(ws.get_photo(Some("t9"), name)), 404);
+    for unsafe_name in ["../lines.dxf", "a/b.jpg", r"a\b.jpg", "..", ""] {
+        assert_eq!(status(ws.get_photo(tab, unsafe_name)), 400, "{unsafe_name}");
+    }
+}
+
+#[test]
+fn a_registered_font_and_the_time_go_into_the_seven_exports() {
+    let mut ws = MemWorkspace::default();
+    let no_font = ws.register_font(b"<html>404 Not Found</html>".to_vec());
+    assert_eq!(status(no_font), 400);
+    assert!(ws.register_font(fixture(FONT)).unwrap() > 0);
+    // Text is shaped with the registered font from now on.
+    let (fonts, family) = cad::fonts::new_font_system();
+    let mut families = fonts.db().faces().flat_map(|face| &face.families);
+    assert!(families.any(|(name, _)| name == "NanumGothic"));
+    assert!(family.is_some());
+
+    let opened = ws.open_diff("rev1.dxf", &fixture(REV1), "rev2.dxf", &fixture(REV2));
+    let diff = opened.unwrap()["opened_tab"].as_str().unwrap().to_owned();
+    let bridge = open(&mut ws, "sample-bridge-pier.dxf", &fixture(BRIDGE));
+    let uploaded = ws.upload_photo(Some(&bridge), "def_1", &photo(800, 400, ImageFormat::Jpeg));
+    let photo_path = uploaded.unwrap()["photo_path"].as_str().unwrap().to_owned();
+    let jpeg = ws.get_photo(Some(&bridge), photo_path.rsplit('/').next().unwrap());
+    let jpeg = jpeg.unwrap();
+    let unit = ws.get_markup(Some(&bridge)).unwrap()["file"]["unit"].clone();
+    assert_eq!(unit, "meters");
+    let with_photo = markup(
+        "sample-bridge-pier.dxf",
+        "균열 보수 필요",
+        Some(&photo_path),
+    );
+    let with_photo = with_photo.replace("millimeters", "meters");
+    let etag = create_markup(&mut ws, &bridge, &with_photo);
+
+    let export = |ws: &MemWorkspace, kind: &str, tab: &str, now: &str| {
+        let bytes = ws.export_bytes(kind, None, Some(tab), now).unwrap();
+        let file_type = export_file_type(kind).unwrap();
+        let magic: &[u8] = match file_type["extension"].as_str().unwrap() {
+            "pdf" => b"%PDF-",
+            _ => b"PK\x03\x04",
+        };
+        assert!(bytes.starts_with(magic), "{kind}");
+        bytes
+    };
+    for kind in ["diff_pdf", "diff_xlsx"] {
+        export(&ws, kind, &diff, NOW);
+        assert_eq!(status(ws.export_bytes(kind, None, Some(&bridge), NOW)), 400);
+    }
+    for kind in ["takeoff_xlsx", "attrs_xlsx", "drawing_pdf"] {
+        export(&ws, kind, &bridge, NOW);
+    }
+    // The report embeds the photo as stored.
+    let pdf = export(&ws, "report_pdf", &bridge, NOW);
+    assert!(
+        pdf.windows(jpeg.len()).any(|w| w == jpeg),
+        "the photo is not in the PDF"
+    );
+    // A `.docx` is written with the time it is given, so the same input gives the same file.
+    let docx = export(&ws, "report_docx", &bridge, NOW);
+    assert!(docx == export(&ws, "report_docx", &bridge, NOW));
+
+    let pdf_type = json!({ "extension": "pdf", "content_type": "application/pdf" });
+    assert_eq!(export_file_type("report_pdf").unwrap(), pdf_type);
+    assert_eq!(status(export_file_type("report_txt")), 400);
+    assert_eq!(
+        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW)),
+        400
+    );
+    assert_eq!(
+        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW)),
+        404
+    );
+    // Only the attributes of the open folder export without a tab.
+    assert_eq!(
+        status(ws.export_bytes("takeoff_xlsx", Some("folder"), Some("t9"), NOW)),
+        404
+    );
+    let folder_attrs = ws.export_bytes("attrs_xlsx", Some("folder"), Some("t9"), NOW);
+    assert!(folder_attrs.unwrap().starts_with(b"PK\x03\x04"));
+
+    // A photo the markup refers to but the session does not hold fails the report plainly.
+    let missing = markup(
+        "sample-bridge-pier.dxf",
+        "",
+        Some("sample-bridge-pier.cad-photos/x.jpg"),
+    );
+    let missing = missing.replace("millimeters", "meters");
+    ws.put_markup(Some(&bridge), Some(&etag), None, &missing)
+        .unwrap();
+    for kind in ["report_pdf", "report_docx"] {
+        let failed = ws.export_bytes(kind, None, Some(&bridge), NOW).unwrap_err();
+        assert_eq!(failed.status, 500);
+        assert!(failed.message.contains("C-01"), "{failed:?}");
+    }
+}

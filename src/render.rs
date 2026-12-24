@@ -19,6 +19,7 @@ use tiny_skia::{
 };
 
 use crate::diff::{DiffLeaf, DiffReport, DiffStatus};
+use crate::fonts;
 use crate::geom;
 use crate::model::{Drawing, EffectiveStyle, EntityKind, ResolvedLineType, Rgba};
 use crate::spatial::{self, Aabb, Affine2d, Point};
@@ -198,7 +199,10 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
     writeln!(
         w,
         "<style>path{{vector-effect:non-scaling-stroke}}text{{white-space:pre;font-family:{}}}</style>",
-        PREFERRED_FAMILIES.map(|f| format!("'{f}',")).concat() + "sans-serif"
+        fonts::PREFERRED_FAMILIES
+            .map(|f| format!("'{f}',"))
+            .concat()
+            + "sans-serif"
     )?;
     writeln!(
         w,
@@ -859,22 +863,13 @@ const CAP_HEIGHT_EM: f64 = 0.72;
 const LINE_PITCH: f64 = 5.0 / 3.0;
 const DESCENDER: f64 = 0.35;
 
-/// First installed family wins; other scripts and missing glyphs use cosmic-text's fallback.
-const PREFERRED_FAMILIES: [&str; 7] = [
-    "Malgun Gothic",
-    "Apple SD Gothic Neo",
-    "Noto Sans CJK KR",
-    "Noto Sans KR",
-    "NanumGothic",
-    "Nanum Gothic",
-    "DejaVu Sans",
-];
-
 struct TextEngine {
     system: FontSystem,
     buffer: Buffer,
-    family: Family<'static>,
+    family: Option<String>,
     outlines: SwashCache,
+    /// [`fonts::generation`] when the fonts were read.
+    generation: u64,
 }
 
 /// One shaped line, in em units from its left baseline end, y up.
@@ -889,22 +884,20 @@ impl TextEngine {
     const SHAPE_SIZE: f32 = 100.0;
 
     /// The process-wide engine: scanning the installed fonts is too slow for every report crop.
+    /// It is made again once a font is registered.
     fn shared() -> impl std::ops::DerefMut<Target = Self> {
         static ENGINE: LazyLock<Mutex<TextEngine>> =
             LazyLock::new(|| Mutex::new(TextEngine::new()));
-        ENGINE.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
+        if engine.generation != fonts::generation() {
+            *engine = TextEngine::new();
+        }
+        engine
     }
 
     fn new() -> Self {
-        let system = FontSystem::new();
-        let is_installed = |name: &str| {
-            let mut faces = system.db().faces();
-            faces.any(|face| face.families.iter().any(|(family, _)| family == name))
-        };
-        let family = PREFERRED_FAMILIES
-            .into_iter()
-            .find(|name| is_installed(name))
-            .map_or(Family::SansSerif, Family::Name);
+        let generation = fonts::generation();
+        let (system, family) = fonts::new_font_system();
         let mut buffer = Buffer::new_empty(Metrics::new(Self::SHAPE_SIZE, Self::SHAPE_SIZE));
         buffer.set_wrap(Wrap::None);
         Self {
@@ -912,6 +905,7 @@ impl TextEngine {
             buffer,
             family,
             outlines: SwashCache::new(),
+            generation,
         }
     }
 
@@ -922,7 +916,8 @@ impl TextEngine {
         }
         // Control characters and paragraph separators would split the line again.
         let text = line.replace(|c: char| c.is_control() || c == '\u{2029}', " ");
-        let attrs = Attrs::new().family(self.family);
+        let family = self.family.as_deref();
+        let attrs = Attrs::new().family(family.map_or(Family::SansSerif, Family::Name));
         self.buffer.set_text(&text, &attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.system, false);
 
