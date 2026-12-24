@@ -1,18 +1,91 @@
 //! DWG/DXF loader translating `acadrust =0.6.9` documents into [`Drawing`].
-//!
-//! Implemented by M1 Worker 2 (`M1-Loader-Info`).
 
+use std::collections::BTreeMap;
+use std::f64::consts::TAU;
 use std::path::Path;
 
-use anyhow::Result;
+use acadrust::entities::mtext_format::parse_mtext;
+use acadrust::entities::{
+    AttachmentPoint, BoundaryEdge, BoundaryPath, EntityCommon, Hatch, HatchStyleType, Insert,
+    MText, Spline, Text, TextHorizontalAlignment, TextVerticalAlignment,
+};
+use acadrust::types::{Color, LineWeight, Matrix3, Vector2, Vector3};
+use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfReader, Entity, EntityType};
+use anyhow::{Result, anyhow, bail};
+use smol_str::SmolStr;
 
-use crate::model::{Drawing, Unit};
+use crate::model::{
+    BlockDef, CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchLoop, HatchStyle,
+    LayerDef, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
+};
+use crate::spatial::{Affine2d, Point};
+
+/// AutoCAD's `LWDEFAULT`, used by layers whose lineweight is "Default".
+const DEFAULT_LINEWEIGHT_MM: f32 = 0.25;
 
 /// Load a DWG or DXF file into an unindexed [`Drawing`] (`spatial::index_drawing` builds bottom-up
 /// block bounding boxes, `FlatBvh` indices, and circular-block cycle diagnostics).
 pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawing> {
-    let _ = (path, input_unit_override);
-    anyhow::bail!("load_raw not implemented yet")
+    let doc = read_document(path)?;
+    let (unit, unit_assumed) = match input_unit_override {
+        Some(unit) => (unit, false),
+        None => match Unit::from_insunits(doc.header.insertion_units) {
+            Some(unit) => (unit, false),
+            None => (Unit::Millimeters, true),
+        },
+    };
+    let mut drawing = Drawing::empty(path.to_path_buf(), unit, unit_assumed);
+    drawing.version = SmolStr::new(format!("{:?}", doc.version));
+    drawing.code_page = SmolStr::new(&doc.header.code_page);
+    drawing.layers = doc
+        .layers
+        .iter()
+        .map(|l| {
+            let name = SmolStr::new(&l.name);
+            let def = LayerDef {
+                name: name.clone(),
+                color: rgba(l.color).unwrap_or(Rgba::WHITE),
+                lineweight_mm: match l.line_weight {
+                    LineWeight::Value(v) => f32::from(v) / 100.0,
+                    _ => DEFAULT_LINEWEIGHT_MM,
+                },
+                linetype: resolve_linetype(&l.line_type),
+                on: !l.flags.off,
+                frozen: l.flags.frozen,
+            };
+            (name, def)
+        })
+        .collect();
+
+    // Register every block name first so nested INSERTs resolve regardless of definition order.
+    let records: Vec<_> = doc
+        .block_records
+        .iter()
+        .filter(|b| !(b.is_layout() || b.is_model_space() || b.is_paper_space()))
+        .collect();
+    drawing.block_index = records
+        .iter()
+        .zip(0u32..)
+        .map(|(b, i)| (SmolStr::new(&b.name), i))
+        .collect();
+
+    let mut translator = Translator {
+        doc: &doc,
+        block_index: &drawing.block_index,
+        skipped: BTreeMap::new(),
+    };
+    drawing.blocks = records
+        .iter()
+        .map(|b| BlockDef {
+            name: SmolStr::new(&b.name),
+            base_point: xy(b.base_point),
+            entities: translator.entities(doc.entities_in_block(&b.name)),
+            ..BlockDef::default()
+        })
+        .collect();
+    drawing.entities = translator.entities(doc.model_space_entities());
+    drawing.skipped_types = translator.skipped;
+    Ok(drawing)
 }
 
 /// Load a DWG or DXF file and build all spatial indices (`load_raw` + `spatial::index_drawing`).
@@ -20,4 +93,718 @@ pub fn load_drawing(path: &Path, input_unit_override: Option<Unit>) -> Result<Dr
     let mut drawing = load_raw(path, input_unit_override)?;
     crate::spatial::index_drawing(&mut drawing);
     Ok(drawing)
+}
+
+fn read_document(path: &Path) -> Result<CadDocument> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let doc = match ext.as_str() {
+        "dwg" => DwgReader::from_file_with_options(
+            path,
+            DwgReadOptions::default().without_roundtrip_data(),
+        )
+        .and_then(|mut reader| reader.read()),
+        "dxf" => DxfReader::from_file(path).and_then(|reader| reader.read()),
+        _ => bail!(
+            "cannot read {}: expected a .dwg or .dxf file",
+            path.display()
+        ),
+    };
+    doc.map_err(|cause| anyhow!("cannot read {}: {cause}", path.display()))
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
+fn rgba(color: Color) -> Option<Rgba> {
+    color.rgb().map(|(r, g, b)| Rgba::rgb(r, g, b))
+}
+
+fn resolve_linetype(name: &str) -> ResolvedLineType {
+    let name = name.to_ascii_uppercase();
+    [
+        ("DASHDOT", ResolvedLineType::DashDot),
+        ("CENTER", ResolvedLineType::Center),
+        ("HIDDEN", ResolvedLineType::Hidden),
+        ("DASH", ResolvedLineType::Dashed),
+        ("DOT", ResolvedLineType::Dot),
+    ]
+    .into_iter()
+    .find_map(|(key, kind)| name.contains(key).then_some(kind))
+    .unwrap_or_default()
+}
+
+// ── Entities ────────────────────────────────────────────────────────────────
+
+struct Translator<'a> {
+    doc: &'a CadDocument,
+    block_index: &'a BTreeMap<SmolStr, u32>,
+    skipped: BTreeMap<SmolStr, usize>,
+}
+
+impl Translator<'_> {
+    fn entities<'e>(&mut self, source: impl Iterator<Item = &'e EntityType>) -> Vec<CadEntity> {
+        let mut out = Vec::new();
+        for e in source {
+            // Attribute values hang off their INSERT, outside the entity stream.
+            if let EntityType::Insert(i) = e
+                && !i.attributes.is_empty()
+            {
+                *self.skipped.entry("ATTRIB".into()).or_insert(0) += i.attributes.len();
+            }
+            match self.kind(e) {
+                Some(kind) => out.push(CadEntity {
+                    handle: e.common().handle.value(),
+                    style: self.style(e.common()),
+                    kind,
+                }),
+                None => *self.skipped.entry(e.entity_type().into()).or_insert(0) += 1,
+            }
+        }
+        out
+    }
+
+    /// `ByLayer` / `ByBlock` stay symbolic; `spatial::resolve_effective_style` inherits them.
+    fn style(&self, common: &EntityCommon) -> RawStyle {
+        // Layer references are case-insensitive in CAD; `Drawing::layers` keys are not.
+        let layer = self
+            .doc
+            .layers
+            .get(&common.layer)
+            .map_or(common.layer.as_str(), |l| l.name.as_str());
+        RawStyle {
+            layer: SmolStr::new(layer),
+            color: match common.color {
+                Color::ByBlock => ColorSpec::ByBlock,
+                color => rgba(color).map_or(ColorSpec::ByLayer, ColorSpec::Fixed),
+            },
+            lineweight: match common.line_weight {
+                LineWeight::ByLayer => LineWeightSpec::ByLayer,
+                LineWeight::ByBlock => LineWeightSpec::ByBlock,
+                LineWeight::Default => LineWeightSpec::Default,
+                LineWeight::Value(v) => LineWeightSpec::Mm(f32::from(v) / 100.0),
+            },
+            linetype: match common.linetype.as_str() {
+                "" => LineTypeSpec::ByLayer,
+                name if name.eq_ignore_ascii_case("ByLayer") => LineTypeSpec::ByLayer,
+                name if name.eq_ignore_ascii_case("ByBlock") => LineTypeSpec::ByBlock,
+                name => LineTypeSpec::Resolved(resolve_linetype(name)),
+            },
+        }
+    }
+
+    /// `None` for unsupported types and INSERTs whose block definition is absent.
+    fn kind(&self, e: &EntityType) -> Option<EntityKind> {
+        Some(match e {
+            EntityType::Line(l) => EntityKind::Line {
+                a: xy(l.start),
+                b: xy(l.end),
+            },
+            EntityType::LwPolyline(p) => EntityKind::Polyline {
+                verts: map_vertices(
+                    ocs(p.normal, p.elevation),
+                    p.vertices.iter().map(|v| (xy2(v.location), v.bulge)),
+                    p.is_closed,
+                ),
+                closed: p.is_closed,
+            },
+            // Spline-fit polylines also carry their undrawn control frame.
+            EntityType::Polyline2D(p) => EntityKind::Polyline {
+                verts: map_vertices(
+                    ocs(p.normal, p.elevation),
+                    p.vertices
+                        .iter()
+                        .filter(|v| !is_spline_frame(i32::from(v.flags.bits())))
+                        .map(|v| (xy(v.location), v.bulge)),
+                    p.is_closed(),
+                ),
+                closed: p.is_closed(),
+            },
+            EntityType::Polyline(p) => EntityKind::Polyline {
+                verts: p
+                    .vertices
+                    .iter()
+                    .filter(|v| !is_spline_frame(i32::from(v.flags.bits())))
+                    .map(|v| (xy(v.location), 0.0))
+                    .collect(),
+                closed: p.is_closed(),
+            },
+            EntityType::Polyline3D(p) => EntityKind::Polyline {
+                verts: p
+                    .vertices
+                    .iter()
+                    .filter(|v| !is_spline_frame(v.flags))
+                    .map(|v| (xy(v.position), 0.0))
+                    .collect(),
+                closed: p.is_closed(),
+            },
+            EntityType::Circle(c) => {
+                let m = ocs(c.normal, c.center.z);
+                let center = m.apply(xy(c.center));
+                if is_conformal(m) {
+                    EntityKind::Circle {
+                        center,
+                        radius: c.radius,
+                    }
+                } else {
+                    tilted_circle(m, center, c.radius, 0.0, TAU)
+                }
+            }
+            EntityType::Arc(a) => {
+                let m = ocs(a.normal, a.center.z);
+                let center = m.apply(xy(a.center));
+                let (start, end) = ccw_range(a.start_angle, a.end_angle);
+                if is_conformal(m) {
+                    let (start, end) = map_angles(m, start, end);
+                    let (start_rad, end_rad) = ascending(start, end);
+                    EntityKind::Arc {
+                        center,
+                        radius: a.radius,
+                        start_rad,
+                        end_rad,
+                    }
+                } else {
+                    tilted_circle(m, center, a.radius, start, end)
+                }
+            }
+            EntityType::Ellipse(e) => {
+                let minor = e.normal.normalize().cross(&e.major_axis) * e.minor_axis_ratio;
+                let (start, end) = ccw_range(e.start_parameter, e.end_parameter);
+                let conic = Conic::new(xy(e.major_axis), xy(minor), start, end);
+                conic.into_ellipse(xy(e.center))
+            }
+            EntityType::Spline(s) => spline_kind(s),
+            EntityType::Hatch(h) => hatch_kind(h),
+            EntityType::Text(t) => text_kind(t),
+            EntityType::MText(t) => mtext_kind(t),
+            EntityType::Insert(i) => self.insert_kind(i)?,
+            _ => return None,
+        })
+    }
+
+    fn insert_kind(&self, i: &Insert) -> Option<EntityKind> {
+        let block = self.doc.block_records.get(&i.block_name)?;
+        Some(EntityKind::Insert {
+            block_idx: *self.block_index.get(block.name.as_str())?,
+            origin: xy(i.insert_point),
+            sx: i.x_scale(),
+            sy: i.y_scale(),
+            rotation: i.rotation,
+            ocs: ocs(i.normal, i.insert_point.z),
+            cols: i.column_count.max(1),
+            rows: i.row_count.max(1),
+            col_spacing: i.column_spacing,
+            row_spacing: i.row_spacing,
+        })
+    }
+}
+
+fn is_spline_frame(vertex_flags: i32) -> bool {
+    vertex_flags & 16 != 0
+}
+
+fn text_kind(t: &Text) -> EntityKind {
+    use TextHorizontalAlignment as H;
+    use TextVerticalAlignment as V;
+    let h_align = match t.horizontal_alignment {
+        H::Left | H::Aligned | H::Fit => 0,
+        H::Center | H::Middle => 1,
+        H::Right => 2,
+    };
+    let v_align = match t.vertical_alignment {
+        V::Baseline if t.horizontal_alignment == H::Middle => 2,
+        V::Baseline => 0,
+        V::Bottom => 1,
+        V::Middle => 2,
+        V::Top => 3,
+    };
+    // Aligned/Fit keep the first point as their baseline start; every other
+    // non-default justification is anchored at the second alignment point.
+    let anchor = if (h_align, v_align) == (0, 0) {
+        t.insertion_point
+    } else {
+        t.alignment_point.unwrap_or(t.insertion_point)
+    };
+    let m = ocs(t.normal, anchor.z);
+    let (sin, cos) = t.rotation.sin_cos();
+    text_entity(
+        m.apply(xy(anchor)),
+        t.height,
+        linear(m, Point::new(cos, sin)),
+        det(m) < 0.0,
+        TextAlign { h_align, v_align },
+        SmolStr::new(&t.value),
+        false,
+    )
+}
+
+fn mtext_kind(t: &MText) -> EntityKind {
+    use AttachmentPoint as A;
+    let (h_align, v_align) = match t.attachment_point {
+        A::TopLeft => (0, 3),
+        A::TopCenter => (1, 3),
+        A::TopRight => (2, 3),
+        A::MiddleLeft => (0, 2),
+        A::MiddleCenter => (1, 2),
+        A::MiddleRight => (2, 2),
+        A::BottomLeft => (0, 1),
+        A::BottomCenter => (1, 1),
+        A::BottomRight => (2, 1),
+    };
+    // MTEXT position and rotation are already in WCS.
+    let (sin, cos) = t.rotation.sin_cos();
+    text_entity(
+        xy(t.insertion_point),
+        t.height,
+        Point::new(cos, sin),
+        t.normal.z < 0.0,
+        TextAlign { h_align, v_align },
+        SmolStr::new(parse_mtext(&t.value, true).to_plain_text()),
+        true,
+    )
+}
+
+/// Text seen from behind (`mirrored`) runs backwards from its anchor. Turning the baseline around and
+/// swapping left/right keeps the exact text box while the content stays readable.
+fn text_entity(
+    pos: Point,
+    height: f64,
+    dir: Point,
+    mirrored: bool,
+    mut align: TextAlign,
+    content: SmolStr,
+    is_mtext: bool,
+) -> EntityKind {
+    let rotation = if mirrored {
+        align.h_align = 2 - align.h_align;
+        (-dir.y).atan2(-dir.x)
+    } else {
+        dir.y.atan2(dir.x)
+    };
+    EntityKind::Text {
+        pos,
+        height,
+        rotation,
+        align,
+        content,
+        is_mtext,
+    }
+}
+
+fn hatch_kind(h: &Hatch) -> EntityKind {
+    let m = ocs(h.normal, h.elevation);
+    EntityKind::Hatch {
+        style: match h.style {
+            HatchStyleType::Normal => HatchStyle::Normal,
+            HatchStyleType::Outer => HatchStyle::Outer,
+            HatchStyleType::Ignore => HatchStyle::Ignore,
+        },
+        loops: h.paths.iter().map(|p| hatch_loop(p, m)).collect(),
+        solid: h.is_solid,
+        pattern: SmolStr::new(&h.pattern.name),
+        acadrust_area: h.area(),
+    }
+}
+
+/// Edges keep their traversal direction: `end - start` is the signed sweep (negative when `!ccw`).
+fn hatch_loop(path: &BoundaryPath, m: Affine2d) -> HatchLoop {
+    let mut closed = !path.flags.is_not_closed();
+    let mut polyline = None;
+    let mut edges = Vec::new();
+    for edge in &path.edges {
+        match edge {
+            BoundaryEdge::Polyline(p) => {
+                closed = p.is_closed;
+                let verts = p.vertices.iter().map(|v| (xy(*v), v.z));
+                polyline = Some(map_vertices(m, verts, p.is_closed));
+            }
+            BoundaryEdge::Line(l) => edges.push(HatchEdge::Line {
+                a: m.apply(xy2(l.start)),
+                b: m.apply(xy2(l.end)),
+            }),
+            BoundaryEdge::CircularArc(a) => {
+                let center = m.apply(xy2(a.center));
+                let (start, end) = edge_range(a.start_angle, a.end_angle, a.counter_clockwise);
+                edges.push(if is_conformal(m) {
+                    let (start_rad, end_rad) = map_angles(m, start, end);
+                    HatchEdge::Arc {
+                        center,
+                        radius: a.radius,
+                        start_rad,
+                        end_rad,
+                        ccw: end_rad > start_rad,
+                    }
+                } else {
+                    let u = linear(m, Point::new(a.radius, 0.0));
+                    let v = linear(m, Point::new(0.0, a.radius));
+                    Conic::new(u, v, start, end).into_edge(center)
+                });
+            }
+            BoundaryEdge::EllipticArc(e) => {
+                let major = xy2(e.major_axis_endpoint);
+                let k = e.minor_axis_ratio;
+                let (start, end) = edge_range(e.start_angle, e.end_angle, e.counter_clockwise);
+                let u = linear(m, major);
+                let v = linear(m, Point::new(-major.y * k, major.x * k));
+                let conic = Conic::new(u, v, start, end);
+                edges.push(conic.into_edge(m.apply(xy2(e.center))));
+            }
+            BoundaryEdge::Spline(s) => {
+                let points = if s.control_points.len() >= 2 {
+                    // Hatch spline control points carry their weight in `z`.
+                    let poles: Vec<_> = s
+                        .control_points
+                        .iter()
+                        .map(|p| homogeneous(*p, if s.rational { p.z } else { 1.0 }))
+                        .collect();
+                    sample_nurbs(s.degree, &poles, &s.knots)
+                } else {
+                    let lift = |v: Vector2| Vector3::new(v.x, v.y, 0.0);
+                    let fit: Vec<_> = s.fit_points.iter().map(|p| lift(*p)).collect();
+                    sample_fit_points(&fit, lift(s.start_tangent), lift(s.end_tangent), 0)
+                };
+                edges.push(HatchEdge::Spline {
+                    points: points.into_iter().map(|p| m.apply(p)).collect(),
+                });
+            }
+        }
+    }
+    HatchLoop {
+        is_external: path.flags.is_external(),
+        is_outermost: path.flags.is_outermost(),
+        polyline,
+        edges: edges.into(),
+        closed,
+    }
+}
+
+// ── OCS projection ──────────────────────────────────────────────────────────
+
+fn xy(v: Vector3) -> Point {
+    Point::new(v.x, v.y)
+}
+
+fn xy2(v: Vector2) -> Point {
+    Point::new(v.x, v.y)
+}
+
+/// OCS → WCS plan projection by the DXF Arbitrary Axis Algorithm for geometry at `elevation`.
+/// The determinant of the linear part equals the unit normal's `z`.
+fn ocs(normal: Vector3, elevation: f64) -> Affine2d {
+    // An all-zero extrusion means "not set", i.e. the default +Z.
+    if normal.x.abs() < 1e-9 && normal.y.abs() < 1e-9 && normal.z >= 0.0 {
+        return Affine2d::IDENTITY;
+    }
+    let axes = Matrix3::arbitrary_axis(normal);
+    let (ax, ay) = (axes * Vector3::UNIT_X, axes * Vector3::UNIT_Y);
+    let shift = normal.normalize() * elevation;
+    Affine2d {
+        a: ax.x,
+        b: ay.x,
+        c: ax.y,
+        d: ay.y,
+        tx: shift.x,
+        ty: shift.y,
+    }
+}
+
+fn det(m: Affine2d) -> f64 {
+    m.a * m.d - m.b * m.c
+}
+
+/// The normal is ±Z, so circles stay circles (possibly mirrored).
+fn is_conformal(m: Affine2d) -> bool {
+    det(m).abs() > 1.0 - 1e-9
+}
+
+fn linear(m: Affine2d, p: Point) -> Point {
+    Point::new(m.a * p.x + m.b * p.y, m.c * p.x + m.d * p.y)
+}
+
+/// Bulges flip sign under reflection; under a tilted normal arcs stop being circular and are
+/// flattened before projection.
+fn map_vertices(
+    m: Affine2d,
+    verts: impl Iterator<Item = (Point, f64)>,
+    closed: bool,
+) -> Box<[(Point, f64)]> {
+    if is_conformal(m) {
+        let sign = det(m).signum();
+        return verts.map(|(p, b)| (m.apply(p), b * sign)).collect();
+    }
+    let verts: Vec<_> = verts.collect();
+    let mut out = Vec::with_capacity(verts.len());
+    for (i, &(p0, bulge)) in verts.iter().enumerate() {
+        out.push((m.apply(p0), 0.0));
+        let is_last = i + 1 == verts.len();
+        if bulge == 0.0 || (is_last && !closed) {
+            continue;
+        }
+        let p1 = verts[(i + 1) % verts.len()].0;
+        let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+        let cx = (p0.x + p1.x) * 0.5 - k * (p1.y - p0.y);
+        let cy = (p0.y + p1.y) * 0.5 + k * (p1.x - p0.x);
+        let sweep = 4.0 * bulge.atan();
+        let steps = (sweep.abs() / TAU * 128.0).ceil().max(2.0) as usize;
+        for j in 1..steps {
+            let (sin, cos) = (sweep * j as f64 / steps as f64).sin_cos();
+            let (dx, dy) = (p0.x - cx, p0.y - cy);
+            let p = Point::new(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+            out.push((m.apply(p), 0.0));
+        }
+    }
+    out.into()
+}
+
+/// CCW range with `start` in `[0, 2pi)`; coincident ends mean a full turn.
+fn ccw_range(start: f64, end: f64) -> (f64, f64) {
+    let sweep = (end - start).rem_euclid(TAU);
+    let sweep = if sweep < 1e-12 { TAU } else { sweep };
+    let start = start.rem_euclid(TAU);
+    (start, start + sweep)
+}
+
+/// Hatch edges store clockwise arcs with negated angles.
+fn edge_range(start: f64, end: f64, ccw: bool) -> (f64, f64) {
+    let (start, end) = ccw_range(start, end);
+    if ccw { (start, end) } else { (-start, -end) }
+}
+
+/// Angles seen after a conformal map, preserving traversal direction.
+fn map_angles(m: Affine2d, start: f64, end: f64) -> (f64, f64) {
+    let (turn, sign) = (m.c.atan2(m.a), det(m).signum());
+    (turn + sign * start, turn + sign * end)
+}
+
+/// The same angular range traversed CCW, with `start` in `[0, 2pi)`.
+fn ascending(start: f64, end: f64) -> (f64, f64) {
+    let from = start.min(end).rem_euclid(TAU);
+    (from, from + (end - start).abs())
+}
+
+fn tilted_circle(m: Affine2d, center: Point, radius: f64, start: f64, end: f64) -> EntityKind {
+    let u = linear(m, Point::new(radius, 0.0));
+    let v = linear(m, Point::new(0.0, radius));
+    Conic::new(u, v, start, end).into_ellipse(center)
+}
+
+/// `center + u cos t + v sin t` reduced to principal axes: `minor = ratio * perp(major)`, `ratio <= 1`.
+struct Conic {
+    major: Point,
+    ratio: f64,
+    start: f64,
+    end: f64,
+}
+
+impl Conic {
+    fn new(u: Point, v: Point, start: f64, end: f64) -> Self {
+        let (uu, vv) = (u.x * u.x + u.y * u.y, v.x * v.x + v.y * v.y);
+        let (skew, stretch) = (2.0 * (u.x * v.x + u.y * v.y), uu - vv);
+        // Conjugate axes that are already principal (or a circle's) need no turn.
+        let turn = if skew.abs().max(stretch.abs()) < 1e-12 * (uu + vv) {
+            0.0
+        } else {
+            0.5 * skew.atan2(stretch)
+        };
+        let (sin, cos) = turn.sin_cos();
+        let major = Point::new(u.x * cos + v.x * sin, u.y * cos + v.y * sin);
+        let minor = Point::new(v.x * cos - u.x * sin, v.y * cos - u.y * sin);
+        let sign = if major.x * minor.y - major.y * minor.x < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        Self {
+            major,
+            ratio: minor.x.hypot(minor.y) / major.x.hypot(major.y),
+            start: sign * (start - turn),
+            end: sign * (end - turn),
+        }
+    }
+
+    fn into_ellipse(self, center: Point) -> EntityKind {
+        let (start_param, end_param) = ascending(self.start, self.end);
+        EntityKind::Ellipse {
+            center,
+            major_axis: self.major,
+            ratio: self.ratio,
+            start_param,
+            end_param,
+        }
+    }
+
+    fn into_edge(self, center: Point) -> HatchEdge {
+        HatchEdge::EllipseArc {
+            center,
+            major_axis: self.major,
+            ratio: self.ratio,
+            start_param: self.start,
+            end_param: self.end,
+            ccw: self.end > self.start,
+        }
+    }
+}
+
+// ── Splines ─────────────────────────────────────────────────────────────────
+
+fn spline_kind(s: &Spline) -> EntityKind {
+    let rational =
+        s.weights.len() == s.control_points.len() && s.weights.iter().any(|w| *w != s.weights[0]);
+    let sampled = if s.control_points.len() >= 2 {
+        let poles: Vec<_> = s
+            .control_points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| homogeneous(*p, if rational { s.weights[i] } else { 1.0 }))
+            .collect();
+        // DWG stores periodic cubics with one knot per span; acadrust expands them linearly,
+        // which is exact on homogeneous poles.
+        let mut periodic = Spline {
+            degree: s.degree,
+            knots: s.knots.clone(),
+            control_points: poles.clone(),
+            ..Spline::new()
+        };
+        periodic.flags.periodic = s.flags.periodic;
+        match periodic.periodic_to_clamped_cubic() {
+            Some((poles, knots)) => sample_nurbs(3, &poles, &knots),
+            None => sample_nurbs(s.degree, &poles, &s.knots),
+        }
+    } else {
+        let ends = (s.begin_tangent, s.end_tangent);
+        sample_fit_points(&s.fit_points, ends.0, ends.1, s.knot_parameterization)
+    };
+    EntityKind::Spline {
+        degree: s.degree as u16,
+        closed: s.flags.closed,
+        control_points: s.control_points.iter().map(|p| xy(*p)).collect(),
+        weights: rational.then(|| s.weights.as_slice().into()),
+        knots: s.knots.as_slice().into(),
+        fit_points: s.fit_points.iter().map(|p| xy(*p)).collect(),
+        sampled: sampled.into(),
+    }
+}
+
+/// Plan-projected homogeneous pole `(w x, w y, w)`.
+fn homogeneous(p: Vector3, w: f64) -> Vector3 {
+    Vector3::new(p.x * w, p.y * w, w)
+}
+
+/// Samples per polynomial span: 32 on simple curves, fewer on curves already split into many spans.
+fn steps_per_span(spans: usize) -> usize {
+    (256 / spans.max(1)).clamp(8, 32)
+}
+
+/// Evaluate a NURBS curve over its whole domain with de Boor's algorithm.
+fn sample_nurbs(degree: i32, poles: &[Vector3], knots: &[f64]) -> Vec<Point> {
+    let n = poles.len();
+    let p = (degree.max(1) as usize).min(n - 1);
+    let clamped;
+    let knots = if knots.len() == n + p + 1 && knots.is_sorted() && knots[p] < knots[n] {
+        knots
+    } else {
+        clamped = Spline::generate_clamped_knots(p, n);
+        &clamped
+    };
+    let eval = |span: usize, t: f64| {
+        let mut d = poles[span - p..=span].to_vec();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = j + span - p;
+                let a = (t - knots[i]) / (knots[i + p + 1 - r] - knots[i]);
+                d[j] = d[j - 1] * (1.0 - a) + d[j] * a;
+            }
+        }
+        Point::new(d[p].x / d[p].z, d[p].y / d[p].z)
+    };
+    let spans: Vec<_> = (p..n).filter(|&i| knots[i] < knots[i + 1]).collect();
+    let steps = if p == 1 {
+        1
+    } else {
+        steps_per_span(spans.len())
+    };
+    let mut out = vec![eval(spans[0], knots[p])];
+    for span in spans {
+        let (t0, t1) = (knots[span], knots[span + 1]);
+        out.extend((1..=steps).map(|j| eval(span, t0 + (t1 - t0) * j as f64 / steps as f64)));
+    }
+    out
+}
+
+/// C2 cubic through the fit points: end tangents where given (stored as the curve's derivative),
+/// natural ends otherwise.
+/// `parameterization` is DWG's knot rule (0 chord, 1 square-root chord, 2 uniform).
+fn sample_fit_points(
+    fit: &[Vector3],
+    begin: Vector3,
+    end: Vector3,
+    parameterization: i32,
+) -> Vec<Point> {
+    let mut q = fit.to_vec();
+    q.dedup_by(|a, b| (*a - *b).length() < 1e-12);
+    if q.len() < 2 {
+        return q.into_iter().map(xy).collect();
+    }
+    let last = q.len() - 1;
+    let h: Vec<f64> = q
+        .windows(2)
+        .map(|w| (w[1] - w[0]).length())
+        .map(|chord| match parameterization {
+            1 => chord.sqrt(),
+            2 => 1.0,
+            _ => chord,
+        })
+        .collect();
+    let slope: Vec<Vector3> = (0..last)
+        .map(|i| (q[i + 1] - q[i]) * (1.0 / h[i]))
+        .collect();
+
+    // Tridiagonal system (lower, diagonal, upper, rhs) for the derivative at every fit point.
+    let end_row = |tangent: Vector3, slope: Vector3| {
+        if tangent == Vector3::ZERO {
+            (2.0, 1.0, slope * 3.0)
+        } else {
+            (1.0, 0.0, tangent)
+        }
+    };
+    let (d0, u0, r0) = end_row(begin, slope[0]);
+    let mut rows = vec![(0.0, d0, u0, r0)];
+    rows.extend((1..last).map(|i| {
+        let rhs = (slope[i - 1] * h[i] + slope[i] * h[i - 1]) * 3.0;
+        (h[i], 2.0 * (h[i - 1] + h[i]), h[i - 1], rhs)
+    }));
+    let (dn, ln, rn) = end_row(end, slope[last - 1]);
+    rows.push((ln, dn, 0.0, rn));
+    for i in 1..rows.len() {
+        let (_, d, u, r) = rows[i - 1];
+        let f = rows[i].0 / d;
+        rows[i].1 -= f * u;
+        rows[i].3 = rows[i].3 - r * f;
+    }
+    let mut m = vec![Vector3::ZERO; rows.len()];
+    for i in (0..rows.len()).rev() {
+        let (_, d, u, r) = rows[i];
+        let next = if i < last {
+            m[i + 1] * u
+        } else {
+            Vector3::ZERO
+        };
+        m[i] = (r - next) * (1.0 / d);
+    }
+
+    let steps = steps_per_span(last);
+    let mut out = vec![xy(q[0])];
+    for i in 0..last {
+        out.extend((1..=steps).map(|j| {
+            let t = j as f64 / steps as f64;
+            let (t2, t3) = (t * t, t * t * t);
+            xy(q[i] * (2.0 * t3 - 3.0 * t2 + 1.0)
+                + m[i] * ((t3 - 2.0 * t2 + t) * h[i])
+                + q[i + 1] * (3.0 * t2 - 2.0 * t3)
+                + m[i + 1] * ((t3 - t2) * h[i]))
+        }));
+    }
+    out
 }
