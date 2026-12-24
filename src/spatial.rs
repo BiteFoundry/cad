@@ -8,12 +8,12 @@ use smol_str::SmolStr;
 
 use crate::geom;
 use crate::model::{
-    BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, LayerDef, LeafKey,
-    LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba,
+    BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace,
+    LeafKey, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba,
 };
 
 /// 2D point in model-space `f64` coordinates (`+Y` up).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
@@ -530,21 +530,25 @@ pub fn index_drawing(drawing: &mut Drawing) {
     }
     drawing.blocks = indexer.blocks;
     drawing.skipped_cycles = indexer.cycles;
-    drawing.entity_bboxes = drawing
-        .entities
+    drawing.entity_bboxes = root_bboxes(&drawing.entities, &drawing.blocks);
+    drawing.world_bbox = union_all(&drawing.entity_bboxes);
+    drawing.bvh = FlatBvh::build(&drawing.entity_bboxes);
+}
+
+/// Bounds of Model Space or layout entities over already indexed `blocks`.
+fn root_bboxes(entities: &[CadEntity], blocks: &[BlockDef]) -> Vec<Aabb> {
+    entities
         .iter()
         .map(|e| {
-            match InsertGrid::new(&e.kind, &drawing.blocks, Affine2d::IDENTITY) {
-                Some(grid) => drawing.blocks[grid.block_idx as usize]
+            match InsertGrid::new(&e.kind, blocks, Affine2d::IDENTITY) {
+                Some(grid) => blocks[grid.block_idx as usize]
                     .local_bbox
                     .map(|b| grid.bbox(b)),
                 None => geom::entity_local_bbox(e),
             }
             .unwrap_or(Aabb::EMPTY)
         })
-        .collect();
-    drawing.world_bbox = union_all(&drawing.entity_bboxes);
-    drawing.bvh = FlatBvh::build(&drawing.entity_bboxes);
+        .collect()
 }
 
 fn union_all(boxes: &[Aabb]) -> Option<Aabb> {
@@ -691,8 +695,8 @@ impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
     fn walk(
         &mut self,
         entities: &'a [CadEntity],
-        bboxes: &'a [Aabb],
-        bvh: &'a FlatBvh,
+        bboxes: &[Aabb],
+        bvh: &FlatBvh,
         xform: Affine2d,
         parent: Option<&EffectiveStyle>,
     ) {
@@ -807,9 +811,33 @@ pub fn walk_all_leaves<'a>(drawing: &'a Drawing, on_leaf: &mut impl FnMut(Visite
     .walk_model_space();
 }
 
+/// Traverse every leaf entity of a Paper Space `layout` losslessly, in drawing order and in the
+/// layout's own coordinates. Requires [`index_drawing`].
+pub fn walk_layout_leaves<'a>(
+    drawing: &'a Drawing,
+    layout: &'a LayoutSpace,
+    on_leaf: &mut impl FnMut(VisitedLeaf<'a>),
+) {
+    Walker {
+        drawing,
+        view: None,
+        min_extent: 0.0,
+        ancestors: Vec::new(),
+        path: Vec::new(),
+        on_leaf,
+    }
+    .walk(
+        &layout.entities,
+        &root_bboxes(&layout.entities, &drawing.blocks),
+        &FlatBvh::default(),
+        Affine2d::IDENTITY,
+        None,
+    );
+}
+
 /// Traverse every visible `INSERT` / `MINSERT` placement (including nested and empty blocks,
-/// skipping cyclic block references), calling `on_insert(block_name, &effective_style, placements)`
-/// where `placements = cols * rows * parent_multiplier`.
+/// skipping cyclic block references and the anonymous blocks drawn for dimensions and tables),
+/// calling `on_insert(block_name, &effective_style, placements)` where `placements = cols * rows * parent_multiplier`.
 pub fn walk_all_inserts(
     drawing: &Drawing,
     on_insert: &mut impl FnMut(&str, &EffectiveStyle, usize),
@@ -836,7 +864,10 @@ pub fn walk_all_inserts(
                 let Some(block) = drawing.blocks.get(block_idx as usize) else {
                     continue;
                 };
-                if ancestors.contains(&block_idx) {
+                if ancestors.contains(&block_idx)
+                    || block.name.starts_with("*D")
+                    || block.name.starts_with("*T")
+                {
                     continue;
                 }
                 let style = resolve_effective_style(drawing, &entity.style, parent);

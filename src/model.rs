@@ -330,6 +330,27 @@ pub struct BlockDef {
     pub bvh: FlatBvh,
 }
 
+/// Attribute values of one `INSERT` placed directly in Model Space or a Paper Space layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttrInstance {
+    /// `"Model"` or the Paper Space layout name.
+    pub layout: SmolStr,
+    pub block_name: SmolStr,
+    pub layer: SmolStr,
+    /// Handle of the owning `INSERT`.
+    pub handle: u64,
+    pub pos: Point,
+    /// `(tag, value)` in file order.
+    pub values: Vec<(SmolStr, SmolStr)>,
+}
+
+/// Entities of one Paper Space layout, kept apart from Model Space.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutSpace {
+    pub name: SmolStr,
+    pub entities: Vec<CadEntity>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Drawing {
     pub source_path: PathBuf,
@@ -346,6 +367,8 @@ pub struct Drawing {
     pub bvh: FlatBvh,
     pub skipped_types: BTreeMap<SmolStr, usize>,
     pub skipped_cycles: Vec<SmolStr>,
+    pub attrs: Vec<AttrInstance>,
+    pub layouts: Vec<LayoutSpace>,
 }
 
 impl Drawing {
@@ -365,6 +388,8 @@ impl Drawing {
             bvh: FlatBvh::default(),
             skipped_types: BTreeMap::new(),
             skipped_cycles: Vec::new(),
+            attrs: Vec::new(),
+            layouts: Vec::new(),
         }
     }
 }

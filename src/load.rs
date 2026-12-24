@@ -6,17 +6,21 @@ use std::path::Path;
 
 use acadrust::entities::mtext_format::parse_mtext;
 use acadrust::entities::{
-    AttachmentPoint, BoundaryEdge, BoundaryPath, EntityCommon, Hatch, HatchStyleType, Insert,
-    MText, Spline, Text, TextHorizontalAlignment, TextVerticalAlignment,
+    AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, DimensionBase, EntityCommon,
+    Hatch, HatchStyleType, HooklineDirection, HorizontalAlignment, Insert, Leader, MText, Spline,
+    Text, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment,
 };
+use acadrust::objects::ObjectType;
+use acadrust::tables::DimStyle;
 use acadrust::types::{Color, LineWeight, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfReader, Entity, EntityType};
 use anyhow::{Result, anyhow, bail};
 use smol_str::SmolStr;
 
 use crate::model::{
-    BlockDef, CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchLoop, HatchStyle,
-    LayerDef, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
+    AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchLoop,
+    HatchStyle, LayerDef, LayoutSpace, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType,
+    Rgba, TextAlign, Unit,
 };
 use crate::spatial::{Affine2d, Point};
 
@@ -73,18 +77,40 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
         doc: &doc,
         block_index: &drawing.block_index,
         skipped: BTreeMap::new(),
+        attrs: Vec::new(),
     };
     drawing.blocks = records
         .iter()
         .map(|b| BlockDef {
             name: SmolStr::new(&b.name),
             base_point: xy(b.base_point),
-            entities: translator.entities(doc.entities_in_block(&b.name)),
+            entities: translator.entities(doc.entities_in_block(&b.name), None),
             ..BlockDef::default()
         })
         .collect();
-    drawing.entities = translator.entities(doc.model_space_entities());
-    drawing.skipped_types = translator.skipped;
+    drawing.entities = translator.entities(doc.model_space_entities(), Some("Model"));
+    // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
+    drawing.skipped_types = std::mem::take(&mut translator.skipped);
+    let layout_names: BTreeMap<_, _> = doc
+        .objects
+        .values()
+        .filter_map(|o| match o {
+            ObjectType::Layout(l) => Some((l.handle, SmolStr::new(&l.name))),
+            _ => None,
+        })
+        .collect();
+    drawing.layouts = doc
+        .block_records
+        .iter()
+        .filter(|b| b.is_paper_space())
+        .map(|b| {
+            let name = layout_names.get(&b.layout).cloned();
+            let name = name.unwrap_or_else(|| SmolStr::new(&b.name));
+            let entities = translator.entities(doc.entities_in_block(&b.name), Some(&name));
+            LayoutSpace { name, entities }
+        })
+        .collect();
+    drawing.attrs = translator.attrs;
     Ok(drawing)
 }
 
@@ -142,18 +168,18 @@ struct Translator<'a> {
     doc: &'a CadDocument,
     block_index: &'a BTreeMap<SmolStr, u32>,
     skipped: BTreeMap<SmolStr, usize>,
+    attrs: Vec<AttrInstance>,
 }
 
 impl Translator<'_> {
-    fn entities<'e>(&mut self, source: impl Iterator<Item = &'e EntityType>) -> Vec<CadEntity> {
+    /// `current_space` names the layout being translated; `None` inside block definitions.
+    fn entities<'e>(
+        &mut self,
+        source: impl Iterator<Item = &'e EntityType>,
+        current_space: Option<&str>,
+    ) -> Vec<CadEntity> {
         let mut out = Vec::new();
         for e in source {
-            // Attribute values hang off their INSERT, outside the entity stream.
-            if let EntityType::Insert(i) = e
-                && !i.attributes.is_empty()
-            {
-                *self.skipped.entry("ATTRIB".into()).or_insert(0) += i.attributes.len();
-            }
             match self.kind(e) {
                 Some(kind) => out.push(CadEntity {
                     handle: e.common().handle.value(),
@@ -162,6 +188,30 @@ impl Translator<'_> {
                     kind,
                 }),
                 None => *self.skipped.entry(e.entity_type().into()).or_insert(0) += 1,
+            }
+            // Attribute values hang off their INSERT, outside the entity stream.
+            let EntityType::Insert(i) = e else { continue };
+            out.extend(i.attributes.iter().map(|a| CadEntity {
+                handle: a.common.handle.value(),
+                style: self.style(&a.common),
+                visible: !a.common.invisible && !a.flags.invisible,
+                kind: attribute_kind(a),
+            }));
+            if let Some(space) = current_space
+                && !i.attributes.is_empty()
+            {
+                self.attrs.push(AttrInstance {
+                    layout: SmolStr::new(space),
+                    block_name: SmolStr::new(&i.block_name),
+                    layer: self.style(&i.common).layer,
+                    handle: i.common.handle.value(),
+                    pos: xy(i.insert_point),
+                    values: i
+                        .attributes
+                        .iter()
+                        .map(|a| (SmolStr::new(&a.tag), SmolStr::new(&a.value)))
+                        .collect(),
+                });
             }
         }
         out
@@ -281,14 +331,139 @@ impl Translator<'_> {
             EntityType::Text(t) => text_kind(t),
             EntityType::MText(t) => mtext_kind(t),
             EntityType::Insert(i) => self.insert_kind(i)?,
+            // The anonymous `*D` block holds the drawn dimension in its owner's coordinates.
+            EntityType::Dimension(d) => self
+                .block_at(&d.base().block_name, Point::ZERO, 0.0, Affine2d::IDENTITY)
+                .or_else(|| self.dimension_text(d.base()))?,
+            EntityType::Table(t) => {
+                let dir = t.horizontal_direction;
+                let m = ocs(t.normal, t.insertion_point.z);
+                // DWG references the anonymous `*T` block by handle only.
+                let name = self
+                    .doc
+                    .block_records
+                    .iter()
+                    .find(|b| Some(b.handle) == t.block_record_handle)
+                    .map_or(&t.block_name, |b| &b.name);
+                self.block_at(name, xy(t.insertion_point), dir.y.atan2(dir.x), m)?
+            }
+            EntityType::Leader(l) if l.vertices.len() >= 2 => self.leader_kind(l),
+            EntityType::MultiLeader(m) if m.context.has_text_contents => EntityKind::Text {
+                pos: xy(m.context.text_location),
+                height: m.context.text_height,
+                rotation: m.context.text_rotation,
+                align: TextAlign {
+                    h_align: 0,
+                    v_align: 3,
+                },
+                content: SmolStr::new(parse_mtext(&m.context.text_string, true).to_plain_text()),
+                is_mtext: true,
+            },
+            // Corners are stored in bow-tie order.
+            EntityType::Solid(s) => EntityKind::Polyline {
+                verts: map_vertices(
+                    ocs(s.normal, s.first_corner.z),
+                    [
+                        s.first_corner,
+                        s.second_corner,
+                        s.fourth_corner,
+                        s.third_corner,
+                    ]
+                    .into_iter()
+                    .map(|c| (xy(c), 0.0)),
+                    true,
+                ),
+                closed: true,
+            },
             _ => return None,
         })
     }
 
-    fn insert_kind(&self, i: &Insert) -> Option<EntityKind> {
-        let block = self.doc.block_records.get(&i.block_name)?;
+    fn block_idx(&self, name: &str) -> Option<u32> {
+        let block = self.doc.block_records.get(name)?;
+        self.block_index.get(block.name.as_str()).copied()
+    }
+
+    /// A single unscaled placement of the block `name`.
+    fn block_at(
+        &self,
+        name: &str,
+        origin: Point,
+        rotation: f64,
+        ocs: Affine2d,
+    ) -> Option<EntityKind> {
         Some(EntityKind::Insert {
-            block_idx: *self.block_index.get(block.name.as_str())?,
+            block_idx: self.block_idx(name)?,
+            origin,
+            sx: 1.0,
+            sy: 1.0,
+            rotation,
+            ocs,
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+        })
+    }
+
+    /// Text of a dimension saved without its `*D` block.
+    fn dimension_text(&self, d: &DimensionBase) -> Option<EntityKind> {
+        let measured = if d.is_angular() {
+            format!("{:.2}°", d.actual_measurement.to_degrees())
+        } else {
+            format!("{:.2}", d.actual_measurement)
+        };
+        let content = match d.text.as_str() {
+            "" | "<>" if d.actual_measurement == 0.0 => return None,
+            "" => measured,
+            // `<>` stands for the measured value.
+            text => parse_mtext(&text.replace("<>", &measured), true).to_plain_text(),
+        };
+        Some(EntityKind::Text {
+            pos: xy(d.text_middle_point),
+            height: self.dim_size(&d.style_name, |s| s.dimtxt),
+            rotation: d.text_rotation,
+            align: TextAlign {
+                h_align: 1,
+                v_align: 2,
+            },
+            content: SmolStr::new(content),
+            is_mtext: true,
+        })
+    }
+
+    /// DXF lists the horizontal hook in front of the text as a vertex; DWG leaves it to be derived.
+    fn leader_kind(&self, l: &Leader) -> EntityKind {
+        let mut verts: Vec<_> = l.vertices.iter().map(|v| (xy(*v), 0.0)).collect();
+        let last = verts.len() - 1;
+        let (from, end, x) = (verts[last - 1].0, verts[last].0, xy(l.horizontal_direction));
+        let (dx, dy) = (end.x - from.x, end.y - from.y);
+        let is_hook_stored = (dx * x.y - dy * x.x).abs() <= 1e-6 * dx.hypot(dy);
+        if l.hookline_enabled && !is_hook_stored {
+            let size = self.dim_size(&l.dimension_style, |s| s.dimasz);
+            let len = match l.hookline_direction {
+                HooklineDirection::Same => size,
+                HooklineDirection::Opposite => -size,
+            };
+            let hook = Point::new(end.x + x.x * len, end.y + x.y * len);
+            verts.insert(last, (hook, 0.0));
+        }
+        EntityKind::Polyline {
+            verts: verts.into(),
+            closed: false,
+        }
+    }
+
+    /// A dimension style length at drawing scale; a scale of 0 marks annotative styles.
+    fn dim_size(&self, style: &str, size: fn(&DimStyle) -> f64) -> f64 {
+        self.doc.dim_styles.get(style).map_or(2.5, |s| {
+            size(s) * if s.dimscale > 0.0 { s.dimscale } else { 1.0 }
+        })
+    }
+
+    fn insert_kind(&self, i: &Insert) -> Option<EntityKind> {
+        Some(EntityKind::Insert {
+            block_idx: self.block_idx(&i.block_name)?,
             origin: xy(i.insert_point),
             sx: i.x_scale(),
             sy: i.y_scale(),
@@ -339,6 +514,35 @@ fn text_kind(t: &Text) -> EntityKind {
         SmolStr::new(&t.value),
         false,
     )
+}
+
+/// ATTRIB is justified exactly like TEXT.
+fn attribute_kind(a: &AttributeEntity) -> EntityKind {
+    use HorizontalAlignment as H;
+    use VerticalAlignment as V;
+    text_kind(&Text {
+        value: a.value.clone(),
+        insertion_point: a.insertion_point,
+        alignment_point: Some(a.alignment_point),
+        height: a.height,
+        rotation: a.rotation,
+        normal: a.normal,
+        horizontal_alignment: match a.horizontal_alignment {
+            H::Left => TextHorizontalAlignment::Left,
+            H::Center => TextHorizontalAlignment::Center,
+            H::Right => TextHorizontalAlignment::Right,
+            H::Aligned => TextHorizontalAlignment::Aligned,
+            H::Middle => TextHorizontalAlignment::Middle,
+            H::Fit => TextHorizontalAlignment::Fit,
+        },
+        vertical_alignment: match a.vertical_alignment {
+            V::Baseline => TextVerticalAlignment::Baseline,
+            V::Bottom => TextVerticalAlignment::Bottom,
+            V::Middle => TextVerticalAlignment::Middle,
+            V::Top => TextVerticalAlignment::Top,
+        },
+        ..Text::new()
+    })
 }
 
 fn mtext_kind(t: &MText) -> EntityKind {

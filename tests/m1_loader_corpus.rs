@@ -10,20 +10,20 @@ use cad::model::{
     CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchStyle, LineTypeSpec, LineWeightSpec,
     ResolvedLineType, Rgba, Unit,
 };
-use cad::spatial::{Affine2d, Point};
+use cad::spatial::{Affine2d, Point, index_drawing, walk_layout_leaves};
 
 /// `(fixture, model-space entities loaded, block definitions)`.
 const CORPUS: [(&str, usize, usize); 19] = [
     ("local/sample-bridge-pier.dxf", 135, 0),
-    ("open/acadsharp-mit/sample_AC1015.dwg", 108, 23),
-    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 108, 23),
-    ("open/acadsharp-mit/sample_AC1018.dwg", 108, 23),
-    ("open/acadsharp-mit/sample_AC1021.dwg", 108, 23),
-    ("open/acadsharp-mit/sample_AC1024.dwg", 108, 23),
-    ("open/acadsharp-mit/sample_AC1027.dwg", 108, 23),
-    ("open/acadsharp-mit/sample_AC1032.dwg", 108, 23),
-    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 108, 23),
-    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 108, 23),
+    ("open/acadsharp-mit/sample_AC1015.dwg", 142, 23),
+    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 142, 23),
+    ("open/acadsharp-mit/sample_AC1018.dwg", 142, 23),
+    ("open/acadsharp-mit/sample_AC1021.dwg", 142, 23),
+    ("open/acadsharp-mit/sample_AC1024.dwg", 142, 23),
+    ("open/acadsharp-mit/sample_AC1027.dwg", 142, 23),
+    ("open/acadsharp-mit/sample_AC1032.dwg", 142, 23),
+    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 142, 23),
+    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 142, 23),
     ("open/contoso-cc0/Ground.dwg", 25_569, 74),
     ("open/contoso-cc0/Level_2.dwg", 17_090, 30),
     ("open/ezdxf-mit/3_us_main.dxf", 10_053, 0),
@@ -192,7 +192,13 @@ fn dwg_and_dxf_exports_load_identically() {
         let b = load(&format!("open/acadsharp-mit/{dxf}"));
         assert_eq!(kind_counts(&a), kind_counts(&b), "{dxf}");
         assert_eq!(a.skipped_types, b.skipped_types, "{dxf}");
-        assert_eq!(a.skipped_types["ATTRIB"], 4, "{dxf}");
+        let attrs = |d: &Drawing| -> Vec<_> {
+            let records = d.attrs.iter();
+            records
+                .map(|r| (r.block_name.clone(), r.handle, r.values.clone()))
+                .collect()
+        };
+        assert_eq!(attrs(&a), attrs(&b), "{dxf}");
         assert_eq!(a.layers, b.layers, "{dxf}");
         assert_eq!(a.blocks.len(), b.blocks.len(), "{dxf}");
         // Includes spline 0x434, stored as fit points in the DWG and as poles in the DXF.
@@ -202,6 +208,44 @@ fn dwg_and_dxf_exports_load_identically() {
             assert_close(&numbers(&e.kind), &numbers(&other.kind), 1e-6);
         }
     }
+}
+
+#[test]
+fn annotations_tables_and_attributes_are_loaded() {
+    let d = load("open/acadsharp-mit/sample_AC1032.dwg");
+    for kind in d.skipped_types.keys() {
+        let loaded = [
+            "LEADER",
+            "MULTILEADER",
+            "ATTRIB",
+            "SOLID",
+            "ACAD_TABLE",
+            "VIEWPORT",
+        ];
+        assert!(
+            !kind.starts_with("DIMENSION") && !loaded.contains(&kind.as_str()),
+            "{kind}"
+        );
+    }
+    let placed = |prefix: &str| {
+        let is_placed = |e: &&CadEntity| {
+            matches!(e.kind, EntityKind::Insert { block_idx, .. }
+            if d.blocks[block_idx as usize].name.starts_with(prefix))
+        };
+        d.entities.iter().filter(is_placed).count()
+    };
+    assert_eq!((placed("*D"), placed("*T")), (11, 2));
+
+    let attrs: Vec<_> = d
+        .attrs
+        .iter()
+        .map(|a| (a.layout.as_str(), a.block_name.as_str(), a.values.len()))
+        .collect();
+    assert_eq!(
+        attrs,
+        [("Model", "MyBlock", 1), ("Model", "my_block_v2", 3)]
+    );
+    assert_eq!(d.attrs[0].values, [("ATTINFO".into(), "17".into())]);
 }
 
 #[test]
@@ -355,6 +399,112 @@ fn paper_space_is_excluded() {
     );
     assert_eq!(d.entities.len(), 1);
     assert_eq!(d.entities[0].style.layer, "MODEL");
+}
+
+#[test]
+fn paper_space_layouts_keep_their_texts_and_attributes() {
+    let mut d = load_dxf(
+        "layout",
+        "0 SECTION\n2 TABLES\n0 TABLE\n2 BLOCK_RECORD\n5 1\n70 3
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 BLOCK_RECORD\n5 30\n2 TITLE\n340 0
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 TITLE\n70 2\n10 0\n20 0
+        0 TEXT\n5 31\n8 0\n10 1\n20 2\n40 3\n1 DRAWN BY
+        0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 LINE\n5 40\n8 MODEL\n10 0\n20 0\n11 1\n21 1
+        0 TEXT\n5 41\n67 1\n8 NOTES\n10 5\n20 6\n40 3\n1 SCALE 1:100
+        0 INSERT\n5 42\n67 1\n8 FRAME\n66 1\n2 TITLE\n10 100\n20 200
+        0 ATTRIB\n5 43\n67 1\n8 FRAME\n10 110\n20 210\n40 3\n1 A-101\n2 SHEET_NO\n70 0
+        0 SEQEND\n5 44\n67 1\n8 FRAME
+        0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 A1 Sheet\n330 1B
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC\n0 EOF",
+    );
+    index_drawing(&mut d);
+    assert_eq!(d.entities.len(), 1);
+    assert_eq!(d.world_bbox.unwrap().max_side(), 1.0);
+
+    let attr = &d.attrs[..];
+    assert_eq!(attr.len(), 1);
+    assert_eq!(attr[0].layout, "A1 Sheet");
+    assert_eq!((&*attr[0].block_name, &*attr[0].layer), ("TITLE", "FRAME"));
+    assert_eq!(
+        (attr[0].handle, attr[0].pos),
+        (0x42, Point::new(100.0, 200.0))
+    );
+    assert_eq!(attr[0].values, [("SHEET_NO".into(), "A-101".into())]);
+
+    let sheet = d.layouts.iter().find(|l| l.name == "A1 Sheet").unwrap();
+    let mut seen = Vec::new();
+    walk_layout_leaves(&d, sheet, &mut |leaf| {
+        let EntityKind::Text { pos, content, .. } = &leaf.entity.kind else {
+            panic!("not text: {leaf:?}");
+        };
+        let at = leaf.xform.apply(*pos);
+        seen.push((
+            content.to_string(),
+            at.x,
+            at.y,
+            leaf.style.layer.to_string(),
+        ));
+    });
+    let row = |text: &str, x, y, layer: &str| (text.to_string(), x, y, layer.to_string());
+    assert_eq!(
+        seen,
+        [
+            row("SCALE 1:100", 5.0, 6.0, "NOTES"),
+            row("DRAWN BY", 101.0, 202.0, "FRAME"),
+            row("A-101", 110.0, 210.0, "FRAME"),
+        ]
+    );
+}
+
+#[test]
+fn attributes_follow_their_own_justification_and_visibility() {
+    let d = load_dxf(
+        "attrib",
+        "0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 TAG\n70 2\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 INSERT\n8 0\n66 1\n2 TAG\n10 0\n20 0
+        0 ATTRIB\n8 0\n10 1\n20 2\n40 3\n1 right\n2 A\n70 0\n72 2\n74 2\n11 50\n21 60
+        0 ATTRIB\n8 0\n10 1\n20 2\n40 3\n1 left\n2 B\n70 1
+        0 SEQEND\n8 0
+        0 ENDSEC\n0 EOF",
+    );
+    let anchors: Vec<_> = d.entities[1..]
+        .iter()
+        .map(|e| match &e.kind {
+            EntityKind::Text { pos, align, .. } => {
+                (pos.x, pos.y, align.h_align, align.v_align, e.visible)
+            }
+            other => panic!("not text: {other:?}"),
+        })
+        .collect();
+    assert_eq!(anchors, [(50.0, 60.0, 2, 2, true), (1.0, 2.0, 0, 0, false)]);
+}
+
+#[test]
+fn dimensions_without_a_block_fall_back_to_their_text() {
+    let d = load_entities(
+        "dimension",
+        "0 DIMENSION\n8 0\n10 0\n20 5\n11 50\n21 5\n70 32\n42 100\n100 AcDbAlignedDimension
+        13 0\n23 0\n14 100\n24 0\n100 AcDbRotatedDimension
+        0 DIMENSION\n8 0\n10 0\n20 5\n11 50\n21 9\n70 32\n1 <> TYP\n42 100\n100 AcDbAlignedDimension
+        13 0\n23 0\n14 100\n24 0\n100 AcDbRotatedDimension",
+    );
+    assert_eq!(texts(&d), ["100.00", "100.00 TYP"]);
+    assert_eq!(numbers(&d.entities[0].kind)[..2], [50.0, 5.0]);
 }
 
 #[test]
