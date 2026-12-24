@@ -326,6 +326,7 @@ function draw(cadv, view, dpr) {
     ctx.fillStyle = colors[text.styleId];
     lines.forEach((line, i) => ctx.fillText(line, 0, (i * LINE_PITCH - first) * size));
   }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
 /** Black linework is lifted off the dark background, as in RenderTheme::Dark. */
@@ -442,7 +443,7 @@ stage.addEventListener("pointerdown", (e) => {
     return;
   }
   const { vertex, id } = e.target.dataset;
-  drag = { start: eventPoint(e), moved: false, vertex: tab.tool === "select" ? vertex : undefined, id, button: e.button };
+  drag = { start: eventPoint(e), moved: false, vertex: tab.tool === "select" && canEditMarkup(tab) ? vertex : undefined, id, button: e.button };
 });
 
 stage.addEventListener("pointermove", (e) => {
@@ -471,7 +472,9 @@ stage.addEventListener("pointermove", (e) => {
   if (drag.vertex === undefined) {
     pan(at[0] - last[0], at[1] - last[1]);
   } else {
+    if (!canEditMarkup(tab)) return;
     const defect = selectedDefect(tab);
+    if (!defect) return;
     defect.points[drag.vertex] = hover;
     measure(tab, defect);
     edited(tab, defect);
@@ -534,6 +537,7 @@ function click(tab, at, defectId) {
   } else if (tab.tool === "measure") {
     ruler = ruler.length === 1 ? [ruler[0], at] : [at];
   } else if (tab.tool !== "pan") {
+    if (!canEditMarkup(tab)) return;
     draft.push(at);
     if (tab.tool === "point") finishDraft();
   }
@@ -559,7 +563,11 @@ function chevronIcon() {
 }
 
 function setTool(next) {
-  cur().tool = next;
+  const tab = cur();
+  if (!tab) return;
+  if (DEFECT_TOOLS.includes(next) && !canEditMarkup(tab)) return;
+  tab.pickSeq += 1;
+  tab.tool = next;
   draft = [];
   ruler = [];
   renderTools();
@@ -576,7 +584,7 @@ function renderTools() {
   if (tab) $("kind").value = tab.defectKind;
   for (const button of $("tools").querySelectorAll("[data-tool]")) {
     button.setAttribute("aria-pressed", button.dataset.tool === tool);
-    button.disabled = !tab || (DEFECT_TOOLS.includes(button.dataset.tool) && !tab.markupReady);
+    button.disabled = !tab || (DEFECT_TOOLS.includes(button.dataset.tool) && !canEditMarkup(tab));
   }
   $("fit").disabled = !tab;
 }
@@ -602,7 +610,7 @@ document.addEventListener("keydown", (e) => {
   // Escape with the export menu open only closes that.
   if (!tab || $("export-menu").matches(":popover-open")) return;
   if (e.key === "Enter" && draft.length && !e.target.closest("button")) finishDraft();
-  if (e.key === "Delete" && tab.selectedId) deleteSelected();
+  if (e.key === "Delete" && tab.selectedId && canEditMarkup(tab)) deleteSelected();
   if (e.key === "Escape") {
     if (draft.length || ruler.length) {
       setTool(tab.tool);
@@ -619,9 +627,29 @@ const selectedDefect = (tab) => tab.markup.file.defects.find((d) => d.id === tab
 const unsaved = (tab) => tab.edits !== tab.savedEdits;
 /** Whether closing `tab` now loses defects, or a photo on its way to the server. */
 const unsettled = (tab) => unsaved(tab) || tab.pendingPhotos > 0;
+const canEditMarkup = (tab) => Boolean(tab && tab.markupReady && !tab.markupBlocked && !tab.locked);
+
+function syncMarkupLock(tab) {
+  if (DEFECT_TOOLS.includes(tab.tool) && !canEditMarkup(tab)) tab.tool = "select";
+  if (tab.id !== activeTabId) return;
+  if (!canEditMarkup(tab)) draft = [];
+  renderTools();
+  updateSaveButton(tab);
+  renderDiffBar(tab);
+  renderInspector();
+  requestPaint();
+}
+
+function blockMarkup(tab, message) {
+  tab.markupBlocked = message;
+  syncMarkupLock(tab);
+  toast(message);
+}
 
 function selectDefect(id) {
   const tab = cur();
+  if (!tab) return;
+  tab.pickSeq += 1;
   tab.selectedId = id;
   tab.picked = null;
   renderInspector();
@@ -629,13 +657,14 @@ function selectDefect(id) {
 }
 
 function edited(tab, defect) {
+  if (!canEditMarkup(tab)) return;
   if (defect) defect.updated_at = new Date().toISOString();
   tab.edits += 1;
   updateSaveButton(tab);
 }
 
 function updateSaveButton(tab) {
-  if (tab.id === activeTabId) $("save").disabled = !unsaved(tab);
+  if (tab.id === activeTabId) $("save").disabled = !canEditMarkup(tab) || !unsaved(tab);
   $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab));
 }
 
@@ -649,6 +678,7 @@ function measure(tab, defect) {
 
 function finishDraft() {
   const tab = cur();
+  if (!canEditMarkup(tab)) return;
   const { tool, defectKind: kind } = tab;
   if (draft.length < MIN_POINTS[tool]) {
     toast(`점을 ${MIN_POINTS[tool]}개 이상 찍으세요`);
@@ -681,14 +711,17 @@ function finishDraft() {
 
 function deleteSelected() {
   const tab = cur();
+  if (!canEditMarkup(tab)) return;
   tab.markup.file.defects = tab.markup.file.defects.filter((d) => d.id !== tab.selectedId);
   edited(tab);
   selectDefect(null);
 }
 
 async function loadMarkup(tab) {
+  if (!tab || tab.locked) return;
   tab.markupReady = false;
   tab.markupBlocked = null;
+  syncMarkupLock(tab);
   try {
     tab.markup = await apiJson(`/api/markup?${tabQuery(tab)}`);
     tab.markupReady = true;
@@ -710,6 +743,7 @@ async function loadMarkup(tab) {
 
 /** Resolves to whether the defects of `tab` are now on disk. */
 async function save(tab) {
+  if (!canEditMarkup(tab)) return false;
   const saving = tab.edits;
   const { markup } = tab;
   const condition = markup.etag ? { "If-Match": `"${markup.etag}"` } : { "If-None-Match": "*" };
@@ -725,6 +759,10 @@ async function save(tab) {
     toast(tab.info.uploaded ? "임시 세션에 저장했습니다" : "저장했습니다");
     return true;
   } catch (e) {
+    if (e.status === 409) {
+      blockMarkup(tab, e.message);
+      return false;
+    }
     if (e.status !== 412) throw e;
     tab.conflict = true;
     if (tab.id === activeTabId) $("conflict").hidden = false;
@@ -735,6 +773,7 @@ async function save(tab) {
 }
 
 async function uploadPhoto(tab, defect, photo) {
+  if (!canEditMarkup(tab)) return;
   const form = new FormData();
   form.append("defect_id", defect.id);
   form.append("file", photo);
@@ -743,6 +782,12 @@ async function uploadPhoto(tab, defect, photo) {
     defect.photo_path = (await apiJson(`/api/photos?${tabQuery(tab)}`, { method: "POST", body: form })).photo_path;
     edited(tab, defect);
     if (tab.id === activeTabId && defect.id === tab.selectedId) renderInspector();
+  } catch (e) {
+    if (e.status === 409) {
+      blockMarkup(tab, e.message);
+      return;
+    }
+    throw e;
   } finally {
     tab.pendingPhotos -= 1;
   }
@@ -781,7 +826,7 @@ function renderInspector() {
     $("inspector").replaceChildren(el("h2", { textContent: "속성" }), hint("도면을 열면 도형 속성과 결함 기록을 여기에서 봅니다."));
     return;
   }
-  const defect = tab.markupReady ? selectedDefect(tab) : undefined;
+  const defect = canEditMarkup(tab) ? selectedDefect(tab) : undefined;
   const content = defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
   if (tab.markupBlocked) {
     content.push(hint("이 도면 옆의 결함 기록은 이름이 같은 다른 도면의 것이라, 이 탭에서는 결함을 기록하지 않습니다."), hint(tab.markupBlocked));
@@ -836,6 +881,7 @@ function defectEditor(tab, defect) {
   const bind = (input, key, read) => {
     input.value = defect[key] ?? "";
     input.addEventListener("input", () => {
+      if (!canEditMarkup(tab)) return;
       defect[key] = read(input.value);
       edited(tab, defect);
       requestPaint();
@@ -891,6 +937,7 @@ async function showPhoto(tab, defectId, image, photoPath) {
 // ── Layers, takeoff, Diff ───────────────────────────────────────────────────
 
 function visibilityChanged(tab) {
+  tab.pickSeq += 1;
   tab.picked = null;
   if (!tab.selectedId) renderInspector();
   requestPaint();
@@ -898,6 +945,7 @@ function visibilityChanged(tab) {
 }
 
 function renderLayers(tab) {
+  $("layers-on").disabled = $("layers-off").disabled = $("layer-filter").disabled = !tab;
   const filter = $("layer-filter").value.trim().toLowerCase();
   const shown = (tab?.layers ?? []).filter((l) => l.name.toLowerCase().includes(filter));
   $("layers").replaceChildren(...shown.map((layer) => {
@@ -916,6 +964,7 @@ function renderLayers(tab) {
 
 function setAllLayers(on) {
   const tab = cur();
+  if (!tab) return;
   for (const layer of tab.layers) layer.on = on;
   setIsolated(tab, null);
   renderLayers(tab);
@@ -1020,6 +1069,7 @@ function renderDiffBar(tab) {
   $("diff-toggle").setAttribute("aria-pressed", tab.mode === "diff");
   $("cluster-label").textContent = `${tab.cluster < 0 ? "–" : tab.cluster + 1} / ${clusters.length}`;
   $("cluster-prev").disabled = $("cluster-next").disabled = clusters.length === 0;
+  $("swap").disabled = Boolean(tab.locked);
 }
 
 function showCluster(tab, index) {
@@ -1061,6 +1111,7 @@ function createTabState(id, info) {
     /** Whether the defects on disk were read, and if not because they are another drawing's, why. */
     markupReady: false,
     markupBlocked: null,
+    locked: false,
     conflict: false,
     /** Counts edits, so that a save knows whether more followed while it ran. */
     edits: 0,
@@ -1103,9 +1154,26 @@ function activateTab(id) {
   hover = null;
   frame = null;
   lastMidClick = null;
-  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   overlay.replaceChildren();
   activeTabId = id;
+  if (scopeOf(wantedScope) === "tab") {
+    attrsSeq += 1;
+    grepSeq += 1;
+  }
+  if (attrs?.scope === "tab" && attrs.tabId !== id) {
+    attrs = null;
+    $("attr-table").replaceChildren();
+    $("attr-note").textContent = "";
+    $("attr-block").hidden = $("attrs-export").hidden = true;
+  }
+  if (found?.scope === "tab" && found.tabId !== id) {
+    found = null;
+    $("search-list").replaceChildren();
+    $("search-note").textContent = "";
+  }
   renderActiveTab();
   const tab = cur();
   if (!tab) return;
@@ -1125,7 +1193,7 @@ function renderActiveTab() {
   ].filter(Boolean).join(" · ") : "";
   $("empty-state").hidden = Boolean(tab);
   $("conflict").hidden = !(tab?.conflict ?? false);
-  $("save").disabled = !tab || !unsaved(tab);
+  $("save").disabled = !canEditMarkup(tab) || !unsaved(tab);
   $("coords").textContent = "";
   renderTabs();
   renderTools();
@@ -1163,9 +1231,23 @@ function applyWorkspace(next) {
 
 async function closeTab(id) {
   const tab = tabsMap.get(id);
+  if (tab?.locked) return;
   if (tab && unsettled(tab) && !confirm(UNSAVED)) return;
+  if (tab) {
+    tab.locked = true;
+    syncMarkupLock(tab);
+  }
   const at = workspace.tabs.findIndex((t) => t.id === id);
-  const closed = await apiJson(`/api/tabs/${encodeURIComponent(id)}`, { method: "DELETE" });
+  let closed;
+  try {
+    closed = await apiJson(`/api/tabs/${encodeURIComponent(id)}`, { method: "DELETE" });
+  } catch (e) {
+    if (tab) {
+      tab.locked = false;
+      syncMarkupLock(tab);
+    }
+    throw e;
+  }
   applyWorkspace(closed.workspace);
   if (id !== activeTabId) return;
   activateTab(null);
@@ -1175,8 +1257,18 @@ async function closeTab(id) {
 
 /** Compare the two drawings of a Diff tab the other way round. The server gives that a new tab. */
 async function swapTab(tab) {
+  if (!tab || tab.locked) return;
   if (unsettled(tab) && !confirm(UNSAVED)) return;
-  const swapped = await apiJson(`/api/tabs/${encodeURIComponent(tab.id)}/swap`, { method: "POST" });
+  tab.locked = true;
+  syncMarkupLock(tab);
+  let swapped;
+  try {
+    swapped = await apiJson(`/api/tabs/${encodeURIComponent(tab.id)}/swap`, { method: "POST" });
+  } catch (e) {
+    tab.locked = false;
+    syncMarkupLock(tab);
+    throw e;
+  }
   const inFront = tab.id === activeTabId;
   applyWorkspace(swapped.workspace);
   if (!inFront) return;
@@ -1291,6 +1383,7 @@ function refreshSide() {
 
 function renderScopes() {
   const { folder } = workspace;
+  $("export").disabled = !cur() && !folder;
   $("folder-badge").hidden = !folder;
   $("folder-badge").textContent = folder ? `폴더: ${num(folder.files.length)}장` : "";
   $("folder-badge").title = folder?.label ?? "";
@@ -1305,22 +1398,27 @@ function renderScopes() {
 }
 
 const unreadNote = (errors) => errors.length > 0 && `읽지 못한 도면 ${num(errors.length)}장`;
-const moreNote = (count) => count > MAX_ROWS && `처음 ${MAX_ROWS}건만 표시`;
+const moreNote = (count, limit) => count > limit && `${num(limit)} / ${num(count)}건 표시`;
+let attrLimit = MAX_ROWS;
+let searchLimit = MAX_ROWS;
 
 async function loadAttrs() {
   const scope = scopeOf(wantedScope);
   const tab = cur();
-  const key = scope === "folder" ? "folder" : tab?.id ?? "none";
+  const tabId = scope === "tab" ? tab?.id ?? null : null;
+  const key = scope === "folder" ? "folder" : tabId ?? "none";
   const seq = ++attrsSeq;
   if (attrs?.key === key) return;
   const report = key === "none" ? { sheets: [], errors: [] } : await apiJson(`/api/attrs?${scopeQuery(scope, tab)}`);
   if (seq !== attrsSeq) return;
-  attrs = { key, scope, ...report };
+  attrLimit = MAX_ROWS;
+  attrs = { key, scope, tabId, ...report };
   renderAttrs();
 }
 
 function renderAttrs() {
-  const { scope, sheets, errors } = attrs;
+  if (!attrs) return;
+  const { scope, tabId, sheets, errors } = attrs;
   const select = $("attr-block");
   const before = select.value;
   select.replaceChildren(...sheets.map((s) =>
@@ -1328,7 +1426,7 @@ function renderAttrs() {
   if (sheets.some((s) => s.block_name === before)) select.value = before;
   const sheet = sheets.find((s) => s.block_name === select.value);
   select.hidden = $("attrs-export").hidden = !sheet;
-  $("attr-note").textContent = [!sheet && "속성이 있는 블록이 없습니다", moreNote(sheet?.rows.length), unreadNote(errors)]
+  $("attr-note").textContent = [!sheet && "속성이 있는 블록이 없습니다", moreNote(sheet?.rows.length, attrLimit), unreadNote(errors)]
     .filter(Boolean).join(" · ");
   if (!sheet) {
     $("attr-table").replaceChildren();
@@ -1337,39 +1435,57 @@ function renderAttrs() {
   const columns = scope === "folder" ? ["도면", ...sheet.tags] : sheet.tags;
   const row = (r) => {
     const [first, ...rest] = [...(scope === "folder" ? [r.file] : []), ...sheet.tags.map((tag) => r.values[tag] ?? "")];
-    return el("tr", { className: "click-row", onclick: () => run(() => jumpTo(scope, r)) },
+    return el("tr", { className: "click-row", onclick: () => run(() => jumpTo(scope, tabId, r)) },
       el("td", {}, el("button", { textContent: first })), ...rest.map((textContent) => el("td", { textContent })));
   };
-  $("attr-table").replaceChildren(el("table", {},
+  const nodes = [el("table", {},
     el("tr", {}, ...columns.map((textContent) => el("th", { textContent }))),
-    ...sheet.rows.slice(0, MAX_ROWS).map(row)));
+    ...sheet.rows.slice(0, attrLimit).map(row))];
+  if (sheet.rows.length > attrLimit) {
+    nodes.push(el("button", {
+      className: "text-btn",
+      textContent: `더 보기 (+${num(Math.min(MAX_ROWS, sheet.rows.length - attrLimit))}건)`,
+      onclick: () => { attrLimit += MAX_ROWS; renderAttrs(); },
+    }));
+  }
+  $("attr-table").replaceChildren(...nodes);
 }
 
 async function search() {
   const scope = scopeOf(wantedScope);
   const tab = cur();
-  const key = `${scope === "folder" ? "folder" : tab?.id}\n${query}`;
+  const tabId = scope === "tab" ? tab?.id ?? null : null;
+  const key = `${scope === "folder" ? "folder" : tabId}\n${query}`;
   const seq = ++grepSeq;
   if (found?.key === key) return;
   const searched = query && (scope === "folder" || tab);
   const report = searched ? await apiJson(`/api/grep?q=${encodeURIComponent(query)}&${scopeQuery(scope, tab)}`) : null;
   if (seq !== grepSeq) return;
-  found = { key, scope, report };
+  searchLimit = MAX_ROWS;
+  found = { key, scope, tabId, report };
   renderSearch();
 }
 
 function renderSearch() {
-  const { scope, report } = found;
+  if (!found) return;
+  const { scope, tabId, report } = found;
   const { folder } = workspace;
   let note = "도면 안의 문자를 찾아 그 자리로 갑니다.";
   let items = [];
   if (report) {
     const { matches, files_scanned: scanned, errors } = report;
-    note = [`${num(matches.length)}건 · 도면 ${num(scanned)}장`, moreNote(matches.length), unreadNote(errors)]
+    note = [`${num(matches.length)}건 · 도면 ${num(scanned)}장`, moreNote(matches.length, searchLimit), unreadNote(errors)]
       .filter(Boolean).join(" · ");
-    items = matches.slice(0, MAX_ROWS).map((m) => jumpItem(
+    items = matches.slice(0, searchLimit).map((m) => jumpItem(
       [[scope === "folder" && m.file, m.layer, m.layout !== "Model" && m.layout].filter(Boolean).join(" · ")],
-      m.text, () => run(() => jumpTo(scope, m))));
+      m.text, () => run(() => jumpTo(scope, tabId, m))));
+    if (matches.length > searchLimit) {
+      items.push(el("li", {}, el("button", {
+        className: "text-btn",
+        textContent: `더 보기 (+${num(Math.min(MAX_ROWS, matches.length - searchLimit))}건)`,
+        onclick: () => { searchLimit += MAX_ROWS; renderSearch(); },
+      })));
+    }
   } else if (folder) {
     note = `열린 폴더 (${num(folder.files.length)}장)`;
     items = folder.files.map((file) => jumpItem([], file, () => run(() => openFolderFile(file))));
@@ -1391,9 +1507,15 @@ async function openFolderFile(file) {
 }
 
 /** Go to an attribute or search row: its drawing, and its place when that is in Model Space. */
-async function jumpTo(scope, row) {
-  if (scope === "folder") await openFolderFile(row.file);
+async function jumpTo(scope, originTabId, row) {
+  if (scope !== scopeOf(wantedScope)) return;
+  if (scope === "folder") {
+    await openFolderFile(row.file);
+  } else if (originTabId !== activeTabId) {
+    return;
+  }
   const tab = cur();
+  if (!tab) return;
   if (row.layout === "Model") {
     tab.searchHit = [row.x, row.y];
     flyTo(tab, nearBox(tab.info, row.x, row.y));
@@ -1421,7 +1543,7 @@ const COMMANDS = [
   { alias: "OPEN", label: "도면 열기", run: () => pickFiles("file") },
   { alias: "FOLDER", label: "폴더 열기", run: () => pickFiles("folder") },
   { alias: "INSPECTOR", label: "속성 패널 켜기 / 끄기", run: toggleInspector },
-  { alias: "EXPORT", label: "내보내기", run: () => $("export-menu").showPopover() },
+  { alias: "EXPORT", label: "내보내기", anyData: true, run: () => $("export-menu").showPopover() },
 ];
 let chosen = 0;
 
@@ -1435,7 +1557,7 @@ function isolatePicked() {
 function renderPalette() {
   const typed = $("cmd-input").value.trim().toLowerCase();
   const matches = COMMANDS.filter((c) => `${c.alias} ${c.label}`.toLowerCase().includes(typed));
-  const ready = matches.filter((c) => !c.tab || cur());
+  const ready = matches.filter((c) => (!c.tab || cur()) && (!c.anyData || cur() || workspace.folder));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
     className: c === ready[chosen] ? "is-chosen" : "", disabled: !ready.includes(c), onclick: () => runCommand(c),
@@ -1504,7 +1626,10 @@ for (const group of [$("attr-scope"), $("search-scope")]) {
     refreshSide();
   });
 }
-$("attr-block").addEventListener("change", renderAttrs);
+$("attr-block").addEventListener("change", () => {
+  attrLimit = MAX_ROWS;
+  renderAttrs();
+});
 $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
 $("search-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -1572,8 +1697,13 @@ $("pick-folder").addEventListener("change", (e) => {
   const files = [...e.target.files];
   e.target.value = "";
   // Each path starts with the chosen folder, which names the workspace folder instead.
-  const root = files[0]?.webkitRelativePath.split("/")[0] ?? "";
-  run(() => openFiles(files.map((file) => ({ file, path: file.webkitRelativePath.slice(root.length + 1) })), true, root));
+  const firstRel = files[0]?.webkitRelativePath ?? "";
+  const root = firstRel.includes("/") ? firstRel.split("/")[0] : "";
+  run(() => openFiles(files.map((file) => {
+    const rel = file.webkitRelativePath ?? "";
+    const path = root && rel.startsWith(`${root}/`) ? rel.slice(root.length + 1) : file.name;
+    return { file, path };
+  }), true, root || undefined));
 });
 
 const carriesFiles = (e) => e.dataTransfer?.types.includes("Files");

@@ -348,6 +348,7 @@ summary:hover { color: var(--text); }
   position: absolute;
   right: 12px;
   bottom: 12px;
+  z-index: 10;
   max-width: 60%;
   padding: 4px 9px;
   border-radius: 6px;
