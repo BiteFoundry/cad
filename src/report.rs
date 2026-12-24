@@ -36,8 +36,8 @@ const EMU_PER_PT: f32 = 12_700.0;
 /// Largest printed size of the overview and of each crop or photo, in millimeters.
 const OVERVIEW_MM: (f64, f64) = (176.0, 110.0);
 const CARD_IMAGE_MM: (f64, f64) = (80.0, 60.0);
-const OVERVIEW_PX: (u32, u32) = (1920, 1200);
-const CROP_PX: (u32, u32) = (1200, 900);
+const OVERVIEW_PX: (u32, u32) = (1440, 900);
+const CROP_PX: (u32, u32) = (800, 600);
 
 const DEFAULT_TITLE: &str = "외관조사 결함 보고서";
 const NO_PHOTO: &str = "사진 없음";

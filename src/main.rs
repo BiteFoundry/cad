@@ -1,10 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use cad::diff::{DiffOptions, DiffReport, diff_drawings};
+use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
+use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg};
+use cad::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
+use cad::serve::ServeArgs;
 use cad::takeoff::{TakeoffOptions, compute_takeoff, diff_takeoff, write_takeoff_xlsx};
 use clap::{Parser, Subcommand};
 
@@ -81,6 +87,78 @@ enum Command {
         #[arg(long, default_value = "a3", value_parser = parse_page_fit)]
         fit: PageFit,
     },
+    /// Render a drawing to PNG and/or streaming SVG.
+    Render {
+        file: PathBuf,
+        /// Write raster PNG output to this path.
+        #[arg(long)]
+        png: Option<PathBuf>,
+        /// Write streaming SVG output to this path.
+        #[arg(long)]
+        svg: Option<PathBuf>,
+        /// PNG width in pixels.
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        /// PNG height in pixels.
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        /// Visual theme (dark|light|plotter).
+        #[arg(long, default_value = "light", value_parser = parse_theme)]
+        theme: RenderTheme,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+    },
+    /// Generate A4 DOCX and/or PDF field defect inspection reports from a drawing and markup sidecar.
+    Report {
+        file: PathBuf,
+        /// Path to `.cad-markup.json` (defaults to `<drawing_stem>.cad-markup.json`).
+        #[arg(long)]
+        markup: Option<PathBuf>,
+        /// Write A4 `.docx` inspection report to this path.
+        #[arg(long)]
+        docx: Option<PathBuf>,
+        /// Write A4 `.pdf` inspection report to this path.
+        #[arg(long)]
+        pdf: Option<PathBuf>,
+        /// Custom report title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Inspector name override.
+        #[arg(long)]
+        inspector: Option<String>,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+    },
+    /// Serve the local Canvas 2D browser viewer, markup API, and read-only HTTP /mcp endpoint.
+    Serve {
+        file: PathBuf,
+        /// Optional older revision to open directly in geometric Diff overlay mode.
+        #[arg(long)]
+        diff: Option<PathBuf>,
+        /// Localhost bind port (`0` selects an available ephemeral port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Open the viewer in the default browser after binding.
+        #[arg(long)]
+        open: bool,
+        /// Root directory boundary for MCP and file access (defaults to the drawing's folder).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+    },
+    /// Run the JSON-RPC 2.0 MCP server over stdio.
+    Mcp {
+        /// Root directory boundary for all file tools (defaults to current working directory).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Expose only the 7 read-only tools and refuse markup/export writes.
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Run Phase 0 parser, geometry, encoding, and 100k-entity spatial benchmark gates.
     Spike {
         #[arg(long, default_value = "fixtures")]
@@ -96,7 +174,10 @@ fn parse_page_fit(s: &str) -> Result<PageFit, String> {
     PageFit::parse(s).map_err(|e| e.to_string())
 }
 
-/// Normalize a path for collision detection (resolving symlinks/aliases on existing paths or parents).
+fn parse_theme(s: &str) -> Result<RenderTheme, String> {
+    RenderTheme::from_cli_str(s).ok_or_else(|| "expected dark, light, or plotter".to_string())
+}
+
 fn normalize_for_collision(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
@@ -179,6 +260,73 @@ fn main() -> Result<()> {
             input_unit,
             fit,
         } => run_pdf(&file, &out, input_unit, fit),
+        Command::Render {
+            file,
+            png,
+            svg,
+            width,
+            height,
+            theme,
+            input_unit,
+        } => run_render(
+            &file,
+            png.as_deref(),
+            svg.as_deref(),
+            width,
+            height,
+            theme,
+            input_unit,
+        ),
+        Command::Report {
+            file,
+            markup,
+            docx,
+            pdf,
+            title,
+            inspector,
+            input_unit,
+        } => run_report(
+            &file,
+            markup.as_deref(),
+            docx.as_deref(),
+            pdf.as_deref(),
+            title,
+            inspector,
+            input_unit,
+        ),
+        Command::Serve {
+            file,
+            diff,
+            port,
+            open,
+            root,
+            input_unit,
+        } => {
+            let root = match root {
+                Some(r) => r,
+                None => file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or(std::env::current_dir()?),
+            };
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(cad::serve::run_server(ServeArgs {
+                file,
+                diff_old: diff,
+                input_unit,
+                port,
+                open,
+                root,
+            }))
+        }
+        Command::Mcp { root, read_only } => {
+            let root = match root {
+                Some(r) => r,
+                None => std::env::current_dir()?,
+            };
+            cad::mcp::run_stdio(root, read_only)
+        }
         Command::Spike { fixtures } => cad::spike::run_spike(&fixtures),
     }
 }
@@ -324,6 +472,99 @@ fn run_pdf(file: &Path, out: &Path, input_unit: Option<Unit>, fit: PageFit) -> R
     let opts = PdfOptions { fit, title: None };
     write_drawing_pdf(&drawing, &opts, out)?;
     println!("Wrote PDF:  {}", out.display());
+    Ok(())
+}
+
+fn run_render(
+    file: &Path,
+    png_out: Option<&Path>,
+    svg_out: Option<&Path>,
+    width: u32,
+    height: u32,
+    theme: RenderTheme,
+    input_unit: Option<Unit>,
+) -> Result<()> {
+    if png_out.is_none() && svg_out.is_none() {
+        bail!("specify at least one of --png <path> or --svg <path>");
+    }
+    let mut outputs = Vec::new();
+    if let Some(p) = png_out {
+        outputs.push(p);
+    }
+    if let Some(s) = svg_out {
+        outputs.push(s);
+    }
+    check_output_collisions(&[file], &outputs)?;
+
+    let drawing = cad::load::load_drawing(file, input_unit)?;
+    if let Some(png_dst) = png_out {
+        let opts = PngOptions {
+            width,
+            height,
+            theme,
+            bbox: None,
+            overlays: Vec::new(),
+        };
+        let bytes = render_drawing_png(&drawing, &opts)?;
+        std::fs::write(png_dst, bytes)
+            .with_context(|| format!("cannot write {}", png_dst.display()))?;
+        println!("Wrote PNG:  {}", png_dst.display());
+    }
+    if let Some(svg_dst) = svg_out {
+        let out_file = File::create(svg_dst)
+            .with_context(|| format!("cannot create {}", svg_dst.display()))?;
+        let mut writer = BufWriter::new(out_file);
+        write_drawing_svg(&drawing, theme, &mut writer)?;
+        println!("Wrote SVG:  {}", svg_dst.display());
+    }
+    Ok(())
+}
+
+fn run_report(
+    file: &Path,
+    markup_path: Option<&Path>,
+    docx_out: Option<&Path>,
+    pdf_out: Option<&Path>,
+    title: Option<String>,
+    inspector: Option<String>,
+    input_unit: Option<Unit>,
+) -> Result<()> {
+    if docx_out.is_none() && pdf_out.is_none() {
+        bail!("specify at least one of --docx <path> or --pdf <path>");
+    }
+    let mut inputs = vec![file];
+    let default_sidecar = sidecar_path_for(file);
+    let sidecar = markup_path.unwrap_or(&default_sidecar);
+    if sidecar.exists() {
+        inputs.push(sidecar);
+    }
+    let mut outputs = Vec::new();
+    if let Some(d) = docx_out {
+        outputs.push(d);
+    }
+    if let Some(p) = pdf_out {
+        outputs.push(p);
+    }
+    check_output_collisions(&inputs, &outputs)?;
+
+    let drawing = cad::load::load_drawing(file, input_unit)?;
+    let markup = if let Some(explicit) = markup_path {
+        let raw = std::fs::read(explicit)
+            .with_context(|| format!("cannot read markup {}", explicit.display()))?;
+        serde_json::from_slice(&raw)
+            .with_context(|| format!("invalid markup JSON in {}", explicit.display()))?
+    } else {
+        load_markup(file, drawing.unit)?.file
+    };
+    let opts = ReportOptions { title, inspector };
+    if let Some(docx_dst) = docx_out {
+        write_inspection_docx(&drawing, &markup, &opts, docx_dst)?;
+        println!("Wrote DOCX: {}", docx_dst.display());
+    }
+    if let Some(pdf_dst) = pdf_out {
+        write_inspection_pdf(&drawing, &markup, &opts, pdf_dst)?;
+        println!("Wrote PDF:  {}", pdf_dst.display());
+    }
     Ok(())
 }
 
