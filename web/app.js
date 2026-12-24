@@ -523,8 +523,7 @@ stage.addEventListener("wheel", (e) => {
 }, { passive: false });
 
 stage.addEventListener("dblclick", () => {
-  if (!cur()) return;
-  if (!draft.length) return;
+  if (!canEditMarkup(cur()) || !draft.length) return;
   // The second click of the pair repeated the last point.
   draft.pop();
   finishDraft();
@@ -634,9 +633,9 @@ const canEditMarkup = (tab) => Boolean(tab && tab.markupReady && !tab.markupBloc
 
 function syncMarkupLock(tab, clearDraft = false) {
   if (clearDraft && DEFECT_TOOLS.includes(tab.tool) && !canEditMarkup(tab)) tab.tool = "select";
+  renderTabs();
   if (tab.id !== activeTabId) return;
   if (clearDraft && !canEditMarkup(tab)) draft = [];
-  renderTabs();
   renderTools();
   updateSaveButton(tab);
   renderDiffBar(tab);
