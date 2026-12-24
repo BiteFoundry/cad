@@ -9,7 +9,7 @@ const PICK_TOL_PX = 6;
 /** Capital height per em and descender depth in text heights, as in src/render.rs. */
 const CAP_HEIGHT_EM = 0.72;
 const DESCENDER = 0.35;
-const LINE_PITCH = 1.25;
+const LINE_PITCH = 5 / 3;
 const FONT = '"Noto Sans KR", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif';
 /** Dash lengths in stroke widths per dash_kind, as in src/render.rs. */
 const DASHES = [[], [6, 3], [8, 2.5, 1, 2.5], [14, 2.5, 3, 2.5], [3, 1.5], [0.5, 2]];
