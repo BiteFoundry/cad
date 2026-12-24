@@ -4,24 +4,55 @@
 //!
 //! Implemented by Wave 3B Worker 9 (`M5-Mcp`).
 
-use std::path::PathBuf;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bitefoundry_mcp::{
-    BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ToolCallOutput, ToolCallResponse,
+    Args, BoxFuture, McpError, McpHandler, McpResult, McpServerConfig, McpToolDef, ToolCallOutput,
+    ToolCallResponse,
 };
-use serde_json::Value;
+use bitefoundry_runtime::{PathScope, write_atomic_no_follow};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::diff::{DiffOptions, LayerDelta, diff_drawings};
+use crate::geom;
+use crate::load::load_drawing;
+use crate::markup::{
+    Defect, DefectGeometry, append_defect, load_markup, lock_path_for, sidecar_path_for,
+};
+use crate::model::{Drawing, EntityKind, Unit};
+use crate::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
+use crate::render::{
+    PngOptions, RenderTheme, render_diff_png, render_drawing_png, write_drawing_svg,
+};
+use crate::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
+use crate::spatial::{Aabb, Point, VisitedLeaf, walk_all_leaves, walk_viewport};
+use crate::takeoff::{TakeoffOptions, compute_takeoff, diff_takeoff, write_takeoff_xlsx};
+
+const DEFAULT_LIMIT: usize = 50;
+/// Rows per detail list of `cad_diff`, largest changes first, so the lists fit one response together.
+const DIFF_ROWS: usize = 20;
+const LEAF_TYPES: [&str; 9] = [
+    "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
+];
 
 pub struct CadMcpHandler {
-    pub root: PathBuf,
+    scope: PathScope,
     tools: Vec<McpToolDef>,
 }
 
 impl CadMcpHandler {
     pub fn new(root: PathBuf) -> Result<Self> {
         Ok(Self {
-            root,
-            tools: Vec::new(),
+            scope: PathScope::new(&root, true)?,
+            tools: tool_defs(),
         })
     }
 
@@ -38,12 +69,11 @@ impl McpHandler for CadMcpHandler {
     fn call_tool<'a>(
         &'a self,
         name: &'a str,
-        _args: Value,
-    ) -> BoxFuture<'a, std::result::Result<ToolCallOutput, McpError>> {
+        args: Value,
+    ) -> BoxFuture<'a, McpResult<ToolCallOutput>> {
         Box::pin(async move {
-            Err(McpError::invalid_params(format!(
-                "tool '{name}' not implemented yet"
-            )))
+            let response = self.call_tool_response(name, args).await?;
+            Ok(response.into_output())
         })
     }
 
@@ -51,14 +81,730 @@ impl McpHandler for CadMcpHandler {
         &'a self,
         name: &'a str,
         args: Value,
-    ) -> BoxFuture<'a, std::result::Result<ToolCallResponse, McpError>> {
-        Box::pin(async move { self.call_tool(name, args).await.map(Into::into) })
+    ) -> BoxFuture<'a, McpResult<ToolCallResponse>> {
+        Box::pin(async move {
+            let tool = self.tools.iter().find(|t| t.name == name);
+            let tool = tool.ok_or_else(|| McpError::unknown_tool(name))?;
+            if let Some(known) = tool.input_schema["properties"].as_object() {
+                let known: Vec<&str> = known.keys().map(String::as_str).collect();
+                Args::new(&args)?.reject_unknown(&known)?;
+            }
+            // Parsing and rendering are CPU-bound; `cad serve` answers other requests meanwhile.
+            let (scope, tool_name) = (self.scope.clone(), tool.name.clone());
+            tokio::task::spawn_blocking(move || run_tool(&scope, &tool_name, &args))
+                .await
+                .map_err(|e| McpError::internal(format!("{name}: {e}")))?
+        })
     }
 }
 
 /// Run the MCP server over stdio.
 pub fn run_stdio(root: PathBuf, read_only: bool) -> Result<()> {
-    let _handler = CadMcpHandler::new(root)?;
-    let _cfg = CadMcpHandler::server_config(read_only);
-    anyhow::bail!("cad mcp stdio server not implemented yet")
+    let handler = CadMcpHandler::new(root)?;
+    let config = CadMcpHandler::server_config(read_only);
+    tokio::runtime::Runtime::new()?.block_on(bitefoundry_mcp::run_stdio(config, handler))?;
+    Ok(())
+}
+
+fn tool_defs() -> Vec<McpToolDef> {
+    let unit = || json!({ "type": "string", "enum": ["mm", "cm", "m", "in", "ft"] });
+    let text = |about: &str| json!({ "type": "string", "description": about });
+    let number = |about: &str| json!({ "type": "number", "description": about });
+    let count = |min: u32| json!({ "type": "integer", "minimum": min });
+    let numbers = |len: usize, about: &str| {
+        json!({
+            "type": "array", "items": { "type": "number" },
+            "minItems": len, "maxItems": len, "description": about,
+        })
+    };
+    let file = || text("DWG or DXF path inside the server root");
+    let bbox = || numbers(4, "[min_x, min_y, max_x, max_y] in drawing coordinates");
+    let point = || numbers(2, "[x, y] in drawing coordinates");
+    let theme = || json!({ "type": "string", "enum": ["light", "dark", "plotter"] });
+    let tol = || number("Matching tolerance in units of the new drawing (default 1 mm)");
+    let schema = |required: &[&str], properties: Value| {
+        json!({
+            "type": "object", "properties": properties,
+            "required": required, "additionalProperties": false,
+        })
+    };
+
+    vec![
+        McpToolDef::read_only(
+            "cad_info",
+            "Summarize a drawing: version, unit, entity counts, blocks, layers, and extents.",
+            schema(&["file"], json!({ "file": file(), "input_unit": unit() })),
+        ),
+        McpToolDef::read_only(
+            "cad_query",
+            "List drawing entities, including those inside blocks, filtered by layer, type, text, \
+             or bounding box. Page with limit and offset.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(), "layer": text("Layer name"),
+                    "entity_type": { "type": "string", "enum": LEAF_TYPES },
+                    "text_contains": text("Case-insensitive text to find in TEXT and MTEXT"),
+                    "bbox": bbox(), "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
+        McpToolDef::read_only(
+            "cad_measure",
+            "Measure the distance between two points, and/or the total length, closed area, and \
+             count of entities on a layer or touching a bounding box (whole drawing by default).",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(), "out_unit": unit(),
+                    "point_a": point(), "point_b": point(),
+                    "layer": text("Layer name"), "bbox": bbox(),
+                }),
+            ),
+        ),
+        McpToolDef::read_only(
+            "cad_diff",
+            "Compare two revisions: change counts, changed regions, and quantity deltas, largest \
+             changes first.",
+            schema(
+                &["old_file", "new_file"],
+                json!({
+                    "old_file": file(), "new_file": file(), "tol": tol(),
+                    "input_unit": unit(), "out_unit": unit(),
+                }),
+            ),
+        ),
+        McpToolDef::read_only(
+            "cad_takeoff",
+            "Quantity takeoff: block counts, lengths and areas per layer, and totals. limit and \
+             offset page the block and layer rows together.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(), "out_unit": unit(),
+                    "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
+        McpToolDef::read_only(
+            "cad_render_png",
+            "Render a drawing, or its changes since diff_old, to a PNG image.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(),
+                    "diff_old": text("Older revision to compare against"),
+                    "width": count(1), "height": count(1), "theme": theme(), "bbox": bbox(),
+                }),
+            ),
+        ),
+        McpToolDef::read_only(
+            "cad_markup_list",
+            "List the field defects recorded for a drawing. Page with limit and offset.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(), "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
+        McpToolDef::write(
+            "cad_markup_add",
+            "Record a field defect in the drawing's .cad-markup.json sidecar.",
+            schema(
+                &["file", "code", "kind", "geometry", "points"],
+                json!({
+                    "file": file(), "input_unit": unit(),
+                    "code": text("Defect label shown on the drawing, e.g. C-01"),
+                    "kind": {
+                        "type": "string", "enum": ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE"],
+                        "description": "C crack, MC map cracking, SC scaling, SP spalling, \
+                                        DL delamination, L leakage, EF efflorescence, RE exposed rebar",
+                    },
+                    "geometry": { "type": "string", "enum": ["line", "polygon", "point"] },
+                    "points": { "type": "array", "items": point(), "minItems": 1 },
+                    "width_mm": number("Crack width"), "length_m": number("Length"),
+                    "area_m2": number("Area"), "count_ea": count(0),
+                    "member": text("Structural member"), "memo": text("Note"),
+                    "inspector": text("Inspector name"),
+                }),
+            ),
+        ),
+        McpToolDef::write(
+            "cad_export",
+            "Write a PDF, XLSX, DOCX, PNG, or SVG generated from a drawing, replacing an earlier \
+             export at the same path. The drawing itself is never changed.",
+            schema(
+                &["kind", "file", "output"],
+                json!({
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
+                            "report_docx", "report_pdf", "png", "svg",
+                        ],
+                    },
+                    "file": file(),
+                    "old_file": text("Older revision; required for diff_pdf and diff_xlsx, and \
+                                      makes png show the changes"),
+                    "output": text("Output path inside the server root, with the extension of kind"),
+                    "input_unit": unit(), "out_unit": unit(), "tol": tol(),
+                    "fit": text("PDF page: a4, a3, letter (:landscape or :portrait), or WxHmm"),
+                    "width": count(1), "height": count(1), "theme": theme(),
+                    "title": text("PDF or report title"),
+                    "inspector": text("Inspector name on the report"),
+                }),
+            ),
+        ),
+    ]
+}
+
+fn run_tool(scope: &PathScope, name: &str, args: &Value) -> McpResult<ToolCallResponse> {
+    let call = Call {
+        scope,
+        args: Args::new(args)?,
+    };
+    let output = match name {
+        "cad_info" => info(&call)?,
+        "cad_query" => query(&call)?,
+        "cad_measure" => measure(&call)?,
+        "cad_diff" => diff(&call)?,
+        "cad_takeoff" => takeoff(&call)?,
+        "cad_render_png" => {
+            let (output, png) = render(&call)?;
+            let output = ToolCallOutput::json_structured(&output)?;
+            return Ok(ToolCallResponse::from(output).with_image("image/png", STANDARD.encode(png)));
+        }
+        "cad_markup_list" => markup_list(&call)?,
+        "cad_markup_add" => markup_add(&call)?,
+        "cad_export" => export(&call)?,
+        _ => return Err(McpError::unknown_tool(name)),
+    };
+    ToolCallOutput::json_structured(&output).map(Into::into)
+}
+
+fn failed(e: anyhow::Error) -> McpError {
+    McpError::coded("cad_failed", format!("{e:#}"))
+}
+
+// ── Arguments ───────────────────────────────────────────────────────────────
+
+struct Call<'a> {
+    scope: &'a PathScope,
+    args: Args<'a>,
+}
+
+impl Call<'_> {
+    fn optional<T: DeserializeOwned>(&self, key: &str) -> McpResult<Option<T>> {
+        match self.args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => T::deserialize(value)
+                .map(Some)
+                .map_err(|e| McpError::invalid_params(format!("'{key}': {e}"))),
+        }
+    }
+
+    fn required<T: DeserializeOwned>(&self, key: &str) -> McpResult<T> {
+        self.optional(key)?.ok_or_else(|| missing(key))
+    }
+
+    /// A string argument read by one of the CLI parsers.
+    fn parsed<T>(&self, key: &str, parse: impl Fn(&str) -> Option<T>) -> McpResult<Option<T>> {
+        let Some(raw) = self.args.optional_str(key)? else {
+            return Ok(None);
+        };
+        let value = parse(&raw)
+            .ok_or_else(|| McpError::invalid_params(format!("'{key}': unsupported '{raw}'")))?;
+        Ok(Some(value))
+    }
+
+    fn unit(&self, key: &str) -> McpResult<Option<Unit>> {
+        self.parsed(key, Unit::from_cli_str)
+    }
+
+    fn bbox(&self) -> McpResult<Option<Aabb>> {
+        let corners: Option<[f64; 4]> = self.optional("bbox")?;
+        Ok(corners.map(|[x0, y0, x1, y1]| Aabb::new(x0, y0, x1, y1)))
+    }
+
+    fn page(&self) -> McpResult<(usize, usize)> {
+        let limit = self
+            .args
+            .bounded_usize("limit", DEFAULT_LIMIT, 1, usize::MAX)?;
+        Ok((limit, self.args.optional_usize("offset")?.unwrap_or(0)))
+    }
+
+    fn confine(&self, raw: &Path) -> McpResult<PathBuf> {
+        self.scope
+            .resolve(raw, true)
+            .map_err(|e| McpError::invalid_params(format!("'{}': {e}", raw.display())))
+    }
+
+    fn optional_path(&self, key: &str) -> McpResult<Option<PathBuf>> {
+        let raw = self.args.optional_str(key)?;
+        raw.map(|raw| self.confine(Path::new(&raw))).transpose()
+    }
+
+    fn path(&self, key: &str) -> McpResult<PathBuf> {
+        self.optional_path(key)?.ok_or_else(|| missing(key))
+    }
+
+    fn load(&self, path: &Path) -> McpResult<Drawing> {
+        load_drawing(path, self.unit("input_unit")?).map_err(failed)
+    }
+
+    /// Links at the sidecar paths must not lead out of the root either.
+    fn confine_sidecar(&self, drawing: &Path) -> McpResult<()> {
+        let sidecar = sidecar_path_for(drawing);
+        self.confine(&lock_path_for(&sidecar))?;
+        self.confine(&sidecar).map(drop)
+    }
+
+    fn png_options(&self, width: u32, height: u32) -> McpResult<PngOptions> {
+        Ok(PngOptions {
+            width: self.optional("width")?.unwrap_or(width),
+            height: self.optional("height")?.unwrap_or(height),
+            theme: self
+                .parsed("theme", RenderTheme::from_cli_str)?
+                .unwrap_or(RenderTheme::Light),
+            ..PngOptions::default()
+        })
+    }
+}
+
+fn missing(key: &str) -> McpError {
+    McpError::invalid_params(format!("missing required argument: '{key}'"))
+}
+
+// ── Read tools ──────────────────────────────────────────────────────────────
+
+fn info(call: &Call) -> McpResult<Value> {
+    let d = call.load(&call.path("file")?)?;
+    let mut entity_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for entity in &d.entities {
+        *entity_counts.entry(entity.kind.type_name()).or_default() += 1;
+    }
+    Ok(json!({
+        "file": d.source_path,
+        "version": d.version,
+        "code_page": d.code_page,
+        "unit": d.unit.short_name(),
+        "unit_assumed": d.unit_assumed,
+        "entity_counts": entity_counts,
+        "block_count": d.blocks.len(),
+        "layer_count": d.layers.len(),
+        "world_bbox": d.world_bbox.map(corners),
+        "skipped_types": d.skipped_types,
+        "skipped_cycles": d.skipped_cycles,
+    }))
+}
+
+fn query(call: &Call) -> McpResult<Value> {
+    let layer = call.args.optional_str("layer")?;
+    let entity_type = call.parsed("entity_type", |raw| {
+        LEAF_TYPES.into_iter().find(|t| t.eq_ignore_ascii_case(raw))
+    })?;
+    let needle = call.args.optional_str("text_contains")?;
+    let needle = needle.map(|s| s.to_lowercase());
+    let (limit, offset) = call.page()?;
+    let d = call.load(&call.path("file")?)?;
+
+    let mut total = 0;
+    let mut entities = Vec::new();
+    walk_filtered(&d, layer.as_deref(), call.bbox()?, &mut |leaf| {
+        let kind = &leaf.entity.kind;
+        let text = match kind {
+            EntityKind::Text { content, .. } => Some(content),
+            _ => None,
+        };
+        let is_match = entity_type.is_none_or(|t| t == kind.type_name())
+            && needle
+                .as_ref()
+                .is_none_or(|n| text.is_some_and(|t| t.to_lowercase().contains(n)));
+        if !is_match {
+            return;
+        }
+        if total >= offset && entities.len() < limit {
+            let mut row = json!({
+                "handle": format!("{:X}", leaf.entity.handle),
+                "type": kind.type_name(),
+                "layer": leaf.style.layer,
+                "bbox": corners(leaf.world_bbox),
+            });
+            if let Some(text) = text {
+                row["text"] = json!(text);
+            }
+            entities.push(row);
+        }
+        total += 1;
+    });
+    Ok(json!({
+        "unit": d.unit.short_name(),
+        "total_matched": total,
+        "returned": entities.len(),
+        "offset": offset,
+        "has_more": has_more(offset, limit, total),
+        "entities": entities,
+    }))
+}
+
+fn measure(call: &Call) -> McpResult<Value> {
+    let points: (Option<[f64; 2]>, Option<[f64; 2]>) =
+        (call.optional("point_a")?, call.optional("point_b")?);
+    let layer = call.args.optional_str("layer")?;
+    let bbox = call.bbox()?;
+    let d = call.load(&call.path("file")?)?;
+    let out_unit = call.unit("out_unit")?.unwrap_or(d.unit);
+    let scale = d.unit.scale_to(out_unit);
+
+    let mut output = json!({ "unit": out_unit.short_name(), "unit_assumed": d.unit_assumed });
+    let has_points = match points {
+        (Some([ax, ay]), Some([bx, by])) => {
+            output["distance"] = json!(Point::new(ax, ay).dist(Point::new(bx, by)) * scale);
+            true
+        }
+        (None, None) => false,
+        (None, _) => return Err(missing("point_a")),
+        (_, None) => return Err(missing("point_b")),
+    };
+    if !has_points || layer.is_some() || bbox.is_some() {
+        let (mut count, mut length, mut area) = (0, 0.0, 0.0);
+        walk_filtered(&d, layer.as_deref(), bbox, &mut |leaf| {
+            count += 1;
+            length += geom::entity_length(&leaf.entity.kind, leaf.xform);
+            area += geom::entity_closed_area(&leaf.entity.kind, leaf.xform);
+        });
+        output["entity_count"] = json!(count);
+        output["total_length"] = json!(length * scale);
+        output["closed_area"] = json!(area * scale * scale);
+        output["area_unit"] = json!(format!("{}^2", out_unit.short_name()));
+    }
+    Ok(output)
+}
+
+fn diff(call: &Call) -> McpResult<Value> {
+    let tol = call.optional("tol")?;
+    let out_unit = call.unit("out_unit")?;
+    let old = call.load(&call.path("old_file")?)?;
+    let new = call.load(&call.path("new_file")?)?;
+    let mut report = diff_drawings(&old, &new, DiffOptions { tol });
+    let opts = TakeoffOptions { out_unit };
+    let mut delta = diff_takeoff(&compute_takeoff(&old, opts), &compute_takeoff(&new, opts));
+
+    let changes = |d: &LayerDelta| d.added + d.removed + d.modified + d.layer_changed;
+    let mut by_layer: Vec<_> = report.by_layer.iter().collect();
+    by_layer.sort_by_key(|(_, d)| Reverse(changes(d)));
+    let by_layer: Vec<Value> = by_layer
+        .into_iter()
+        .map(|(layer, d)| {
+            let mut row = json!(d);
+            row["layer"] = json!(layer);
+            row
+        })
+        .collect();
+
+    let cluster_count = report.clusters.len();
+    report.clusters.truncate(DIFF_ROWS);
+    delta.blocks.retain(|b| b.delta != 0);
+    delta
+        .blocks
+        .sort_by_key(|b| Reverse(b.delta.unsigned_abs()));
+    let changed_blocks = delta.blocks.len();
+    delta.blocks.truncate(DIFF_ROWS);
+    delta
+        .layers
+        .retain(|l| l.delta_length != 0.0 || l.delta_area != 0.0);
+    delta
+        .layers
+        .sort_by(|a, b| b.delta_length.abs().total_cmp(&a.delta_length.abs()));
+    let changed_layers = delta.layers.len();
+    delta.layers.truncate(DIFF_ROWS);
+
+    // The response cap can only shorten lists at the root, so none are nested.
+    Ok(json!({
+        "old_file": report.old_file,
+        "new_file": report.new_file,
+        "unit": report.unit.short_name(),
+        "unit_assumed": old.unit_assumed || new.unit_assumed,
+        "tol": report.tol,
+        "summary": report.summary,
+        "by_layer": by_layer,
+        "cluster_count": cluster_count,
+        "clusters": report.clusters,
+        "takeoff": {
+            "out_unit": delta.out_unit.short_name(),
+            "delta_block_instances": delta.delta_block_instances,
+            "delta_length": delta.delta_length,
+            "delta_area": delta.delta_area,
+            "changed_block_rows": changed_blocks,
+            "changed_layer_rows": changed_layers,
+        },
+        "takeoff_blocks": delta.blocks,
+        "takeoff_layers": delta.layers,
+    }))
+}
+
+fn takeoff(call: &Call) -> McpResult<Value> {
+    let (limit, offset) = call.page()?;
+    let out_unit = call.unit("out_unit")?;
+    let d = call.load(&call.path("file")?)?;
+    let report = compute_takeoff(&d, TakeoffOptions { out_unit });
+    let rows = report.blocks.len().max(report.layers.len());
+    Ok(json!({
+        "file": report.file,
+        "input_unit": report.input_unit.short_name(),
+        "unit_assumed": report.unit_assumed,
+        "out_unit": report.out_unit.short_name(),
+        "total_block_instances": report.total_block_instances,
+        "total_length": report.total_length,
+        "total_area": report.total_area,
+        "block_rows": report.blocks.len(),
+        "layer_rows": report.layers.len(),
+        "offset": offset,
+        "has_more": has_more(offset, limit, rows),
+        "blocks": page_of(&report.blocks, offset, limit),
+        "layers": page_of(&report.layers, offset, limit),
+    }))
+}
+
+fn render(call: &Call) -> McpResult<(Value, Vec<u8>)> {
+    let mut opts = call.png_options(1024, 768)?;
+    opts.bbox = call.bbox()?;
+    let old = call.optional_path("diff_old")?;
+    let d = call.load(&call.path("file")?)?;
+    let old = old.map(|path| call.load(&path)).transpose()?;
+    let png = draw_png(&d, old.as_ref(), None, &opts).map_err(failed)?;
+    let output = json!({
+        "file": d.source_path,
+        "diff_old": old.map(|o| o.source_path),
+        "width": opts.width,
+        "height": opts.height,
+        "unit": d.unit.short_name(),
+        "bbox": opts.bbox.or(d.world_bbox).map(corners),
+    });
+    Ok((output, png))
+}
+
+fn markup_list(call: &Call) -> McpResult<Value> {
+    let (limit, offset) = call.page()?;
+    let file = call.path("file")?;
+    call.confine_sidecar(&file)?;
+    let d = call.load(&file)?;
+    let markup = load_markup(&file, d.unit).map_err(failed)?;
+    let defects = page_of(&markup.file.defects, offset, limit);
+    let total = markup.file.defects.len();
+    Ok(json!({
+        "etag": markup.etag,
+        "unit": markup.file.unit.short_name(),
+        "total": total,
+        "returned": defects.len(),
+        "offset": offset,
+        "has_more": has_more(offset, limit, total),
+        "defects": defects,
+    }))
+}
+
+// ── Write tools ─────────────────────────────────────────────────────────────
+
+fn markup_add(call: &Call) -> McpResult<Value> {
+    let text = |key: &str| Ok::<_, McpError>(call.args.optional_str(key)?.unwrap_or_default());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let defect = Defect {
+        id: format!("def_{:x}", now.as_nanos()),
+        code: call.args.required_str("code")?,
+        kind: call.required("kind")?,
+        geometry: call.required("geometry")?,
+        points: call.required("points")?,
+        width_mm: call.optional("width_mm")?,
+        length_m: call.optional("length_m")?,
+        area_m2: call.optional("area_m2")?,
+        count_ea: call.optional("count_ea")?,
+        member: text("member")?,
+        memo: text("memo")?,
+        photo_path: None,
+        inspector: text("inspector")?,
+        updated_at: rfc3339(now.as_secs()),
+    };
+    let fits = match defect.geometry {
+        DefectGeometry::Point => defect.points.len() == 1,
+        DefectGeometry::Line => defect.points.len() >= 2,
+        DefectGeometry::Polygon => defect.points.len() >= 3,
+    };
+    if !fits {
+        return Err(McpError::invalid_params(
+            "'points': a point takes 1, a line at least 2, and a polygon at least 3",
+        ));
+    }
+    let file = call.path("file")?;
+    call.confine_sidecar(&file)?;
+    let d = call.load(&file)?;
+    let id = defect.id.clone();
+    let etag = append_defect(&file, d.unit, defect).map_err(failed)?;
+    Ok(json!({ "id": id, "etag": etag }))
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExportKind {
+    DiffPdf,
+    DrawingPdf,
+    TakeoffXlsx,
+    DiffXlsx,
+    ReportDocx,
+    ReportPdf,
+    Png,
+    Svg,
+}
+
+impl ExportKind {
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf => "pdf",
+            Self::TakeoffXlsx | Self::DiffXlsx => "xlsx",
+            Self::ReportDocx => "docx",
+            Self::Png => "png",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+fn export(call: &Call) -> McpResult<Value> {
+    let kind: ExportKind = call.required("kind")?;
+    let file = call.path("file")?;
+    let old_file = call.optional_path("old_file")?;
+    let output = call.path("output")?;
+    if output == file || old_file.as_ref() == Some(&output) {
+        return Err(McpError::invalid_params(format!(
+            "output '{}' would overwrite an input drawing",
+            output.display()
+        )));
+    }
+    // Also keeps every other drawing, markup sidecar, and field photo from being replaced.
+    let extension = kind.extension();
+    if !output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    {
+        return Err(McpError::invalid_params(format!(
+            "output '{}' must end with .{extension}",
+            output.display()
+        )));
+    }
+    let title = call.args.optional_str("title")?;
+    let page = PdfOptions {
+        fit: match call.args.optional_str("fit")? {
+            Some(spec) => PageFit::parse(&spec)
+                .map_err(|e| McpError::invalid_params(format!("'fit': {e:#}")))?,
+            None => PageFit::default(),
+        },
+        title: title.clone(),
+    };
+    let cover = ReportOptions {
+        title,
+        inspector: call.args.optional_str("inspector")?,
+    };
+    let default_size = PngOptions::default();
+    let image = call.png_options(default_size.width, default_size.height)?;
+    let tol = call.optional("tol")?;
+    let quantities = TakeoffOptions {
+        out_unit: call.unit("out_unit")?,
+    };
+    if matches!(kind, ExportKind::ReportDocx | ExportKind::ReportPdf) {
+        call.confine_sidecar(&file)?;
+    }
+
+    let d = call.load(&file)?;
+    let old = old_file.map(|path| call.load(&path)).transpose()?;
+    let markup = || load_markup(&file, d.unit).map(|m| m.file);
+    let written = match (kind, &old) {
+        (ExportKind::DiffPdf | ExportKind::DiffXlsx, None) => return Err(missing("old_file")),
+        (ExportKind::DiffPdf, Some(old)) => {
+            write_diff_pdf(&diff_drawings(old, &d, DiffOptions { tol }), &page, &output)
+        }
+        (ExportKind::DiffXlsx, Some(old)) => {
+            let new = compute_takeoff(&d, quantities);
+            let delta = diff_takeoff(&compute_takeoff(old, quantities), &new);
+            write_takeoff_xlsx(&new, Some(&delta), &output)
+        }
+        (ExportKind::DrawingPdf, _) => write_drawing_pdf(&d, &page, &output),
+        (ExportKind::TakeoffXlsx, _) => {
+            write_takeoff_xlsx(&compute_takeoff(&d, quantities), None, &output)
+        }
+        (ExportKind::ReportDocx, _) => {
+            markup().and_then(|m| write_inspection_docx(&d, &m, &cover, &output))
+        }
+        (ExportKind::ReportPdf, _) => {
+            markup().and_then(|m| write_inspection_pdf(&d, &m, &cover, &output))
+        }
+        (ExportKind::Png, old) => draw_png(&d, old.as_ref(), tol, &image)
+            .and_then(|png| Ok(write_atomic_no_follow(&output, &png)?)),
+        (ExportKind::Svg, _) => {
+            let mut svg = Vec::new();
+            write_drawing_svg(&d, image.theme, &mut svg)
+                .and_then(|()| Ok(write_atomic_no_follow(&output, &svg)?))
+        }
+    };
+    let bytes = written.and_then(|()| Ok(std::fs::metadata(&output)?.len()));
+    Ok(json!({ "output": output, "bytes": bytes.map_err(failed)? }))
+}
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+/// Visit leaves on `layer` (names are case-insensitive in CAD) whose bounds touch `bbox`.
+fn walk_filtered(
+    drawing: &Drawing,
+    layer: Option<&str>,
+    bbox: Option<Aabb>,
+    on_leaf: &mut impl FnMut(VisitedLeaf),
+) {
+    let mut visit = |leaf: VisitedLeaf| {
+        if layer.is_none_or(|l| leaf.style.layer.eq_ignore_ascii_case(l)) {
+            on_leaf(leaf);
+        }
+    };
+    match bbox {
+        Some(view) => walk_viewport(drawing, view, 0.0, &mut visit),
+        None => walk_all_leaves(drawing, &mut visit),
+    }
+}
+
+fn draw_png(
+    drawing: &Drawing,
+    old: Option<&Drawing>,
+    tol: Option<f64>,
+    opts: &PngOptions,
+) -> Result<Vec<u8>> {
+    match old {
+        Some(old) => render_diff_png(&diff_drawings(old, drawing, DiffOptions { tol }), opts),
+        None => render_drawing_png(drawing, opts),
+    }
+}
+
+fn corners(b: Aabb) -> [f64; 4] {
+    [b.min_x, b.min_y, b.max_x, b.max_y]
+}
+
+fn page_of<T>(rows: &[T], offset: usize, limit: usize) -> &[T] {
+    let rest = &rows[offset.min(rows.len())..];
+    &rest[..limit.min(rest.len())]
+}
+
+fn has_more(offset: usize, limit: usize, total: usize) -> bool {
+    offset.saturating_add(limit) < total
+}
+
+/// UTC time as `YYYY-MM-DDTHH:MM:SSZ`, by Howard Hinnant's `civil_from_days`.
+fn rfc3339(unix_secs: u64) -> String {
+    let (z, secs) = (unix_secs / 86_400 + 719_468, unix_secs % 86_400);
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    let (hour, minute, second) = (secs / 3_600, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
