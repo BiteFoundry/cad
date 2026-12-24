@@ -3,14 +3,60 @@
 //!
 //! Implemented by Wave 3A Worker 6 (`M3-Render-CADV`).
 
-use std::collections::HashSet;
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufWriter, Write};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, CacheKeyFlags, Command, Family, FontSystem, Metrics, Shaping,
+    SwashCache, Wrap,
+};
+use smol_str::SmolStr;
+use tiny_skia::{
+    FillRule, IntSize, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
+    Transform,
+};
 
-use crate::diff::DiffReport;
-use crate::model::Drawing;
-use crate::spatial::{Aabb, Point};
+use crate::diff::{DiffLeaf, DiffReport, DiffStatus};
+use crate::geom;
+use crate::model::{Drawing, EffectiveStyle, EntityKind, ResolvedLineType, Rgba};
+use crate::spatial::{self, Aabb, Affine2d, Point};
+
+/// Dark ink for white-on-black CAD colors on white paper.
+const INK: Rgba = Rgba::rgb(0x11, 0x18, 0x27);
+/// Replaces black linework on the dark background.
+const LIFTED_BLACK: Rgba = Rgba::rgb(0xD1, 0xD5, 0xDB);
+const PLOTTER_FILL: Rgba = Rgba::rgb(0xE5, 0xE7, 0xEB);
+/// Pattern and Diff hatches are tinted so the linework and text under them stay legible.
+const TINT: f32 = 0.25;
+
+const REMOVED: Rgba = Rgba::rgb(0xDC, 0x26, 0x26);
+/// Bottom-to-top Diff passes, as in the Diff PDF: status, whether the old leaf is drawn, color,
+/// and stroke width factor. The faint red pass shows where modified entities used to be.
+const DIFF_PASSES: [(DiffStatus, bool, Rgba, f32); 6] = [
+    (
+        DiffStatus::Unchanged,
+        false,
+        with_alpha(Rgba::rgb(0x9C, 0xA3, 0xAF), 140),
+        1.0,
+    ),
+    (
+        DiffStatus::LayerChanged,
+        false,
+        Rgba::rgb(0x7C, 0x3A, 0xED),
+        1.4,
+    ),
+    (DiffStatus::Modified, true, with_alpha(REMOVED, 90), 1.0),
+    (
+        DiffStatus::Modified,
+        false,
+        Rgba::rgb(0xD9, 0x77, 0x06),
+        1.5,
+    ),
+    (DiffStatus::Removed, true, REMOVED, 1.6),
+    (DiffStatus::Added, false, Rgba::rgb(0x25, 0x63, 0xEB), 1.6),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderTheme {
@@ -27,6 +73,32 @@ impl RenderTheme {
             "light" => Some(Self::Light),
             "plotter" => Some(Self::Plotter),
             _ => None,
+        }
+    }
+
+    const fn background(self) -> Rgba {
+        match self {
+            Self::Dark => Rgba::rgb(0x0F, 0x14, 0x1C),
+            Self::Light | Self::Plotter => Rgba::WHITE,
+        }
+    }
+
+    /// Stroke and text color of a CAD color on this background.
+    fn ink(self, c: Rgba) -> Rgba {
+        let luminance = 0.2126 * f32::from(c.r) + 0.7152 * f32::from(c.g) + 0.0722 * f32::from(c.b);
+        let replacement = match self {
+            Self::Dark if c.r.max(c.g).max(c.b) < 64 => LIFTED_BLACK,
+            Self::Light if luminance >= 200.0 => INK,
+            Self::Plotter => INK,
+            _ => c,
+        };
+        with_alpha(replacement, c.a)
+    }
+
+    fn fill(self, c: Rgba) -> Rgba {
+        match self {
+            Self::Plotter => PLOTTER_FILL,
+            _ => self.ink(c),
         }
     }
 }
@@ -63,24 +135,126 @@ impl Default for PngOptions {
 }
 
 /// Render an indexed drawing (or cropped `bbox` with optional defect overlays) to PNG bytes.
-/// Stub emits a valid 16x16 PNG so downstream report tests compile and run in parallel.
 pub fn render_drawing_png(drawing: &Drawing, opts: &PngOptions) -> Result<Vec<u8>> {
-    let _ = (drawing, opts);
-    let pix = tiny_skia::Pixmap::new(16, 16).expect("16x16 pixmap");
-    Ok(pix.encode_png()?)
+    let mut canvas = Canvas::new(opts, drawing.world_bbox)?;
+    let mut shapes = Vec::new();
+    spatial::walk_viewport(drawing, canvas.world_view(), 0.0, &mut |leaf| {
+        if leaf.style.visible {
+            shapes.push(Shape::themed(
+                &leaf.entity.kind,
+                leaf.xform,
+                &leaf.style,
+                opts.theme,
+            ));
+        }
+    });
+    canvas.draw_shapes(&shapes);
+    canvas.finish(&opts.overlays)
 }
 
 /// Render a [`DiffReport`] to PNG bytes (for MCP visual check or CLI export).
 pub fn render_diff_png(report: &DiffReport, opts: &PngOptions) -> Result<Vec<u8>> {
-    let _ = (report, opts);
-    let pix = tiny_skia::Pixmap::new(16, 16).expect("16x16 pixmap");
-    Ok(pix.encode_png()?)
+    let mut canvas = Canvas::new(opts, report.world_bbox)?;
+    let view = canvas.world_view();
+    for pass in DIFF_PASSES {
+        let is_shown = |leaf: &DiffLeaf| leaf.style.visible && leaf.world_bbox.intersects(view);
+        canvas.draw_shapes(&diff_shapes(report, pass, is_shown));
+    }
+    canvas.finish(&opts.overlays)
 }
 
 /// Stream a standalone layered SVG document (`dark` | `light` | `plotter`) into `w`.
-pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, mut w: impl Write) -> Result<()> {
-    let _ = (drawing, theme);
-    writeln!(w, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?;
+pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -> Result<()> {
+    /// Longest side of the drawing in SVG units; coordinates are local, so they stay exact in
+    /// viewers that compute in `f32`.
+    const LONG_SIDE: f64 = 1600.0;
+    const MARGIN: f64 = 48.0;
+    const FLATNESS: f64 = 0.02;
+
+    let mut bbox = Aabb::EMPTY;
+    let mut layers: BTreeMap<SmolStr, Vec<Shape>> = BTreeMap::new();
+    spatial::walk_all_leaves(drawing, &mut |leaf| {
+        if leaf.style.visible {
+            bbox = bbox.union(leaf.world_bbox);
+            let shape = Shape::themed(&leaf.entity.kind, leaf.xform, &leaf.style, theme);
+            layers.entry(shape.layer.clone()).or_default().push(shape);
+        }
+    });
+    let scale = match bbox.max_side() {
+        0.0 => 1.0,
+        side => LONG_SIDE / side,
+    };
+    let width = bbox.width() * scale + 2.0 * MARGIN;
+    let height = bbox.height() * scale + 2.0 * MARGIN;
+    let to_svg = fit(Some(bbox), width, height, MARGIN);
+
+    let mut w = BufWriter::new(w);
+    writeln!(
+        w,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {0} {1}" width="{0}" height="{1}">"#,
+        milli(width),
+        milli(height)
+    )?;
+    writeln!(
+        w,
+        "<style>path{{vector-effect:non-scaling-stroke}}text{{white-space:pre;font-family:{}}}</style>",
+        PREFERRED_FAMILIES.map(|f| format!("'{f}',")).concat() + "sans-serif"
+    )?;
+    writeln!(
+        w,
+        r#"<rect width="100%" height="100%" fill="{}"/>"#,
+        hex(theme.background())
+    )?;
+    // Layers with hatches go below the others so that fills do not cover their linework.
+    let mut layers: Vec<_> = layers.into_iter().collect();
+    layers.sort_by_key(|(_, shapes)| !shapes.iter().any(Shape::is_hatch));
+    for (layer, shapes) in &mut layers {
+        write!(w, r#"<g id="layer-"#)?;
+        write_escaped(&mut w, layer)?;
+        writeln!(w, r#"" fill="none" stroke-linejoin="round">"#)?;
+        for shape in shapes.iter().filter(|s| s.is_hatch()) {
+            write!(
+                w,
+                r#"<path fill="{}"{} fill-rule="evenodd" d=""#,
+                hex(shape.fill),
+                opacity_attr("fill-opacity", shape.fill)
+            )?;
+            write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+            writeln!(w, r#""/>"#)?;
+        }
+        shapes.sort_by_key(|s| s.pen.batch_key());
+        for batch in shapes.chunk_by(|a, b| a.pen.batch_key() == b.pen.batch_key()) {
+            if batch.iter().all(Shape::is_text) {
+                continue;
+            }
+            let pen = batch[0].pen;
+            write!(
+                w,
+                r#"<path stroke="{}"{} stroke-width="{}""#,
+                hex(pen.rgba),
+                opacity_attr("stroke-opacity", pen.rgba),
+                milli(f64::from(pen.width_px))
+            )?;
+            let dash = pen.dash_px();
+            if dash.is_empty() {
+                write!(w, r#" stroke-linecap="round""#)?;
+            } else {
+                let dash: Vec<String> = dash.iter().map(f32::to_string).collect();
+                write!(w, r#" stroke-dasharray="{}""#, dash.join(" "))?;
+            }
+            write!(w, r#" d=""#)?;
+            for shape in batch {
+                write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+            }
+            writeln!(w, r#""/>"#)?;
+        }
+        for shape in shapes.iter() {
+            write_svg_text(&mut w, shape, to_svg)?;
+        }
+        writeln!(w, "</g>")?;
+    }
+    writeln!(w, "</svg>")?;
+    w.flush()?;
     Ok(())
 }
 
@@ -96,13 +270,987 @@ pub struct ViewportQuery {
 }
 
 /// Pack visible geometry for a drawing into a `CADV` v1 little-endian binary payload.
+/// `layer_id` indexes the sorted `drawing.layers`; `u16::MAX` marks a layer missing there.
 pub fn pack_drawing_viewport_cadv(drawing: &Drawing, query: &ViewportQuery) -> Vec<u8> {
-    let _ = (drawing, query);
-    b"CADV".to_vec()
+    let mut packer = CadvPacker::new(query, drawing.layers.keys());
+    let (view, min_extent) = (packer.view, packer.min_extent());
+    spatial::walk_viewport(drawing, view, min_extent, &mut |leaf| {
+        if query.shows(&leaf.style) {
+            let rgba = leaf.style.rgba;
+            let kind = &leaf.entity.kind;
+            packer.add(
+                &Shape::new(kind, leaf.xform, &leaf.style, rgba, rgba, 1.0),
+                0,
+            );
+        }
+    });
+    packer.finish(0)
 }
 
 /// Pack visible geometry for a [`DiffReport`] into a `CADV` v1 little-endian binary payload (`diff_mode = true`).
+/// `layer_id` indexes the sorted `report.by_layer`; `u16::MAX` marks a layer missing there.
 pub fn pack_diff_viewport_cadv(report: &DiffReport, query: &ViewportQuery) -> Vec<u8> {
-    let _ = (report, query);
-    b"CADV".to_vec()
+    let mut packer = CadvPacker::new(query, report.by_layer.keys());
+    let (view, min_extent) = (packer.view, packer.min_extent());
+    for pass in DIFF_PASSES {
+        let state = match pass.0 {
+            DiffStatus::Unchanged => 0,
+            DiffStatus::Added => 1,
+            DiffStatus::Removed => 2,
+            DiffStatus::Modified => 3,
+            DiffStatus::LayerChanged => 4,
+        };
+        let is_shown = |leaf: &DiffLeaf| {
+            query.shows(&leaf.style)
+                && leaf.world_bbox.intersects(view)
+                && leaf.world_bbox.max_side() >= min_extent
+        };
+        for shape in diff_shapes(report, pass, is_shown) {
+            packer.add(&shape, state);
+        }
+    }
+    packer.finish(1)
+}
+
+impl ViewportQuery {
+    fn shows(&self, style: &EffectiveStyle) -> bool {
+        match &self.visible_layers {
+            Some(layers) => layers.contains(style.layer.as_str()),
+            None => style.visible,
+        }
+    }
+}
+
+// ── Shapes shared by every output ───────────────────────────────────────────
+
+const fn with_alpha(c: Rgba, a: u8) -> Rgba {
+    Rgba { a, ..c }
+}
+
+#[derive(Clone, Copy)]
+struct Pen {
+    rgba: Rgba,
+    width_px: f32,
+    linetype: ResolvedLineType,
+}
+
+impl Pen {
+    /// Strokes with equal keys share one path.
+    fn batch_key(self) -> (u32, u32, u8) {
+        (
+            self.rgba.to_u32(),
+            self.width_px.to_bits(),
+            self.linetype as u8,
+        )
+    }
+
+    /// Dash and gap lengths; empty for solid lines.
+    fn dash_px(self) -> Vec<f32> {
+        let dash: &[f32] = match self.linetype {
+            ResolvedLineType::Solid => &[],
+            ResolvedLineType::Dashed => &[6.0, 3.0],
+            ResolvedLineType::DashDot => &[8.0, 2.5, 1.0, 2.5],
+            ResolvedLineType::Center => &[14.0, 2.5, 3.0, 2.5],
+            ResolvedLineType::Hidden => &[3.0, 1.5],
+            ResolvedLineType::Dot => &[0.5, 2.0],
+        };
+        dash.iter().map(|len| len * self.width_px).collect()
+    }
+}
+
+/// One world-space leaf ready to draw.
+struct Shape<'a> {
+    kind: &'a EntityKind,
+    xform: Affine2d,
+    layer: SmolStr,
+    pen: Pen,
+    fill: Rgba,
+}
+
+impl<'a> Shape<'a> {
+    /// Pattern hatches get a tint of `fill`; every hatch has a solid outline.
+    fn new(
+        kind: &'a EntityKind,
+        xform: Affine2d,
+        style: &EffectiveStyle,
+        ink: Rgba,
+        fill: Rgba,
+        width_factor: f32,
+    ) -> Self {
+        let (linetype, opacity) = match kind {
+            EntityKind::Hatch { solid, .. } => {
+                (ResolvedLineType::Solid, if *solid { 1.0 } else { TINT })
+            }
+            _ => (style.linetype, 1.0),
+        };
+        Self {
+            kind,
+            xform,
+            layer: style.layer.clone(),
+            pen: Pen {
+                rgba: ink,
+                width_px: (style.lineweight_mm * 3.0).clamp(1.0, 4.0) * width_factor,
+                linetype,
+            },
+            fill: with_alpha(fill, (f32::from(fill.a) * opacity).round() as u8),
+        }
+    }
+
+    fn themed(
+        kind: &'a EntityKind,
+        xform: Affine2d,
+        style: &EffectiveStyle,
+        theme: RenderTheme,
+    ) -> Self {
+        let (ink, fill) = (theme.ink(style.rgba), theme.fill(style.rgba));
+        let mut shape = Self::new(kind, xform, style, ink, fill, 1.0);
+        if theme == RenderTheme::Plotter {
+            shape.fill = fill;
+        }
+        shape
+    }
+
+    fn is_hatch(&self) -> bool {
+        matches!(self.kind, EntityKind::Hatch { .. })
+    }
+
+    fn is_text(&self) -> bool {
+        matches!(self.kind, EntityKind::Text { .. })
+    }
+
+    /// Flattened curves, or the filled loops of a hatch, in the space `to_out` maps world points
+    /// to, and whether each one closes (without repeating its first point). Empty for text.
+    fn contours(&self, to_out: Affine2d, flatness: f64) -> Vec<(Vec<Point>, bool)> {
+        let xform = self.xform.then(to_out);
+        let (mut pts, closed) = match self.kind {
+            EntityKind::Line { a, b } => (vec![xform.apply(*a), xform.apply(*b)], false),
+            EntityKind::Polyline { verts, closed } => {
+                let mut pts: Vec<Point> = Vec::with_capacity(verts.len() + 1);
+                pts.extend(verts.first().map(|v| xform.apply(v.0)));
+                let next = verts
+                    .iter()
+                    .skip(1)
+                    .chain(verts.first().filter(|_| *closed));
+                for (&(a, bulge), &(b, _)) in verts.iter().zip(next) {
+                    if bulge == 0.0 {
+                        pts.push(xform.apply(b));
+                    } else {
+                        let arc = geom::flatten_bulge_arc(a, b, bulge, xform, flatness);
+                        pts.extend_from_slice(&arc[1..]);
+                    }
+                }
+                (pts, *closed)
+            }
+            EntityKind::Circle { center, radius } => {
+                let full = std::f64::consts::TAU;
+                let pts = geom::flatten_arc(*center, *radius, 0.0, full, xform, flatness);
+                (pts, true)
+            }
+            EntityKind::Arc {
+                center,
+                radius,
+                start_rad,
+                end_rad,
+            } => (
+                geom::flatten_arc(*center, *radius, *start_rad, *end_rad, xform, flatness),
+                false,
+            ),
+            EntityKind::Ellipse {
+                center,
+                major_axis,
+                ratio,
+                start_param,
+                end_param,
+            } => {
+                let range = (*start_param, *end_param);
+                let pts =
+                    geom::flatten_ellipse(*center, *major_axis, *ratio, range, xform, flatness);
+                (pts, false)
+            }
+            EntityKind::Spline {
+                sampled, closed, ..
+            } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
+            EntityKind::Hatch { style, loops, .. } => {
+                return geom::select_hatch_loops(*style, loops)
+                    .into_iter()
+                    .map(|i| (geom::flatten_hatch_loop(&loops[i], xform, flatness), true))
+                    .filter(|(pts, _)| pts.len() > 1)
+                    .collect();
+            }
+            EntityKind::Text { .. } | EntityKind::Insert { .. } => return Vec::new(),
+        };
+        if closed && pts.len() > 2 && pts[0].dist(pts[pts.len() - 1]) <= flatness * 1e-3 {
+            pts.pop();
+        }
+        if pts.len() > 1 {
+            vec![(pts, closed)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Lines of a `Text` entity, placed in the space `to_out` maps world points to.
+    fn text_block(&self, to_out: Affine2d) -> Option<TextBlock<'a>> {
+        let EntityKind::Text {
+            pos,
+            height,
+            rotation,
+            align,
+            content,
+            ..
+        } = self.kind
+        else {
+            return None;
+        };
+        let below_first = (content.lines().count().max(1) - 1) as f64 * LINE_PITCH;
+        let first_baseline = match align.v_align {
+            1 => below_first + DESCENDER,
+            2 => (below_first - 1.0) / 2.0,
+            3 => -1.0,
+            _ => 0.0,
+        };
+        Some(TextBlock {
+            place: Affine2d::from_insert(*pos, Point::ZERO, *height, *height, *rotation)
+                .then(self.xform)
+                .then(to_out),
+            h_align: align.h_align,
+            lines: content
+                .lines()
+                .enumerate()
+                .map(|(i, line)| (line, first_baseline - i as f64 * LINE_PITCH))
+                .collect(),
+        })
+    }
+}
+
+struct TextBlock<'a> {
+    /// Maps text coordinates (x along the baseline, y up, in text heights) to the output.
+    place: Affine2d,
+    h_align: u8,
+    /// Each line with the height of its baseline.
+    lines: Vec<(&'a str, f64)>,
+}
+
+/// Leaves of one [`DIFF_PASSES`] entry in report order.
+fn diff_shapes(
+    report: &DiffReport,
+    (status, use_old, rgba, width_factor): (DiffStatus, bool, Rgba, f32),
+    is_shown: impl Fn(&DiffLeaf) -> bool,
+) -> Vec<Shape<'_>> {
+    let fill = with_alpha(rgba, (f32::from(rgba.a) * TINT) as u8);
+    let items = report.items.iter().filter(|item| item.status == status);
+    items
+        .filter_map(|item| if use_old { &item.old } else { &item.new }.as_ref())
+        .filter(|leaf| is_shown(leaf))
+        .map(|leaf| Shape {
+            fill,
+            ..Shape::new(
+                &leaf.kind,
+                leaf.xform,
+                &leaf.style,
+                rgba,
+                fill,
+                width_factor,
+            )
+        })
+        .collect()
+}
+
+/// Uniform scale centering `content` in a `width` x `height` image, flipping +Y up to +Y down.
+fn fit(content: Option<Aabb>, width: f64, height: f64, margin: f64) -> Affine2d {
+    let content = content
+        .filter(|b| !b.is_empty())
+        .unwrap_or(Aabb::new(0.0, 0.0, 1.0, 1.0));
+    let scale =
+        ((width - 2.0 * margin) / content.width()).min((height - 2.0 * margin) / content.height());
+    // A single point has no size to fit.
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    Affine2d {
+        a: scale,
+        b: 0.0,
+        c: 0.0,
+        d: -scale,
+        tx: width / 2.0 - (content.min_x + content.max_x) / 2.0 * scale,
+        ty: height / 2.0 + (content.min_y + content.max_y) / 2.0 * scale,
+    }
+}
+
+// ── PNG ─────────────────────────────────────────────────────────────────────
+
+struct Canvas {
+    pixmap: Pixmap,
+    to_px: Affine2d,
+}
+
+impl Canvas {
+    fn new(opts: &PngOptions, world_bbox: Option<Aabb>) -> Result<Self> {
+        let (width, height) = (opts.width, opts.height);
+        ensure!(
+            width > 0 && height > 0,
+            "image size {width}x{height} must be positive"
+        );
+        let too_large = || anyhow!("image {width}x{height} too large to allocate");
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(too_large)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(byte_len).map_err(|_| too_large())?;
+        buf.resize(byte_len, 0);
+        let mut pixmap = IntSize::from_wh(width, height)
+            .and_then(|size| Pixmap::from_vec(buf, size))
+            .ok_or_else(too_large)?;
+        let bg = opts.theme.background();
+        pixmap.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
+        let (width, height) = (f64::from(width), f64::from(height));
+        let margin = 0.04 * width.min(height);
+        Ok(Self {
+            pixmap,
+            to_px: fit(opts.bbox.or(world_bbox), width, height, margin),
+        })
+    }
+
+    fn size(&self) -> (f64, f64) {
+        (
+            f64::from(self.pixmap.width()),
+            f64::from(self.pixmap.height()),
+        )
+    }
+
+    /// World rectangle covered by the whole image, margins included.
+    fn world_view(&self) -> Aabb {
+        let (m, (width, height)) = (self.to_px, self.size());
+        Aabb::new(
+            -m.tx / m.a,
+            (m.ty - height) / m.a,
+            (width - m.tx) / m.a,
+            m.ty / m.a,
+        )
+    }
+
+    /// Hatch fills in drawing order, then batched linework, then text on top.
+    fn draw_shapes(&mut self, shapes: &[Shape]) {
+        const FLATNESS_PX: f64 = 0.1;
+        let mut strokes: BTreeMap<(u32, u32, u8), (Pen, PathBuilder)> = BTreeMap::new();
+        for shape in shapes {
+            let contours = shape.contours(self.to_px, FLATNESS_PX);
+            if shape.is_hatch() {
+                self.fill_contours(&contours, shape.fill);
+            }
+            let (_, path) = strokes
+                .entry(shape.pen.batch_key())
+                .or_insert_with(|| (shape.pen, PathBuilder::new()));
+            self.add_visible(path, &contours);
+        }
+        for (pen, path) in strokes.into_values() {
+            self.stroke(path, pen);
+        }
+        if !shapes.iter().any(Shape::is_text) {
+            return;
+        }
+        let mut text = TextEngine::shared();
+        for shape in shapes {
+            let Some(block) = shape.text_block(self.to_px) else {
+                continue;
+            };
+            for (content, baseline) in block.lines {
+                let line = text.shape(content);
+                let width = line.width / CAP_HEIGHT_EM;
+                let left = match block.h_align {
+                    1 => -width / 2.0,
+                    2 => -width,
+                    _ => 0.0,
+                };
+                let em = 1.0 / CAP_HEIGHT_EM;
+                let start = Point::new(left, baseline);
+                let place = Affine2d::from_insert(start, Point::ZERO, em, em, 0.0);
+                if let Some(path) = text.outline(&line, place.then(block.place)) {
+                    self.fill(&path, shape.pen.rgba, FillRule::Winding);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, overlays: &[OverlayMarker]) -> Result<Vec<u8>> {
+        for marker in overlays {
+            self.draw_marker(marker);
+        }
+        Ok(self.pixmap.encode_png()?)
+    }
+
+    /// Pin, line, or tinted polygon with its code on a badge above the first visible point.
+    fn draw_marker(&mut self, marker: &OverlayMarker) {
+        let (width, height) = self.size();
+        let k = (width.min(height) / 900.0).max(0.6);
+        let (r, g, b) = marker.color;
+        let color = Rgba::rgb(r, g, b);
+        let pts: Vec<Point> = marker.points.iter().map(|&p| self.to_px.apply(p)).collect();
+        if let [p] = pts[..] {
+            for (rgba, radius) in [(Rgba::WHITE, 10.0 * k), (color, 7.5 * k)] {
+                let dot = PathBuilder::from_circle(p.x as f32, p.y as f32, radius as f32);
+                if let Some(dot) = dot {
+                    self.fill(&dot, rgba, FillRule::Winding);
+                }
+            }
+        } else {
+            let contours = [(pts.clone(), marker.closed)];
+            if marker.closed {
+                self.fill_contours(&contours, with_alpha(color, 50));
+            }
+            for (rgba, width_px) in [(Rgba::WHITE, 6.0 * k), (color, 3.0 * k)] {
+                let mut path = PathBuilder::new();
+                self.add_visible(&mut path, &contours);
+                let pen = Pen {
+                    rgba,
+                    width_px: width_px as f32,
+                    linetype: ResolvedLineType::Solid,
+                };
+                self.stroke(path, pen);
+            }
+        }
+
+        let is_inside = |p: &&Point| (0.0..=width).contains(&p.x) && (0.0..=height).contains(&p.y);
+        let Some(anchor) = pts.iter().find(is_inside) else {
+            return;
+        };
+        let mut text = TextEngine::shared();
+        let line = text.shape(&marker.code);
+        if line.width == 0.0 {
+            return;
+        }
+        let (size, pad) = (18.0 * k, 5.0 * k);
+        let badge_w = line.width * size + 2.0 * pad;
+        let badge_h = CAP_HEIGHT_EM * size + 2.0 * pad;
+        let left = (anchor.x - badge_w / 2.0).min(width - badge_w).max(0.0);
+        let top = (anchor.y - 14.0 * k - badge_h).max(0.0);
+        let corners = [
+            Point::new(left, top),
+            Point::new(left + badge_w, top),
+            Point::new(left + badge_w, top + badge_h),
+            Point::new(left, top + badge_h),
+        ];
+        self.fill_contours(&[(corners.to_vec(), true)], color);
+        let baseline = Point::new(left + pad, top + badge_h - pad);
+        let place = Affine2d::from_insert(baseline, Point::ZERO, size, -size, 0.0);
+        if let Some(path) = text.outline(&line, place) {
+            self.fill(&path, Rgba::WHITE, FillRule::Winding);
+        }
+    }
+
+    /// Add the parts of `contours` near the image to a stroke path. tiny-skia drops a dashed path
+    /// longer than a million dashes, which lines leaving a zoomed-in crop would reach.
+    fn add_visible(&self, path: &mut PathBuilder, contours: &[(Vec<Point>, bool)]) {
+        const BLEED_PX: f64 = 32.0;
+        let (width, height) = self.size();
+        let frame = Aabb::new(0.0, 0.0, width, height).expand(BLEED_PX);
+        for (pts, closed) in contours {
+            let bbox = Aabb::from_points(pts.iter().copied()).unwrap_or(Aabb::EMPTY);
+            if frame.union(bbox) == frame {
+                add_contour(path, pts, *closed);
+                continue;
+            }
+            let next = pts.iter().skip(1).chain(pts.first().filter(|_| *closed));
+            let mut tail = None;
+            for (&a, &b) in pts.iter().zip(next) {
+                let Some((a, b)) = clip_segment(a, b, frame) else {
+                    continue;
+                };
+                if tail != Some(a) {
+                    path.move_to(a.x as f32, a.y as f32);
+                }
+                path.line_to(b.x as f32, b.y as f32);
+                tail = Some(b);
+            }
+        }
+    }
+
+    fn fill_contours(&mut self, contours: &[(Vec<Point>, bool)], rgba: Rgba) {
+        let mut path = PathBuilder::new();
+        for (pts, _) in contours {
+            add_contour(&mut path, pts, true);
+        }
+        if let Some(path) = path.finish() {
+            self.fill(&path, rgba, FillRule::EvenOdd);
+        }
+    }
+
+    fn fill(&mut self, path: &Path, rgba: Rgba, rule: FillRule) {
+        self.pixmap
+            .fill_path(path, &paint(rgba), rule, Transform::identity(), None);
+    }
+
+    fn stroke(&mut self, path: PathBuilder, pen: Pen) {
+        let Some(path) = path.finish() else { return };
+        let dash = pen.dash_px();
+        let stroke = Stroke {
+            width: pen.width_px,
+            line_cap: if dash.is_empty() {
+                LineCap::Round
+            } else {
+                LineCap::Butt
+            },
+            line_join: LineJoin::Round,
+            dash: StrokeDash::new(dash, 0.0),
+            ..Stroke::default()
+        };
+        self.pixmap.stroke_path(
+            &path,
+            &paint(pen.rgba),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn paint(c: Rgba) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(c.r, c.g, c.b, c.a);
+    paint
+}
+
+fn add_contour(path: &mut PathBuilder, pts: &[Point], closed: bool) {
+    let [first, rest @ ..] = pts else { return };
+    path.move_to(first.x as f32, first.y as f32);
+    for p in rest {
+        path.line_to(p.x as f32, p.y as f32);
+    }
+    if closed {
+        path.close();
+    }
+}
+
+/// Part of the segment `a`-`b` inside `r`.
+fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)> {
+    let d = Point::new(b.x - a.x, b.y - a.y);
+    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+    for (d, lo, hi) in [
+        (d.x, r.min_x - a.x, r.max_x - a.x),
+        (d.y, r.min_y - a.y, r.max_y - a.y),
+    ] {
+        if d == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (enter, leave) = if d > 0.0 {
+            (lo / d, hi / d)
+        } else {
+            (hi / d, lo / d)
+        };
+        (from, to) = (from.max(enter), to.min(leave));
+    }
+    let at = |t: f64| Point::new(a.x + t * d.x, a.y + t * d.y);
+    (from <= to).then(|| {
+        (
+            if from > 0.0 { at(from) } else { a },
+            if to < 1.0 { at(to) } else { b },
+        )
+    })
+}
+
+// ── Text ────────────────────────────────────────────────────────────────────
+
+/// Capital letter height of common sans-serif fonts, as a fraction of the font size. CAD text
+/// height is the capital height.
+const CAP_HEIGHT_EM: f64 = 0.72;
+/// Baseline distance and descender depth in text heights, matching `geom`'s text boxes.
+const LINE_PITCH: f64 = 5.0 / 3.0;
+const DESCENDER: f64 = 0.35;
+
+/// First installed family wins; other scripts and missing glyphs use cosmic-text's fallback.
+const PREFERRED_FAMILIES: [&str; 7] = [
+    "Malgun Gothic",
+    "Apple SD Gothic Neo",
+    "Noto Sans CJK KR",
+    "Noto Sans KR",
+    "NanumGothic",
+    "Nanum Gothic",
+    "DejaVu Sans",
+];
+
+struct TextEngine {
+    system: FontSystem,
+    buffer: Buffer,
+    family: Family<'static>,
+    outlines: SwashCache,
+}
+
+/// One shaped line, in em units from its left baseline end, y up.
+#[derive(Default)]
+struct ShapedLine {
+    width: f64,
+    glyphs: Vec<(CacheKey, Point)>,
+}
+
+impl TextEngine {
+    /// Font size used for shaping and outlines; results are divided by it.
+    const SHAPE_SIZE: f32 = 100.0;
+
+    /// The process-wide engine: scanning the installed fonts is too slow for every report crop.
+    fn shared() -> impl std::ops::DerefMut<Target = Self> {
+        static ENGINE: LazyLock<Mutex<TextEngine>> =
+            LazyLock::new(|| Mutex::new(TextEngine::new()));
+        ENGINE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn new() -> Self {
+        let system = FontSystem::new();
+        let is_installed = |name: &str| {
+            let mut faces = system.db().faces();
+            faces.any(|face| face.families.iter().any(|(family, _)| family == name))
+        };
+        let family = PREFERRED_FAMILIES
+            .into_iter()
+            .find(|name| is_installed(name))
+            .map_or(Family::SansSerif, Family::Name);
+        let mut buffer = Buffer::new_empty(Metrics::new(Self::SHAPE_SIZE, Self::SHAPE_SIZE));
+        buffer.set_wrap(Wrap::None);
+        Self {
+            system,
+            buffer,
+            family,
+            outlines: SwashCache::new(),
+        }
+    }
+
+    fn shape(&mut self, line: &str) -> ShapedLine {
+        // cosmic-text panics when no font is installed.
+        if self.system.db().is_empty() {
+            return ShapedLine::default();
+        }
+        // Control characters and paragraph separators would split the line again.
+        let text = line.replace(|c: char| c.is_control() || c == '\u{2029}', " ");
+        let attrs = Attrs::new().family(self.family);
+        self.buffer.set_text(&text, &attrs, Shaping::Advanced, None);
+        self.buffer.shape_until_scroll(&mut self.system, false);
+
+        let mut shaped = ShapedLine::default();
+        for glyph in self.buffer.layout_runs().flat_map(|run| run.glyphs) {
+            let (key, ..) = CacheKey::new(
+                glyph.font_id,
+                glyph.glyph_id,
+                Self::SHAPE_SIZE,
+                (0.0, 0.0),
+                glyph.font_weight,
+                glyph.cache_key_flags | CacheKeyFlags::DISABLE_HINTING,
+            );
+            let at = Point::new(
+                f64::from(glyph.x / Self::SHAPE_SIZE + glyph.x_offset),
+                f64::from(glyph.y_offset - glyph.y / Self::SHAPE_SIZE),
+            );
+            shaped.width = (shaped.width).max(f64::from((glyph.x + glyph.w) / Self::SHAPE_SIZE));
+            shaped.glyphs.push((key, at));
+        }
+        shaped
+    }
+
+    /// Glyph outlines of a line mapped from em units by `place`.
+    fn outline(&mut self, line: &ShapedLine, place: Affine2d) -> Option<Path> {
+        let mut path = PathBuilder::new();
+        for &(key, at) in &line.glyphs {
+            let commands = self.outlines.get_outline_commands(&mut self.system, key);
+            let map = |x: f32, y: f32| {
+                let p = place.apply(Point::new(
+                    at.x + f64::from(x / Self::SHAPE_SIZE),
+                    at.y + f64::from(y / Self::SHAPE_SIZE),
+                ));
+                (p.x as f32, p.y as f32)
+            };
+            for command in commands.unwrap_or_default() {
+                match command {
+                    Command::MoveTo(p) => {
+                        let (x, y) = map(p.x, p.y);
+                        path.move_to(x, y);
+                    }
+                    Command::LineTo(p) => {
+                        let (x, y) = map(p.x, p.y);
+                        path.line_to(x, y);
+                    }
+                    Command::QuadTo(c, p) => {
+                        let ((cx, cy), (x, y)) = (map(c.x, c.y), map(p.x, p.y));
+                        path.quad_to(cx, cy, x, y);
+                    }
+                    Command::CurveTo(c, d, p) => {
+                        let ((cx, cy), (dx, dy)) = (map(c.x, c.y), map(d.x, d.y));
+                        let (x, y) = map(p.x, p.y);
+                        path.cubic_to(cx, cy, dx, dy, x, y);
+                    }
+                    Command::Close => path.close(),
+                }
+            }
+        }
+        path.finish()
+    }
+}
+
+// ── SVG ─────────────────────────────────────────────────────────────────────
+
+/// Rounded to 1/1000, which prints without trailing zeros.
+fn milli(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn hex(c: Rgba) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+}
+
+/// ` name="0.25"`, or nothing for an opaque color.
+fn opacity_attr(name: &str, c: Rgba) -> String {
+    if c.a == 255 {
+        return String::new();
+    }
+    format!(r#" {name}="{}""#, milli(f64::from(c.a) / 255.0))
+}
+
+/// Escaped for XML text and attributes; characters XML cannot carry become spaces.
+fn write_escaped(w: &mut impl Write, s: &str) -> std::io::Result<()> {
+    for c in s.chars() {
+        match c {
+            '&' => write!(w, "&amp;")?,
+            '<' => write!(w, "&lt;")?,
+            '>' => write!(w, "&gt;")?,
+            '"' => write!(w, "&quot;")?,
+            '\'' => write!(w, "&apos;")?,
+            '\u{FFFE}' | '\u{FFFF}' => write!(w, " ")?,
+            c if c.is_control() => write!(w, " ")?,
+            c => write!(w, "{c}")?,
+        }
+    }
+    Ok(())
+}
+
+fn write_path_data(w: &mut impl Write, contours: &[(Vec<Point>, bool)]) -> std::io::Result<()> {
+    for (pts, closed) in contours {
+        for (i, p) in pts.iter().enumerate() {
+            let command = match i {
+                0 => "M",
+                1 => "L",
+                _ => " ",
+            };
+            write!(w, "{command}{} {}", milli(p.x), milli(p.y))?;
+        }
+        if *closed {
+            write!(w, "Z")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_svg_text(w: &mut impl Write, shape: &Shape, to_svg: Affine2d) -> std::io::Result<()> {
+    let Some(block) = shape.text_block(to_svg) else {
+        return Ok(());
+    };
+    let m = block.place;
+    let height = m.det().abs().sqrt();
+    if height == 0.0 {
+        return Ok(());
+    }
+    let anchor = match block.h_align {
+        1 => r#" text-anchor="middle""#,
+        2 => r#" text-anchor="end""#,
+        _ => "",
+    };
+    for (line, baseline) in block.lines {
+        let start = m.apply(Point::new(0.0, baseline));
+        let [a, b, c, d] = [m.a, m.c, -m.b, -m.d].map(|v| (v / height * 1e6).round() / 1e6);
+        write!(
+            w,
+            r#"<text transform="matrix({a} {b} {c} {d} {} {})" font-size="{}" fill="{}"{anchor}>"#,
+            milli(start.x),
+            milli(start.y),
+            milli(height / CAP_HEIGHT_EM),
+            hex(shape.pen.rgba)
+        )?;
+        write_escaped(w, line)?;
+        writeln!(w, "</text>")?;
+    }
+    Ok(())
+}
+
+// ── CADV v1 ─────────────────────────────────────────────────────────────────
+
+/// Collects the sections of one `CADV` payload (docs/PLAN.md 2.6).
+struct CadvPacker<'a> {
+    /// Overscanned viewport.
+    view: Aabb,
+    origin: Point,
+    world_per_px: f64,
+    layer_ids: HashMap<&'a str, u16>,
+    /// Encoded style records and their ids, in order of first use.
+    style_ids: HashMap<[u8; 12], u32>,
+    styles: Vec<u8>,
+    /// Encoded segments per style id, which leaves them sorted.
+    segs: Vec<Vec<u8>>,
+    fills: Vec<u8>,
+    fill_cnt: u32,
+    texts: Vec<u8>,
+    text_cnt: u32,
+}
+
+impl<'a> CadvPacker<'a> {
+    fn new(query: &ViewportQuery, sorted_layers: impl Iterator<Item = &'a SmolStr>) -> Self {
+        let overscan = if query.overscan.is_finite() && query.overscan >= 1.0 {
+            query.overscan
+        } else {
+            1.3
+        };
+        let v = query.view;
+        let (dx, dy) = (
+            v.width() * (overscan - 1.0) / 2.0,
+            v.height() * (overscan - 1.0) / 2.0,
+        );
+        let view = Aabb::new(v.min_x - dx, v.min_y - dy, v.max_x + dx, v.max_y + dy);
+        Self {
+            view,
+            origin: Point::new(v.min_x, v.min_y),
+            world_per_px: (view.width() / f64::from(query.px_w.max(1)))
+                .max(view.height() / f64::from(query.px_h.max(1))),
+            layer_ids: (0..u16::MAX)
+                .zip(sorted_layers)
+                .map(|(id, name)| (name.as_str(), id))
+                .collect(),
+            style_ids: HashMap::new(),
+            styles: Vec::new(),
+            segs: Vec::new(),
+            fills: Vec::new(),
+            fill_cnt: 0,
+            texts: Vec::new(),
+            text_cnt: 0,
+        }
+    }
+
+    /// Smallest world size worth sending.
+    fn min_extent(&self) -> f64 {
+        self.world_per_px * 0.75
+    }
+
+    fn style_id(&mut self, shape: &Shape, rgba: Rgba, diff_state: u8) -> u32 {
+        let layer_id = self.layer_ids.get(shape.layer.as_str());
+        let mut record = [0; 12];
+        record[..4].copy_from_slice(&rgba.to_u32().to_le_bytes());
+        record[4..8].copy_from_slice(&shape.pen.width_px.to_le_bytes());
+        record[8] = shape.pen.linetype as u8;
+        record[9] = diff_state;
+        record[10..].copy_from_slice(&layer_id.unwrap_or(&u16::MAX).to_le_bytes());
+        *self.style_ids.entry(record).or_insert_with(|| {
+            self.styles.extend(record);
+            self.segs.push(Vec::new());
+            self.segs.len() as u32 - 1
+        })
+    }
+
+    fn add(&mut self, shape: &Shape, diff_state: u8) {
+        // Moving the origin inside f64 transforms keeps survey coordinates exact in f32.
+        let to_local = Affine2d {
+            tx: -self.origin.x,
+            ty: -self.origin.y,
+            ..Affine2d::IDENTITY
+        };
+        if shape.is_text() {
+            self.add_text(shape, to_local, diff_state);
+            return;
+        }
+        let contours = shape.contours(to_local, (self.world_per_px * 0.5).max(1e-6));
+        if contours.is_empty() {
+            return;
+        }
+        if shape.is_hatch() {
+            let style_id = self.style_id(shape, shape.fill, diff_state);
+            put_u32(&mut self.fills, style_id);
+            put_u32(&mut self.fills, contours.len() as u32);
+            for (pts, _) in &contours {
+                put_u32(&mut self.fills, pts.len() as u32);
+                pts.iter().for_each(|&p| put_point(&mut self.fills, p));
+            }
+            self.fill_cnt += 1;
+        }
+        let style_id = self.style_id(shape, shape.pen.rgba, diff_state);
+        let segs = &mut self.segs[style_id as usize];
+        for (pts, closed) in &contours {
+            let next = pts.iter().skip(1).chain(pts.first().filter(|_| *closed));
+            for (&a, &b) in pts.iter().zip(next) {
+                put_point(segs, a);
+                put_point(segs, b);
+                put_u32(segs, style_id);
+            }
+        }
+    }
+
+    /// Text is sent as position, height, and rotation, so mirrored text is turned readable within
+    /// the same box: its up vector stays and its horizontal alignment flips.
+    fn add_text(&mut self, shape: &Shape, to_local: Affine2d, diff_state: u8) {
+        const MIN_TEXT_PX: f64 = 5.0;
+        let EntityKind::Text {
+            pos,
+            height,
+            rotation,
+            align,
+            content,
+            ..
+        } = shape.kind
+        else {
+            return;
+        };
+        let m = Affine2d::from_insert(*pos, Point::ZERO, *height, *height, *rotation)
+            .then(shape.xform)
+            .then(to_local);
+        let height = m.b.hypot(m.d);
+        if height / self.world_per_px < MIN_TEXT_PX {
+            return;
+        }
+        let (rotation, h_align) = if m.det() < 0.0 {
+            let flipped = match align.h_align {
+                0 => 2,
+                2 => 0,
+                other => other,
+            };
+            ((-m.b).atan2(m.d), flipped)
+        } else {
+            (m.c.atan2(m.a), align.h_align)
+        };
+        let style_id = self.style_id(shape, shape.pen.rgba, diff_state);
+        let out = &mut self.texts;
+        put_point(out, Point::new(m.tx, m.ty));
+        put_point(out, Point::new(height, rotation));
+        put_u32(out, style_id);
+        out.extend([(h_align & 0x0F) | ((align.v_align & 0x0F) << 4), 0, 0, 0]);
+        put_u32(out, content.len() as u32);
+        out.extend(content.as_bytes());
+        self.text_cnt += 1;
+    }
+
+    fn finish(self, flags: u16) -> Vec<u8> {
+        const HEADER_LEN: usize = 48;
+        const SEG_LEN: usize = 20;
+        let seg_bytes: usize = self.segs.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(
+            HEADER_LEN + self.styles.len() + seg_bytes + self.fills.len() + self.texts.len(),
+        );
+        out.extend(b"CADV");
+        out.extend(1_u16.to_le_bytes());
+        out.extend(flags.to_le_bytes());
+        out.extend(self.origin.x.to_le_bytes());
+        out.extend(self.origin.y.to_le_bytes());
+        put_u32(&mut out, self.segs.len() as u32);
+        put_u32(&mut out, (seg_bytes / SEG_LEN) as u32);
+        put_u32(&mut out, self.fill_cnt);
+        put_u32(&mut out, self.text_cnt);
+        out.extend(0_u64.to_le_bytes());
+        out.extend(self.styles);
+        self.segs.iter().for_each(|segs| out.extend(segs));
+        out.extend(self.fills);
+        out.extend(self.texts);
+        out
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend(v.to_le_bytes());
+}
+
+fn put_point(out: &mut Vec<u8>, p: Point) {
+    out.extend((p.x as f32).to_le_bytes());
+    out.extend((p.y as f32).to_le_bytes());
 }
