@@ -10,6 +10,11 @@
 <script type="module" src="/app.js"></script>
 </head>
 <body>
+<nav id="tabbar" aria-label="열린 도면">
+  <div id="tabs"></div>
+  <button class="text-btn" data-open="file">+ 도면</button>
+  <button class="text-btn" data-open="folder">폴더</button>
+</nav>
 <header class="toolbar">
   <div class="title"><strong id="file-name"></strong><span id="file-meta"></span></div>
   <div class="divider" aria-hidden="true"></div>
@@ -41,13 +46,11 @@
       </button>
     </div>
     <span id="diff-counts"></span>
+    <button id="swap" class="ghost">전/후 교체</button>
   </div>
   <div class="group end">
     <button id="save" class="primary" disabled>저장</button>
-    <div class="segmented">
-      <button data-export="docx">DOCX</button>
-      <button data-export="pdf">PDF</button>
-    </div>
+    <button id="export" popovertarget="export-menu">내보내기 ▾</button>
   </div>
 </header>
 <div id="conflict" class="banner" hidden>
@@ -55,32 +58,100 @@
   <button id="reload">다시 불러오기</button>
 </div>
 <main>
-  <aside class="panel" aria-label="도면 탐색">
-    <section id="changes" hidden>
-      <h2>문자·치수 변경 <span id="change-count"></span></h2>
-      <ul id="change-list"></ul>
-    </section>
-    <section>
-      <h2>레이어 <span class="actions"><button id="layers-on" class="text-btn">켜기</button><button id="layers-off" class="text-btn">끄기</button></span></h2>
-      <ul id="layers">
-        <li class="skeleton-row" aria-hidden="true"></li>
-        <li class="skeleton-row" aria-hidden="true"></li>
-        <li class="skeleton-row" aria-hidden="true"></li>
-        <li class="skeleton-row" aria-hidden="true"></li>
-      </ul>
-    </section>
-    <section>
-      <h2>물량</h2>
-      <div id="takeoff"></div>
-    </section>
+  <aside class="panel" id="sidebar" aria-label="도면 탐색">
+    <div id="side-tabs">
+      <button data-side="compare">비교</button>
+      <button data-side="layers">레이어·물량</button>
+      <button data-side="attrs">속성</button>
+      <button data-side="search">검색</button>
+    </div>
+    <div id="side-compare" hidden>
+      <div id="compare-empty">
+        <p class="hint">이전 도면과 새 도면을 함께 열면 바뀐 도형과 문자·치수를 여기에서 짚어 봅니다.</p>
+        <button data-open="compare">2개 도면 비교</button>
+      </div>
+      <section id="changes">
+        <h2>문자·치수 변경 <span class="count" id="change-count"></span></h2>
+        <ul class="jump-list" id="change-list"></ul>
+      </section>
+      <section id="zones">
+        <h2>변경 구역 <span class="count" id="zone-count"></span></h2>
+        <ul class="jump-list" id="zone-list"></ul>
+      </section>
+    </div>
+    <div id="side-layers">
+      <section>
+        <h2>레이어 <span class="actions"><button id="layers-on" class="text-btn">켜기</button><button id="layers-off" class="text-btn">끄기</button></span></h2>
+        <input id="layer-filter" type="search" placeholder="레이어 필터..." aria-label="레이어 필터">
+        <ul id="layers"></ul>
+      </section>
+      <section>
+        <h2>물량</h2>
+        <div id="takeoff"></div>
+      </section>
+    </div>
+    <div id="side-attrs" hidden>
+      <div class="scope" id="attr-scope">
+        <button data-scope="tab">현재 도면</button>
+        <button data-scope="folder">폴더 전체</button>
+      </div>
+      <select id="attr-block" aria-label="블록"></select>
+      <p class="hint" id="attr-note"></p>
+      <div id="attr-table"></div>
+      <button id="attrs-export">Excel 내보내기</button>
+    </div>
+    <div id="side-search" hidden>
+      <form id="search-form">
+        <input id="search-q" type="search" placeholder="도면 문자 검색" aria-label="도면 문자 검색">
+        <button>검색</button>
+      </form>
+      <div class="scope" id="search-scope">
+        <button data-scope="tab">현재 도면</button>
+        <button data-scope="folder">폴더 전체</button>
+      </div>
+      <p class="hint" id="search-note"></p>
+      <ul class="jump-list" id="search-list"></ul>
+    </div>
   </aside>
   <section id="stage" aria-label="도면">
     <canvas id="canvas"></canvas>
     <svg id="overlay" aria-hidden="true"></svg>
-    <output id="coords"></output>
+    <div id="empty-state">
+      <h1>DWG · DXF 도면을 여기에 놓으세요</h1>
+      <p>파일 1개는 뷰어 · 파일 2개는 변경 비교 · 3개 이상이나 폴더는 속성 일람표와 문자 검색으로 열립니다</p>
+      <div class="group">
+        <button class="primary" data-open="file">도면 열기</button>
+        <button data-open="compare">2개 도면 비교</button>
+        <button data-open="folder">폴더 열기</button>
+      </div>
+    </div>
     <output id="toast" role="status" hidden></output>
   </section>
   <aside class="panel" id="inspector" aria-label="속성"></aside>
 </main>
+<footer class="statusbar">
+  <output id="coords"></output>
+  <span id="iso-pill" hidden>격리: <b id="iso-name"></b><button id="iso-clear" class="text-btn">해제</button></span>
+  <span id="folder-badge" hidden></span>
+  <button id="toggle-inspector" class="text-btn">Ctrl+1 속성</button>
+  <button id="open-palette" class="text-btn">Ctrl+K 명령</button>
+</footer>
+<div id="export-menu" popover role="menu" aria-label="내보내기">
+  <button role="menuitem" data-kind="diff_pdf">변경 비교 PDF</button>
+  <button role="menuitem" data-kind="diff_xlsx">변경·물량 Excel (5시트)</button>
+  <button role="menuitem" data-kind="takeoff_xlsx">물량 산출 Excel</button>
+  <button role="menuitem" data-kind="attrs_xlsx">속성 일람표 Excel</button>
+  <button role="menuitem" data-kind="drawing_pdf">도면 벡터 PDF</button>
+  <hr>
+  <button role="menuitem" data-kind="report_docx">결함 보고서 DOCX</button>
+  <button role="menuitem" data-kind="report_pdf">결함 보고서 PDF</button>
+</div>
+<dialog id="cmd-palette" aria-label="명령">
+  <input id="cmd-input" placeholder="명령 또는 별칭 (ZE, DI, FIND …)" aria-label="명령" autocomplete="off">
+  <ul id="cmd-list"></ul>
+</dialog>
+<div id="drop-overlay" hidden>놓으면 엽니다</div>
+<input id="pick-file" type="file" accept=".dwg,.dxf" multiple hidden>
+<input id="pick-folder" type="file" webkitdirectory hidden>
 </body>
 </html>

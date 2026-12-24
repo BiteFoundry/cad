@@ -19,33 +19,36 @@ const KINDS = {
   DL: "층분리", L: "누수", EF: "백태", RE: "철근노출",
 };
 const MIN_POINTS = { point: 1, line: 2, polygon: 3 };
+const DEFECT_TOOLS = ["line", "polygon", "point"];
+const CAD_FILE = /\.(dwg|dxf)$/i;
+/** Must match OPEN_BODY_LIMIT in src/serve.rs. */
+const OPEN_LIMIT = 256 * 1024 * 1024;
+const TOO_LARGE = "업로드 요청이 256 MB를 넘습니다. 터미널에서 cad serve <폴더>로 열어 주세요.";
+const UNSAVED = "저장하지 않은 결함 기록(또는 업로드 중인 사진)이 있습니다. 계속할까요?";
+/** Two middle clicks this close in time and place fit the drawing, as in AutoCAD. */
+const MID_DOUBLE_MS = 350;
+const MID_DOUBLE_PX = 6;
+/** Rows of an attribute table or a search shown at once. */
+const MAX_ROWS = 500;
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
 const canvas = $("canvas");
 const overlay = $("overlay");
 
-let info;
-let layers = [];
-/** The only layer shown and the visibility to go back to, after a click on its takeoff row. */
-let isolated = null;
-let mode = "normal";
-let tool = "select";
-/** World point at the stage center and CSS pixels per drawing unit. */
-const cam = { x: 0, y: 0, scale: 1 };
-let fitScale = 1;
+/** What the server has open: `{ tabs, folder }` of /api/workspace. */
+let workspace = { tabs: [], folder: null };
+/** State of each tab that was shown, by tab id. See createTabState. */
+const tabsMap = new Map();
+let activeTabId = null;
+const cur = () => tabsMap.get(activeTabId) ?? null;
 /** Camera and stage size the canvas was drawn for. */
 let frame = null;
-let picked = null;
 let ruler = [];
 let draft = [];
 let hover = null;
-let cluster = -1;
-let markup = { etag: null, file: { defects: [] } };
-let selectedId = null;
-/** Counts edits, so that a save knows whether more followed while it ran. */
-let edits = 0;
-let savedEdits = 0;
+/** Where and when the middle button last clicked. */
+let lastMidClick = null;
 
 // ── Server ──────────────────────────────────────────────────────────────────
 
@@ -64,6 +67,11 @@ async function api(path, options = {}) {
   throw Object.assign(new Error(message), { status: res.status });
 }
 
+const apiJson = async (path, options) => (await api(path, options)).json();
+const tabQuery = (tab) => `tab=${encodeURIComponent(tab.id)}`;
+/** Query of /api/attrs, /api/grep and /api/export: a folder is read without a tab. */
+const scopeQuery = (scope, tab) => (scope === "folder" ? "scope=folder" : `scope=tab&${tabQuery(tab)}`);
+
 let toastTimer;
 function toast(message) {
   $("toast").textContent = message;
@@ -78,10 +86,10 @@ function run(action) {
 }
 
 /** The visibility filter sent with both /api/viewport and /api/pick. */
-function visibilityParams(values) {
-  const params = new URLSearchParams({ ...values, mode });
-  if (layers.some((l) => l.on !== l.visible)) {
-    params.set("layers", layers.filter((l) => l.on).map((l) => l.name).join(","));
+function visibilityParams(tab, values) {
+  const params = new URLSearchParams({ ...values, mode: tab.mode, tab: tab.id });
+  if (tab.layers.some((l) => l.on !== l.visible)) {
+    params.set("layers", tab.layers.filter((l) => l.on).map((l) => l.name).join(","));
   }
   return params;
 }
@@ -112,31 +120,36 @@ function rows(entries) {
 
 // ── Camera ──────────────────────────────────────────────────────────────────
 
-const toScreen = ([x, y]) => [
-  (x - cam.x) * cam.scale + stage.clientWidth / 2,
-  (cam.y - y) * cam.scale + stage.clientHeight / 2,
-];
-const toWorld = ([sx, sy]) => [
-  cam.x + (sx - stage.clientWidth / 2) / cam.scale,
-  cam.y - (sy - stage.clientHeight / 2) / cam.scale,
-];
+function toScreen([x, y]) {
+  const { cam } = cur();
+  return [(x - cam.x) * cam.scale + stage.clientWidth / 2, (cam.y - y) * cam.scale + stage.clientHeight / 2];
+}
+function toWorld([sx, sy]) {
+  const { cam } = cur();
+  return [cam.x + (sx - stage.clientWidth / 2) / cam.scale, cam.y - (sy - stage.clientHeight / 2) / cam.scale];
+}
 
-function fitTo(box, margin = 1.08) {
-  flight += 1;
+/** The camera that shows `box`. */
+function fitCam(box, margin = 1.08) {
   const { min_x, min_y, max_x, max_y } = box ?? { min_x: 0, min_y: 0, max_x: 1, max_y: 1 };
-  cam.x = (min_x + max_x) / 2;
-  cam.y = (min_y + max_y) / 2;
   const scale = Math.min(stage.clientWidth / (max_x - min_x), stage.clientHeight / (max_y - min_y)) / margin;
   // A single point has no size to fit.
-  cam.scale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  return { x: (min_x + max_x) / 2, y: (min_y + max_y) / 2, scale: Number.isFinite(scale) && scale > 0 ? scale : 1 };
+}
+
+function fitTo(tab, box, margin) {
+  if (!cur()) return;
+  flight += 1;
+  Object.assign(tab.cam, fitCam(box, margin));
   cameraChanged();
 }
 
 let flight = 0;
 /** Fit `box` with a short animation, which the next camera move by hand ends. */
-function flyTo(box) {
+function flyTo(tab, box) {
+  const { cam } = tab;
   const from = { ...cam };
-  fitTo(box);
+  fitTo(tab, box);
   const to = { ...cam };
   Object.assign(cam, from);
   const id = ++flight;
@@ -161,6 +174,7 @@ function flyTo(box) {
 }
 
 function zoomAt([sx, sy], factor) {
+  const { cam, fitScale } = cur();
   flight += 1;
   const [x, y] = toWorld([sx, sy]);
   cam.scale = Math.min(Math.max(cam.scale * factor, fitScale * 1e-2), fitScale * 1e6);
@@ -171,15 +185,18 @@ function zoomAt([sx, sy], factor) {
 
 let settleTimer;
 function cameraChanged() {
+  const tab = cur();
+  if (!tab) return;
   requestPaint();
   clearTimeout(settleTimer);
-  settleTimer = setTimeout(refresh, SETTLE_MS);
+  settleTimer = setTimeout(() => refresh(tab), SETTLE_MS);
   // A gesture that runs past the overscan gets new geometry before it ends.
-  if (!request && !frameCoversView()) refresh();
+  if (!request && !frameCoversView()) refresh(tab);
 }
 
 function frameCoversView() {
   if (!frame) return false;
+  const { cam } = cur();
   const covers = (axis, size, frameSize) =>
     Math.abs(cam[axis] - frame[axis]) + size / 2 / cam.scale <= (frameSize * OVERSCAN) / 2 / frame.scale;
   return covers("x", stage.clientWidth, frame.width) && covers("y", stage.clientHeight, frame.height);
@@ -191,6 +208,7 @@ function requestPaint() {
   paintQueued = true;
   requestAnimationFrame(() => {
     paintQueued = false;
+    if (!cur()) return;
     placeCanvas();
     paintOverlay();
   });
@@ -199,6 +217,7 @@ function requestPaint() {
 /** Move the drawn bitmap to where the current camera sees it. */
 function placeCanvas() {
   if (!frame) return;
+  const { cam } = cur();
   const left = frame.x - (frame.width * OVERSCAN) / 2 / frame.scale;
   const top = frame.y + (frame.height * OVERSCAN) / 2 / frame.scale;
   const [x, y] = toScreen([left, top]);
@@ -208,15 +227,16 @@ function placeCanvas() {
 // ── Canvas ──────────────────────────────────────────────────────────────────
 
 let request = null;
-async function refresh() {
+async function refresh(tab) {
+  if (!cur() || tab !== cur()) return;
   clearTimeout(settleTimer);
   request?.abort();
   const controller = new AbortController();
   request = controller;
-  const next = { ...cam, width: stage.clientWidth, height: stage.clientHeight };
+  const next = { ...tab.cam, width: stage.clientWidth, height: stage.clientHeight };
   const dpr = window.devicePixelRatio;
   const [halfW, halfH] = [next.width / 2 / next.scale, next.height / 2 / next.scale];
-  const params = visibilityParams({
+  const params = visibilityParams(tab, {
     min_x: next.x - halfW,
     min_y: next.y - halfH,
     max_x: next.x + halfW,
@@ -227,7 +247,7 @@ async function refresh() {
   try {
     const res = await api(`/api/viewport?${params}`, { signal: controller.signal });
     const cadv = parseCadv(await res.arrayBuffer());
-    if (request !== controller) return;
+    if (request !== controller || tab.id !== activeTabId) return;
     draw(cadv, next, dpr);
     frame = next;
     placeCanvas();
@@ -317,6 +337,8 @@ function cssColor({ r, g, b, a }) {
 // ── SVG overlay ─────────────────────────────────────────────────────────────
 
 function paintOverlay() {
+  const tab = cur();
+  const { cam } = tab;
   const nodes = [];
   const path = (points) => points.map((p) => toScreen(p).join(",")).join(" ");
   const rect = (box, name) => {
@@ -325,11 +347,15 @@ function paintOverlay() {
     nodes.push(svg("rect", { x: x - 3, y: y - 3, width: width + 6, height: height + 6, class: name }));
   };
 
-  if (mode === "diff" && cluster >= 0) rect(info.clusters[cluster], "cluster");
-  if (picked) rect(picked.bbox, "pick");
+  if (tab.mode === "diff" && tab.cluster >= 0) rect(tab.info.clusters[tab.cluster], "cluster");
+  if (tab.picked) rect(tab.picked.bbox, "pick");
+  if (tab.searchHit) {
+    const [x, y] = toScreen(tab.searchHit);
+    nodes.push(svg("rect", { x: x - 14, y: y - 14, width: 28, height: 28, class: "search-hit" }));
+  }
 
-  for (const defect of markup.file.defects) {
-    const isSelected = defect.id === selectedId;
+  for (const defect of tab.markup.file.defects) {
+    const isSelected = defect.id === tab.selectedId;
     const group = svg("g", { class: isSelected ? "is-selected" : "" });
     const [x, y] = toScreen(defect.points[0]);
     if (defect.geometry === "point") {
@@ -353,7 +379,7 @@ function paintOverlay() {
   }
 
   if (draft.length) {
-    const tag = tool === "polygon" ? "polygon" : "polyline";
+    const tag = tab.tool === "polygon" ? "polygon" : "polyline";
     nodes.push(svg(tag, { points: path(hover ? [...draft, hover] : draft), class: "draft" }));
   }
   if (ruler.length) {
@@ -384,8 +410,15 @@ function polygonArea(points) {
 }
 
 function lengthLabel(length) {
+  const { info } = cur();
   const native = `${num(length)} ${info.unit}`;
   return info.unit === "m" ? native : `${native} (${num(length * info.unit_to_m)} m)`;
+}
+
+function areaLabel(area) {
+  const { unit, unit_to_m: toM } = cur().info;
+  const metric = `${num(area * toM * toM)} ㎡`;
+  return unit === "m" ? metric : `${metric} (${num(area)} ${unit}²)`;
 }
 
 // ── Pointer and keyboard ────────────────────────────────────────────────────
@@ -400,6 +433,8 @@ const eventPoint = (e) => {
 };
 
 stage.addEventListener("pointerdown", (e) => {
+  const tab = cur();
+  if (!tab) return;
   stage.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, eventPoint(e));
   if (pointers.size > 1) {
@@ -407,13 +442,15 @@ stage.addEventListener("pointerdown", (e) => {
     return;
   }
   const { vertex, id } = e.target.dataset;
-  drag = { start: eventPoint(e), moved: false, vertex: tool === "select" ? vertex : undefined, id, button: e.button };
+  drag = { start: eventPoint(e), moved: false, vertex: tab.tool === "select" ? vertex : undefined, id, button: e.button };
 });
 
 stage.addEventListener("pointermove", (e) => {
+  const tab = cur();
+  if (!tab) return;
   const at = eventPoint(e);
   hover = toWorld(at);
-  $("coords").textContent = `${num(hover[0])}, ${num(hover[1])} ${info?.unit ?? ""}`;
+  $("coords").textContent = `${num(hover[0])}, ${num(hover[1])} ${tab.info.unit}`;
   const last = pointers.get(e.pointerId);
   if (!last) {
     if (draft.length || ruler.length === 1) requestPaint();
@@ -434,15 +471,16 @@ stage.addEventListener("pointermove", (e) => {
   if (drag.vertex === undefined) {
     pan(at[0] - last[0], at[1] - last[1]);
   } else {
-    const defect = selectedDefect();
+    const defect = selectedDefect(tab);
     defect.points[drag.vertex] = hover;
-    measure(defect);
-    edited(defect);
+    measure(tab, defect);
+    edited(tab, defect);
     requestPaint();
   }
 });
 
 function pan(dx, dy) {
+  const { cam } = cur();
   flight += 1;
   cam.x -= dx / cam.scale;
   cam.y += dy / cam.scale;
@@ -450,6 +488,8 @@ function pan(dx, dy) {
 }
 
 function endPointer(e) {
+  const tab = cur();
+  if (!tab) return;
   pointers.delete(e.pointerId);
   const ended = drag;
   drag = null;
@@ -457,13 +497,22 @@ function endPointer(e) {
   if (ended.moved) {
     if (ended.vertex !== undefined) renderInspector();
   } else if (ended.button === 0) {
-    click(toWorld(ended.start), ended.id);
+    click(tab, toWorld(ended.start), ended.id);
+  } else if (ended.button === 1) {
+    const [x, y] = ended.start;
+    const [last, at] = [lastMidClick, performance.now()];
+    lastMidClick = { x, y, at };
+    if (last && at - last.at <= MID_DOUBLE_MS && Math.hypot(x - last.x, y - last.y) <= MID_DOUBLE_PX) {
+      lastMidClick = null;
+      fitTo(tab, tab.info.world_bbox);
+    }
   }
 }
 stage.addEventListener("pointerup", endPointer);
 stage.addEventListener("pointercancel", endPointer);
 
 stage.addEventListener("wheel", (e) => {
+  if (!cur()) return;
   e.preventDefault();
   const pixels = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? e.deltaY * 33 : e.deltaY;
   // Trackpad pinches arrive as small ctrl+wheel steps.
@@ -471,30 +520,34 @@ stage.addEventListener("wheel", (e) => {
 }, { passive: false });
 
 stage.addEventListener("dblclick", () => {
+  if (!cur()) return;
   if (!draft.length) return;
   // The second click of the pair repeated the last point.
   draft.pop();
   finishDraft();
 });
 
-function click(at, defectId) {
-  if (tool === "select") {
+function click(tab, at, defectId) {
+  if (tab.tool === "select") {
     if (defectId) selectDefect(defectId);
-    else run(() => pickAt(at));
-  } else if (tool === "measure") {
+    else run(() => pickAt(tab, at));
+  } else if (tab.tool === "measure") {
     ruler = ruler.length === 1 ? [ruler[0], at] : [at];
-  } else if (tool !== "pan") {
+  } else if (tab.tool !== "pan") {
     draft.push(at);
-    if (tool === "point") finishDraft();
+    if (tab.tool === "point") finishDraft();
   }
   $("finish").hidden = !draft.length;
   requestPaint();
 }
 
-async function pickAt([x, y]) {
-  const res = await api(`/api/pick?${visibilityParams({ x, y, tol: PICK_TOL_PX / cam.scale })}`);
-  picked = (await res.json()).hit;
-  selectedId = null;
+async function pickAt(tab, [x, y]) {
+  const seq = ++tab.pickSeq;
+  const { hit } = await apiJson(`/api/pick?${visibilityParams(tab, { x, y, tol: PICK_TOL_PX / tab.cam.scale })}`);
+  if (seq !== tab.pickSeq) return;
+  tab.picked = hit;
+  tab.selectedId = null;
+  if (tab.id !== activeTabId) return;
   renderInspector();
   requestPaint();
 }
@@ -506,64 +559,102 @@ function chevronIcon() {
 }
 
 function setTool(next) {
-  tool = next;
-  stage.dataset.tool = next;
+  cur().tool = next;
   draft = [];
   ruler = [];
-  $("finish").hidden = true;
-  $("kind").hidden = !["line", "polygon", "point"].includes(next);
-  for (const button of document.querySelectorAll("[data-tool]")) {
-    if (button !== stage) button.setAttribute("aria-pressed", button.dataset.tool === next);
-  }
+  renderTools();
   requestPaint();
 }
 
+/** Show the tool of the tab in front. Defects are not drawn before those on disk are read. */
+function renderTools() {
+  const tab = cur();
+  const tool = tab?.tool ?? "select";
+  stage.dataset.tool = tool;
+  $("finish").hidden = !draft.length;
+  $("kind").hidden = !DEFECT_TOOLS.includes(tool);
+  if (tab) $("kind").value = tab.defectKind;
+  for (const button of $("tools").querySelectorAll("[data-tool]")) {
+    button.setAttribute("aria-pressed", button.dataset.tool === tool);
+    button.disabled = !tab || (DEFECT_TOOLS.includes(button.dataset.tool) && !tab.markupReady);
+  }
+  $("fit").disabled = !tab;
+}
+
 document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openPalette();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === "1") {
+    e.preventDefault();
+    toggleInspector();
+    return;
+  }
   if (e.target.closest("input, select, textarea")) return;
+  if (e.key === "/") {
+    e.preventDefault();
+    openPalette();
+    return;
+  }
+  const tab = cur();
+  // Escape with the export menu open only closes that.
+  if (!tab || $("export-menu").matches(":popover-open")) return;
   if (e.key === "Enter" && draft.length && !e.target.closest("button")) finishDraft();
-  if (e.key === "Delete" && selectedId) deleteSelected();
+  if (e.key === "Delete" && tab.selectedId) deleteSelected();
   if (e.key === "Escape") {
-    if (draft.length || ruler.length) setTool(tool);
-    else selectDefect(null);
+    if (draft.length || ruler.length) {
+      setTool(tab.tool);
+    } else {
+      tab.searchHit = null;
+      selectDefect(null);
+    }
   }
 });
 
 // ── Defects ─────────────────────────────────────────────────────────────────
 
-const selectedDefect = () => markup.file.defects.find((d) => d.id === selectedId);
+const selectedDefect = (tab) => tab.markup.file.defects.find((d) => d.id === tab.selectedId);
+const unsaved = (tab) => tab.edits !== tab.savedEdits;
+/** Whether closing `tab` now loses defects, or a photo on its way to the server. */
+const unsettled = (tab) => unsaved(tab) || tab.pendingPhotos > 0;
 
 function selectDefect(id) {
-  selectedId = id;
-  picked = null;
+  const tab = cur();
+  tab.selectedId = id;
+  tab.picked = null;
   renderInspector();
   requestPaint();
 }
 
-function edited(defect) {
+function edited(tab, defect) {
   if (defect) defect.updated_at = new Date().toISOString();
-  edits += 1;
-  updateSaveButton();
+  tab.edits += 1;
+  updateSaveButton(tab);
 }
 
-function updateSaveButton() {
-  $("save").disabled = edits === savedEdits;
+function updateSaveButton(tab) {
+  if (tab.id === activeTabId) $("save").disabled = !unsaved(tab);
+  $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab));
 }
 
 /** Fill in the quantity that the drawn shape determines. */
-function measure(defect) {
-  const toM = info.unit_to_m;
+function measure(tab, defect) {
+  const toM = tab.info.unit_to_m;
   const round = (v) => Math.round(v * 1000) / 1000;
   if (defect.geometry === "line") defect.length_m = round(pathLength(defect.points) * toM);
   if (defect.geometry === "polygon") defect.area_m2 = round(polygonArea(defect.points) * toM * toM);
 }
 
 function finishDraft() {
+  const tab = cur();
+  const { tool, defectKind: kind } = tab;
   if (draft.length < MIN_POINTS[tool]) {
     toast(`점을 ${MIN_POINTS[tool]}개 이상 찍으세요`);
     return;
   }
-  const { defects } = markup.file;
-  const kind = $("kind").value;
+  const { defects } = tab.markup.file;
   const numbers = defects.map((d) => Number(d.code.match(/(\d+)$/)?.[1] ?? 0));
   const defect = {
     id: `def_${crypto.randomUUID().slice(0, 8)}`,
@@ -581,81 +672,125 @@ function finishDraft() {
     inspector: defects.at(-1)?.inspector ?? "",
     updated_at: "",
   };
-  measure(defect);
+  measure(tab, defect);
   defects.push(defect);
-  edited(defect);
+  edited(tab, defect);
   setTool("select");
   selectDefect(defect.id);
 }
 
 function deleteSelected() {
-  markup.file.defects = markup.file.defects.filter((d) => d.id !== selectedId);
-  edited();
+  const tab = cur();
+  tab.markup.file.defects = tab.markup.file.defects.filter((d) => d.id !== tab.selectedId);
+  edited(tab);
   selectDefect(null);
 }
 
-async function loadMarkup() {
-  markup = await (await api("/api/markup")).json();
-  savedEdits = edits;
+async function loadMarkup(tab) {
+  tab.markupReady = false;
+  tab.markupBlocked = null;
+  try {
+    tab.markup = await apiJson(`/api/markup?${tabQuery(tab)}`);
+    tab.markupReady = true;
+  } catch (e) {
+    // The defects beside this drawing are those of another drawing with the same name.
+    if (e.status !== 409) throw e;
+    tab.markupBlocked = e.message;
+  }
+  tab.savedEdits = tab.edits;
+  tab.conflict = false;
+  if (!selectedDefect(tab)) tab.selectedId = null;
+  updateSaveButton(tab);
+  if (tab.id !== activeTabId) return;
   $("conflict").hidden = true;
-  updateSaveButton();
-  selectDefect(selectedDefect() ? selectedId : null);
+  renderTools();
+  renderInspector();
+  requestPaint();
 }
 
-/** Resolves to whether the defects on screen are now on disk. */
-async function save() {
-  const saving = edits;
+/** Resolves to whether the defects of `tab` are now on disk. */
+async function save(tab) {
+  const saving = tab.edits;
+  const { markup } = tab;
   const condition = markup.etag ? { "If-Match": `"${markup.etag}"` } : { "If-None-Match": "*" };
-  $("save").disabled = true;
+  if (tab.id === activeTabId) $("save").disabled = true;
   try {
-    const res = await api("/api/markup", {
+    const { etag } = await apiJson(`/api/markup?${tabQuery(tab)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", ...condition },
       body: JSON.stringify(markup.file),
     });
-    markup.etag = (await res.json()).etag;
-    savedEdits = saving;
-    toast("저장했습니다");
+    markup.etag = etag;
+    tab.savedEdits = saving;
+    toast(tab.info.uploaded ? "임시 세션에 저장했습니다" : "저장했습니다");
     return true;
   } catch (e) {
     if (e.status !== 412) throw e;
-    $("conflict").hidden = false;
+    tab.conflict = true;
+    if (tab.id === activeTabId) $("conflict").hidden = false;
     return false;
   } finally {
-    updateSaveButton();
+    updateSaveButton(tab);
   }
 }
 
-async function uploadPhoto(defect, photo) {
+async function uploadPhoto(tab, defect, photo) {
   const form = new FormData();
   form.append("defect_id", defect.id);
   form.append("file", photo);
-  const res = await api("/api/photos", { method: "POST", body: form });
-  defect.photo_path = (await res.json()).photo_path;
-  edited(defect);
-  if (defect.id === selectedId) renderInspector();
+  tab.pendingPhotos += 1;
+  try {
+    defect.photo_path = (await apiJson(`/api/photos?${tabQuery(tab)}`, { method: "POST", body: form })).photo_path;
+    edited(tab, defect);
+    if (tab.id === activeTabId && defect.id === tab.selectedId) renderInspector();
+  } finally {
+    tab.pendingPhotos -= 1;
+  }
 }
 
-async function exportReport(format) {
-  // Reports are made from the saved file.
-  if (edits !== savedEdits && !(await save())) return;
-  const res = await api(`/api/report?format=${format}`, { method: "POST" });
+/** Download names of the exports, after the name of the drawing or folder. */
+const EXPORTS = {
+  diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
+  drawing_pdf: ".pdf", report_docx: "-report.docx", report_pdf: "-report.pdf",
+};
+
+async function exportFile(kind) {
+  const tab = cur();
+  const scope = kind === "attrs_xlsx" ? scopeOf(wantedScope) : "tab";
+  if (kind.startsWith("report_")) {
+    if (tab.pendingPhotos > 0) {
+      toast("사진 업로드 완료 후 다시 시도하세요");
+      return;
+    }
+    // Reports are made from the saved file.
+    if (unsaved(tab) && !(await save(tab))) return;
+  }
+  const res = await api(`/api/export?kind=${kind}&${scopeQuery(scope, tab)}`, { method: "POST" });
   const url = URL.createObjectURL(await res.blob());
-  const stem = info.file.replace(/\.[^.]+$/, "");
-  el("a", { href: url, download: `${stem}-report.${format}` }).click();
+  const stem = scope === "folder" ? workspace.folder.label : tab.info.file.replace(/\.[^.]+$/, "");
+  el("a", { href: url, download: `${stem}${EXPORTS[kind]}` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 // ── Inspector ───────────────────────────────────────────────────────────────
 
 function renderInspector() {
-  const defect = selectedDefect();
-  const content = defect ? defectEditor(defect) : picked ? pickDetails(picked) : defectList();
+  const tab = cur();
+  const hint = (textContent) => el("p", { className: "hint", textContent });
+  if (!tab) {
+    $("inspector").replaceChildren(el("h2", { textContent: "속성" }), hint("도면을 열면 도형 속성과 결함 기록을 여기에서 봅니다."));
+    return;
+  }
+  const defect = tab.markupReady ? selectedDefect(tab) : undefined;
+  const content = defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
+  if (tab.markupBlocked) {
+    content.push(hint("이 도면 옆의 결함 기록은 이름이 같은 다른 도면의 것이라, 이 탭에서는 결함을 기록하지 않습니다."), hint(tab.markupBlocked));
+  }
   $("inspector").replaceChildren(...content);
 }
 
-function defectList() {
-  const { defects } = markup.file;
+function defectList(tab) {
+  const { defects } = tab.markup.file;
   if (!defects.length) {
     return [
       el("h2", { textContent: "속성" }),
@@ -665,7 +800,7 @@ function defectList() {
   const item = (d) => el("li", {}, el("button", {
     onclick: () => {
       flight += 1;
-      [cam.x, cam.y] = d.points[0];
+      [tab.cam.x, tab.cam.y] = d.points[0];
       cameraChanged();
       selectDefect(d.id);
     },
@@ -686,21 +821,23 @@ function pickDetails(hit) {
     ["종류", hit.type],
     ["레이어", hit.layer],
     ["핸들", hit.handle],
-    ["크기", `${num(max_x - min_x)} × ${num(max_y - min_y)} ${info.unit}`],
+    ["크기", `${num(max_x - min_x)} × ${num(max_y - min_y)} ${cur().info.unit}`],
     ["위치", `${num(min_x)}, ${num(min_y)}`],
   ];
+  if (hit.length > 0) entries.push(["연장", lengthLabel(hit.length)]);
+  if (hit.area > 0) entries.push(["면적", areaLabel(hit.area)]);
   if (hit.text !== undefined) entries.push(["내용", hit.text]);
   if (hit.diff_status) entries.push(["변경", DIFF_LABELS[hit.diff_status]]);
   return [el("h2", { textContent: "도형" }), rows(entries)];
 }
 
-function defectEditor(defect) {
+function defectEditor(tab, defect) {
   const field = (label, input) => el("label", { className: "field" }, el("span", { textContent: label }), input);
   const bind = (input, key, read) => {
     input.value = defect[key] ?? "";
     input.addEventListener("input", () => {
       defect[key] = read(input.value);
-      edited(defect);
+      edited(tab, defect);
       requestPaint();
     });
     return input;
@@ -711,7 +848,7 @@ function defectEditor(defect) {
   const kinds = Object.entries(KINDS).map(([kind, name]) => el("option", { value: kind, textContent: `${kind} ${name}` }));
   const photo = el("input", { type: "file", accept: "image/jpeg,image/png" });
   photo.addEventListener("change", () => {
-    if (photo.files[0]) run(() => uploadPhoto(defect, photo.files[0]));
+    if (photo.files[0]) run(() => uploadPhoto(tab, defect, photo.files[0]));
   });
 
   const nodes = [
@@ -732,7 +869,7 @@ function defectEditor(defect) {
   if (defect.photo_path) {
     const image = el("img", { className: "photo", alt: "현장 사진" });
     nodes.push(image);
-    run(() => showPhoto(image, defect.photo_path));
+    run(() => showPhoto(tab, defect.id, image, defect.photo_path));
   }
   nodes.push(
     field(defect.photo_path ? "사진 교체" : "현장 사진", photo),
@@ -742,29 +879,33 @@ function defectEditor(defect) {
 }
 
 /** Images need the Authorization header too, so they are fetched rather than linked. */
-async function showPhoto(image, photoPath) {
+async function showPhoto(tab, defectId, image, photoPath) {
   const name = encodeURIComponent(photoPath.split("/").at(-1));
-  const url = URL.createObjectURL(await (await api(`/api/photos/${name}`)).blob());
+  const photo = await (await api(`/api/photos/${name}?${tabQuery(tab)}`)).blob();
+  if (tab.id !== activeTabId || tab.selectedId !== defectId || !image.isConnected) return;
+  const url = URL.createObjectURL(photo);
   image.onload = () => URL.revokeObjectURL(url);
   image.src = url;
 }
 
 // ── Layers, takeoff, Diff ───────────────────────────────────────────────────
 
-function visibilityChanged() {
-  picked = null;
-  if (!selectedId) renderInspector();
+function visibilityChanged(tab) {
+  tab.picked = null;
+  if (!tab.selectedId) renderInspector();
   requestPaint();
-  refresh();
+  refresh(tab);
 }
 
-function renderLayers() {
-  $("layers").replaceChildren(...layers.map((layer) => {
+function renderLayers(tab) {
+  const filter = $("layer-filter").value.trim().toLowerCase();
+  const shown = (tab?.layers ?? []).filter((l) => l.name.toLowerCase().includes(filter));
+  $("layers").replaceChildren(...shown.map((layer) => {
     const box = el("input", { type: "checkbox", checked: layer.on });
     box.addEventListener("change", () => {
       layer.on = box.checked;
-      setIsolated(null);
-      visibilityChanged();
+      setIsolated(tab, null);
+      visibilityChanged(tab);
     });
     const dot = el("span", { className: "dot" });
     dot.style.background = layer.color;
@@ -774,35 +915,46 @@ function renderLayers() {
 }
 
 function setAllLayers(on) {
-  for (const layer of layers) layer.on = on;
-  setIsolated(null);
-  renderLayers();
-  visibilityChanged();
+  const tab = cur();
+  for (const layer of tab.layers) layer.on = on;
+  setIsolated(tab, null);
+  renderLayers(tab);
+  visibilityChanged(tab);
 }
 
-function setIsolated(next) {
-  isolated = next;
-  for (const row of document.querySelectorAll("#takeoff .layer-row")) {
+function setIsolated(tab, next) {
+  tab.isolated = next;
+  renderIsolation(tab);
+}
+
+/** Mark the layer that is shown alone in the takeoff and in the status bar. */
+function renderIsolation(tab) {
+  const name = tab?.isolated?.name;
+  for (const row of document.querySelectorAll("#takeoff .click-row")) {
     const button = row.querySelector("button");
-    const active = button?.textContent === isolated?.name;
+    const active = button.textContent === name;
     row.classList.toggle("is-isolated", active);
-    if (button) button.setAttribute("aria-pressed", active);
+    button.setAttribute("aria-pressed", active);
   }
+  $("iso-pill").hidden = !name;
+  $("iso-name").textContent = name ?? "";
 }
 
 /** Show only the layer `name`, or go back to the earlier visibility when it already is alone. */
 function toggleIsolation(name) {
+  const tab = cur();
+  const { layers, isolated } = tab;
   const saved = isolated?.saved ?? new Map(layers.map((l) => [l.name, l.on]));
   const restore = isolated?.name === name;
   for (const layer of layers) layer.on = restore ? saved.get(layer.name) : layer.name === name;
-  setIsolated(restore ? null : { name, saved });
-  renderLayers();
-  visibilityChanged();
+  setIsolated(tab, restore ? null : { name, saved });
+  renderLayers(tab);
+  visibilityChanged(tab);
 }
 
-function renderTakeoff() {
-  const { layers: quantities, blocks } = info.takeoff;
-  const toM = info.unit_to_m;
+function renderTakeoff(tab) {
+  const { layers: quantities, blocks } = tab?.info.takeoff ?? { layers: [], blocks: [] };
+  const toM = tab?.info.unit_to_m;
   const metric = (value) => value === 0
     ? el("td", { className: "num zero", textContent: "–" })
     : el("td", { className: "num", textContent: value.toLocaleString("ko-KR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) });
@@ -810,110 +962,646 @@ function renderTakeoff() {
   const head = el("tr", {}, el("th", { textContent: "레이어" }),
     el("th", { className: "num", textContent: "연장 (m)" }), el("th", { className: "num", textContent: "면적 (㎡)" }));
   const layerRow = (l) => el("tr", {
-    className: "layer-row", title: "이 레이어만 보기 / 되돌리기", onclick: () => toggleIsolation(l.layer),
+    className: "click-row", title: "이 레이어만 보기 / 되돌리기", onclick: () => toggleIsolation(l.layer),
   }, el("td", {}, el("button", { textContent: l.layer })),
   metric(l.total_length * toM), metric(l.total_area * toM * toM));
   const blockRow = (b) => el("tr", {}, el("td", { textContent: b.block_name }), count(b.count));
   $("takeoff").replaceChildren(
-    el("table", {}, head, ...quantities.map(layerRow)),
+    el("table", { hidden: !tab }, head, ...quantities.map(layerRow)),
     el("details", { hidden: !blocks.length }, el("summary", { textContent: "블록별 개수" }), el("table", {}, ...blocks.map(blockRow))),
   );
-  setIsolated(null);
+  renderIsolation(tab);
 }
 
-function renderChanges() {
-  const { text_changes: changes, world_bbox: world } = info;
+/** A row of a side list that goes somewhere: `meta` in small above `value`. */
+function jumpItem(meta, value, onclick) {
+  return el("li", {}, el("button", { onclick },
+    el("span", { className: "body" },
+      el("span", { className: "meta" }, ...meta),
+      el("span", { className: "value", textContent: value })),
+    chevronIcon()));
+}
+
+/** A box around `(x, y)` that shows what is there. */
+function nearBox({ world_bbox: world, unit_to_m: toM }, x, y) {
   const extent = Math.max(world.max_x - world.min_x, world.max_y - world.min_y);
   // At least 250 mm to each side.
-  const half = Math.max(extent * 0.035, 0.25 / info.unit_to_m);
+  const half = Math.max(extent * 0.035, 0.25 / toM);
+  return { min_x: x - half, min_y: y - half, max_x: x + half, max_y: y + half };
+}
+
+function renderCompare(tab) {
+  const { text_changes: changes = [], clusters = [] } = tab?.info ?? {};
+  $("compare-empty").hidden = tab?.info.diff_mode ?? false;
+  $("changes").hidden = !changes.length;
+  $("zones").hidden = !clusters.length;
   const value = ({ old_text, new_text }) =>
     old_text === null ? `+${new_text}` : new_text === null ? `-${old_text}` : `${old_text} → ${new_text}`;
-  const item = (c) => el("li", {}, el("button", {
-    onclick: () => flyTo({ min_x: c.x - half, min_y: c.y - half, max_x: c.x + half, max_y: c.y + half }),
-  }, el("span", { className: "body" },
-    el("span", { className: "meta" },
-      el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
-      el("span", { className: "layer", textContent: c.layer })),
-    el("span", { className: "value", textContent: value(c) })),
-  chevronIcon()));
   $("change-count").textContent = `${num(changes.length)}건`;
-  $("change-list").replaceChildren(...changes.map(item));
-  $("changes").hidden = false;
+  $("change-list").replaceChildren(...changes.map((c) => jumpItem([
+    el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
+    el("span", { className: "layer", textContent: c.layer }),
+  ], value(c), () => flyTo(tab, nearBox(tab.info, c.x, c.y)))));
+  $("zone-count").textContent = `${num(clusters.length)}곳`;
+  $("zone-list").replaceChildren(...clusters.map((c, i) =>
+    jumpItem([`변경 ${num(c.item_count)}건`], `구역 ${c.id}`, () => showCluster(tab, i))));
 }
 
-function setupDiff() {
-  mode = "diff";
-  if (info.text_changes.length) renderChanges();
-  $("diff-group").hidden = false;
+function renderDiffBar(tab) {
+  const diff = tab?.info.diff_mode ?? false;
+  $("diff-group").hidden = !diff;
+  if (!diff) return;
+  const { diff_summary: summary, clusters } = tab.info;
   const counts = ["added", "removed", "modified", "layer_changed"]
-    .filter((status) => info.diff_summary[status] > 0)
-    .map((status) =>
-      el("span", { className: status, textContent: `${DIFF_LABELS[status]} ${num(info.diff_summary[status])}` }));
+    .filter((status) => summary[status] > 0)
+    .map((status) => el("span", { className: status, textContent: `${DIFF_LABELS[status]} ${num(summary[status])}` }));
   if (!counts.length) counts.push(el("span", { className: "none", textContent: "변경 없음" }));
   $("diff-counts").replaceChildren(...counts);
-  $("diff-toggle").addEventListener("click", () => {
-    mode = mode === "diff" ? "normal" : "diff";
-    $("diff-toggle").setAttribute("aria-pressed", mode === "diff");
-    $("changes").hidden = mode !== "diff" || !info.text_changes.length;
-    visibilityChanged();
-  });
-  const total = info.clusters.length;
-  const jump = (step) => {
-    cluster = cluster < 0 && step < 0 ? total - 1 : (cluster + step + total) % total;
-    showClusterLabel();
-    fitTo(info.clusters[cluster], 1.4);
-  };
-  const showClusterLabel = () => ($("cluster-label").textContent = `${cluster < 0 ? "–" : cluster + 1} / ${total}`);
-  showClusterLabel();
-  $("cluster-prev").disabled = $("cluster-next").disabled = total === 0;
-  $("cluster-prev").addEventListener("click", () => jump(-1));
-  $("cluster-next").addEventListener("click", () => jump(1));
+  $("diff-toggle").setAttribute("aria-pressed", tab.mode === "diff");
+  $("cluster-label").textContent = `${tab.cluster < 0 ? "–" : tab.cluster + 1} / ${clusters.length}`;
+  $("cluster-prev").disabled = $("cluster-next").disabled = clusters.length === 0;
 }
 
-// ── Start ───────────────────────────────────────────────────────────────────
+function showCluster(tab, index) {
+  tab.cluster = index;
+  renderDiffBar(tab);
+  fitTo(tab, tab.info.clusters[index], 1.4);
+}
 
-async function start() {
-  info = await (await api("/api/info")).json();
-  document.title = info.file;
-  $("file-name").textContent = info.file;
-  $("file-meta").textContent = [
-    info.old_file && `← ${info.old_file}`,
-    `${info.unit}${info.unit_assumed ? " (가정)" : ""}`,
-  ].filter(Boolean).join(" · ");
+function stepCluster(step) {
+  const tab = cur();
+  const total = tab.info.clusters.length;
+  showCluster(tab, tab.cluster < 0 && step < 0 ? total - 1 : (tab.cluster + step + total) % total);
+}
 
+// ── Tabs ────────────────────────────────────────────────────────────────────
+
+/** The state of a tab when it is first shown. Rendering it later changes none of this. */
+function createTabState(id, info) {
   const byName = new Map([...(info.diff_layers ?? []), ...info.layers].map((l) => [l.name, l]));
   for (const l of info.takeoff.layers) {
     if (!byName.has(l.layer)) {
       byName.set(l.layer, { name: l.layer, color: "#999999", visible: true });
     }
   }
-  layers = [...byName.values()].map((l) => ({ ...l, on: l.visible }));
+  const layers = [...byName.values()].map((l) => ({ ...l, on: l.visible }));
   layers.sort((a, b) => a.name.localeCompare(b.name, "ko", { numeric: true }));
-  renderLayers();
-  renderTakeoff();
-  if (info.diff_mode) setupDiff();
+  /** World point at the stage center and CSS pixels per drawing unit. */
+  const cam = fitCam(info.world_bbox);
+  return {
+    id, info, layers, cam,
+    fitScale: cam.scale,
+    /** The only layer shown and the visibility to go back to, after a click on its takeoff row. */
+    isolated: null,
+    mode: info.diff_mode ? "diff" : "normal",
+    cluster: -1,
+    tool: "select",
+    defectKind: "C",
+    markup: { etag: null, file: { defects: [] } },
+    /** Whether the defects on disk were read, and if not because they are another drawing's, why. */
+    markupReady: false,
+    markupBlocked: null,
+    conflict: false,
+    /** Counts edits, so that a save knows whether more followed while it ran. */
+    edits: 0,
+    savedEdits: 0,
+    pendingPhotos: 0,
+    selectedId: null,
+    picked: null,
+    /** World point of the attribute or text last jumped to. */
+    searchHit: null,
+    pickSeq: 0,
+  };
+}
 
-  fitTo(info.world_bbox);
-  fitScale = cam.scale;
-  new ResizeObserver(cameraChanged).observe(stage);
-  await loadMarkup();
+/** Bring a tab of the workspace to the front, reading its drawing the first time. */
+async function openTab(id) {
+  if (!tabsMap.has(id)) {
+    const info = await apiJson(`/api/info?tab=${encodeURIComponent(id)}`);
+    // A second click on the tab may have made it meanwhile.
+    if (!tabsMap.has(id)) {
+      const tab = createTabState(id, info);
+      tabsMap.set(id, tab);
+      run(() => loadMarkup(tab));
+    }
+  }
+  if (id !== activeTabId) activateTab(id);
+}
+
+/** Put the tab `id`, or no tab, in front. What the last one left on the stage goes first. */
+function activateTab(id) {
+  request?.abort();
+  clearTimeout(settleTimer);
+  flight += 1;
+  for (const pointer of pointers.keys()) {
+    if (stage.hasPointerCapture(pointer)) stage.releasePointerCapture(pointer);
+  }
+  pointers.clear();
+  drag = null;
+  draft = [];
+  ruler = [];
+  hover = null;
+  frame = null;
+  lastMidClick = null;
+  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  overlay.replaceChildren();
+  activeTabId = id;
+  renderActiveTab();
+  const tab = cur();
+  if (!tab) return;
+  requestPaint();
+  refresh(tab);
+}
+
+/** Show the tab in front, or none, in every part of the page. */
+function renderActiveTab() {
+  const tab = cur();
+  const info = tab?.info;
+  document.title = info?.file ?? "cad";
+  $("file-name").textContent = info?.file ?? "";
+  $("file-meta").textContent = info ? [
+    info.old_file && `← ${info.old_file}`,
+    `${info.unit}${info.unit_assumed ? " (가정)" : ""}`,
+  ].filter(Boolean).join(" · ") : "";
+  $("empty-state").hidden = Boolean(tab);
+  $("conflict").hidden = !(tab?.conflict ?? false);
+  $("save").disabled = !tab || !unsaved(tab);
+  $("coords").textContent = "";
+  renderTabs();
+  renderTools();
+  renderDiffBar(tab);
+  renderLayers(tab);
+  renderTakeoff(tab);
+  renderCompare(tab);
+  renderInspector();
+  renderScopes();
+  refreshSide();
+}
+
+function renderTabs() {
+  $("tabs").replaceChildren(...workspace.tabs.map(({ id, file, old_file, diff_mode }) => {
+    const state = tabsMap.get(id);
+    const classes = ["tab", id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
+    return el("div", { id: `tab-${id}`, className: classes.filter(Boolean).join(" ") },
+      el("button", { className: "tab-open", title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
+        el("span", { className: "dirty", title: "저장하지 않은 결함 기록" }),
+        el("span", { className: "name", textContent: file }),
+        ...(diff_mode ? [el("span", { className: "tag", textContent: "비교" })] : [])),
+      el("button", { className: "tab-close", ariaLabel: `${file} 닫기`, textContent: "×", onclick: () => run(() => closeTab(id)) }));
+  }));
+}
+
+/** Take what the server has open now, dropping the state of tabs it no longer has. */
+function applyWorkspace(next) {
+  workspace = next;
+  for (const id of tabsMap.keys()) {
+    if (!next.tabs.some((tab) => tab.id === id)) tabsMap.delete(id);
+  }
+  renderTabs();
+  renderScopes();
+}
+
+async function closeTab(id) {
+  const tab = tabsMap.get(id);
+  if (tab && unsettled(tab) && !confirm(UNSAVED)) return;
+  const at = workspace.tabs.findIndex((t) => t.id === id);
+  const closed = await apiJson(`/api/tabs/${encodeURIComponent(id)}`, { method: "DELETE" });
+  applyWorkspace(closed.workspace);
+  if (id !== activeTabId) return;
+  activateTab(null);
+  const next = workspace.tabs[Math.min(at, workspace.tabs.length - 1)];
+  if (next) await openTab(next.id);
+}
+
+/** Compare the two drawings of a Diff tab the other way round. The server gives that a new tab. */
+async function swapTab(tab) {
+  if (unsettled(tab) && !confirm(UNSAVED)) return;
+  const swapped = await apiJson(`/api/tabs/${encodeURIComponent(tab.id)}/swap`, { method: "POST" });
+  const inFront = tab.id === activeTabId;
+  applyWorkspace(swapped.workspace);
+  if (!inFront) return;
+  activateTab(null);
+  await openTab(swapped.tab_id);
+}
+
+// ── Opening drawings ────────────────────────────────────────────────────────
+
+const byAge = (a, b) => a.lastModified - b.lastModified || a.name.localeCompare(b.name, "ko", { numeric: true });
+let folderSent = Promise.resolve();
+
+/**
+ * Open `items`, files with their paths: one as a tab, two as a Diff tab of the older against the
+ * newer, and more, or anything with a folder in it, as the folder of the workspace.
+ */
+async function openFiles(items, asFolder = false, folderName) {
+  const cad = items.filter(({ file }) => CAD_FILE.test(file.name));
+  if (!cad.length) throw new Error("DWG · DXF 도면이 없습니다");
+  if (cad.reduce((sum, { file }) => sum + file.size, 0) > OPEN_LIMIT) throw new Error(TOO_LARGE);
+  const folder = asFolder || cad.length > 2;
+  const form = new FormData();
+  if (folder) {
+    form.append("mode", "folder");
+    form.append("folder_name", folderName ?? `열린 도면 (${cad.length}개)`);
+    for (const { file, path } of cad) {
+      form.append("paths", path);
+      form.append("files", file);
+    }
+  } else if (cad.length === 2) {
+    const [old, next] = cad.map(({ file }) => file).sort(byAge);
+    form.append("old", old);
+    form.append("new", next);
+  } else {
+    form.append("file", cad[0].file);
+  }
+  const send = () => apiJson("/api/open", { method: "POST", body: form });
+  // Folders go one at a time, since the server keeps the one that arrives last.
+  const sent = folder ? (folderSent = folderSent.then(send, send)) : send();
+  const { opened_tab: opened, workspace: next } = await sent.catch((e) => {
+    throw e.status === 413 ? new Error(TOO_LARGE) : e;
+  });
+  if (folder) {
+    attrs = null;
+    found = null;
+  }
+  applyWorkspace(next);
+  if (opened) {
+    await openTab(opened);
+    showSide(tabsMap.get(opened).info.diff_mode ? "compare" : "layers");
+  } else {
+    showSide(cur() ? sideTab : "search");
+  }
+}
+
+let pickKind = "file";
+function pickFiles(kind) {
+  pickKind = kind;
+  $(kind === "folder" ? "pick-folder" : "pick-file").click();
+}
+
+/** Collect the files below a dropped entry into `items`. */
+async function walkEntry(entry, path, items) {
+  if (entry.isFile) {
+    items.push({ file: await new Promise((ok, fail) => entry.file(ok, fail)), path });
+    return;
+  }
+  const reader = entry.createReader();
+  // A folder is handed out in batches, in Chromium of 100 entries: an empty one ends it.
+  for (;;) {
+    const batch = await new Promise((ok, fail) => reader.readEntries(ok, fail));
+    if (!batch.length) return;
+    for (const child of batch) await walkEntry(child, path ? `${path}/${child.name}` : child.name, items);
+  }
+}
+
+/** Open a drop with a folder in it. One folder alone names the workspace folder, and its files are named from inside it. */
+async function openDropped(entries) {
+  const root = entries.length === 1 ? entries[0].name : undefined;
+  const items = [];
+  for (const entry of entries) await walkEntry(entry, root === undefined ? entry.name : "", items);
+  await openFiles(items, true, root);
+}
+
+// ── Side panes: attributes and search ───────────────────────────────────────
+
+let sideTab = "layers";
+/** `tab` or `folder`, as chosen for attributes, search and the attribute export. */
+let wantedScope = "tab";
+/** The scope in use: a folder has to be open to be read, and is all there is without a tab. */
+const scopeOf = (wanted) => (workspace.folder && (wanted === "folder" || !cur()) ? "folder" : "tab");
+/** Each names what it shows in `key`, so that the same is not fetched and drawn again. */
+let attrs = null;
+let found = null;
+let attrsSeq = 0;
+let grepSeq = 0;
+let query = "";
+
+function showSide(name) {
+  sideTab = name;
+  for (const button of $("side-tabs").children) {
+    button.setAttribute("aria-pressed", button.dataset.side === name);
+    $(`side-${button.dataset.side}`).hidden = button.dataset.side !== name;
+  }
+  refreshSide();
+}
+
+function refreshSide() {
+  if (sideTab === "attrs") run(loadAttrs);
+  if (sideTab === "search") run(search);
+}
+
+function renderScopes() {
+  const { folder } = workspace;
+  $("folder-badge").hidden = !folder;
+  $("folder-badge").textContent = folder ? `폴더: ${num(folder.files.length)}장` : "";
+  $("folder-badge").title = folder?.label ?? "";
+  for (const group of [$("attr-scope"), $("search-scope")]) {
+    group.hidden = !folder;
+    const [tabButton, folderButton] = group.children;
+    tabButton.disabled = !cur();
+    tabButton.setAttribute("aria-pressed", scopeOf(wantedScope) === "tab");
+    folderButton.setAttribute("aria-pressed", scopeOf(wantedScope) === "folder");
+    if (folder) folderButton.textContent = `폴더 전체 (${num(folder.files.length)}장)`;
+  }
+}
+
+const unreadNote = (errors) => errors.length > 0 && `읽지 못한 도면 ${num(errors.length)}장`;
+const moreNote = (count) => count > MAX_ROWS && `처음 ${MAX_ROWS}건만 표시`;
+
+async function loadAttrs() {
+  const scope = scopeOf(wantedScope);
+  const tab = cur();
+  const key = scope === "folder" ? "folder" : tab?.id ?? "none";
+  const seq = ++attrsSeq;
+  if (attrs?.key === key) return;
+  const report = key === "none" ? { sheets: [], errors: [] } : await apiJson(`/api/attrs?${scopeQuery(scope, tab)}`);
+  if (seq !== attrsSeq) return;
+  attrs = { key, scope, ...report };
+  renderAttrs();
+}
+
+function renderAttrs() {
+  const { scope, sheets, errors } = attrs;
+  const select = $("attr-block");
+  const before = select.value;
+  select.replaceChildren(...sheets.map((s) =>
+    el("option", { value: s.block_name, textContent: `${s.block_name} (${num(s.rows.length)})` })));
+  if (sheets.some((s) => s.block_name === before)) select.value = before;
+  const sheet = sheets.find((s) => s.block_name === select.value);
+  select.hidden = $("attrs-export").hidden = !sheet;
+  $("attr-note").textContent = [!sheet && "속성이 있는 블록이 없습니다", moreNote(sheet?.rows.length), unreadNote(errors)]
+    .filter(Boolean).join(" · ");
+  if (!sheet) {
+    $("attr-table").replaceChildren();
+    return;
+  }
+  const columns = scope === "folder" ? ["도면", ...sheet.tags] : sheet.tags;
+  const row = (r) => {
+    const [first, ...rest] = [...(scope === "folder" ? [r.file] : []), ...sheet.tags.map((tag) => r.values[tag] ?? "")];
+    return el("tr", { className: "click-row", onclick: () => run(() => jumpTo(scope, r)) },
+      el("td", {}, el("button", { textContent: first })), ...rest.map((textContent) => el("td", { textContent })));
+  };
+  $("attr-table").replaceChildren(el("table", {},
+    el("tr", {}, ...columns.map((textContent) => el("th", { textContent }))),
+    ...sheet.rows.slice(0, MAX_ROWS).map(row)));
+}
+
+async function search() {
+  const scope = scopeOf(wantedScope);
+  const tab = cur();
+  const key = `${scope === "folder" ? "folder" : tab?.id}\n${query}`;
+  const seq = ++grepSeq;
+  if (found?.key === key) return;
+  const searched = query && (scope === "folder" || tab);
+  const report = searched ? await apiJson(`/api/grep?q=${encodeURIComponent(query)}&${scopeQuery(scope, tab)}`) : null;
+  if (seq !== grepSeq) return;
+  found = { key, scope, report };
+  renderSearch();
+}
+
+function renderSearch() {
+  const { scope, report } = found;
+  const { folder } = workspace;
+  let note = "도면 안의 문자를 찾아 그 자리로 갑니다.";
+  let items = [];
+  if (report) {
+    const { matches, files_scanned: scanned, errors } = report;
+    note = [`${num(matches.length)}건 · 도면 ${num(scanned)}장`, moreNote(matches.length), unreadNote(errors)]
+      .filter(Boolean).join(" · ");
+    items = matches.slice(0, MAX_ROWS).map((m) => jumpItem(
+      [[scope === "folder" && m.file, m.layer, m.layout !== "Model" && m.layout].filter(Boolean).join(" · ")],
+      m.text, () => run(() => jumpTo(scope, m))));
+  } else if (folder) {
+    note = `열린 폴더 (${num(folder.files.length)}장)`;
+    items = folder.files.map((file) => jumpItem([], file, () => run(() => openFolderFile(file))));
+  }
+  $("search-note").textContent = note;
+  $("search-list").replaceChildren(...items);
+}
+
+async function openFolderFile(file) {
+  // Without a tab the folder was the scope: it stays so once this drawing is in front.
+  if (!cur()) wantedScope = "folder";
+  const opened = await apiJson("/api/folder/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file }),
+  });
+  applyWorkspace(opened.workspace);
+  await openTab(opened.tab_id);
+}
+
+/** Go to an attribute or search row: its drawing, and its place when that is in Model Space. */
+async function jumpTo(scope, row) {
+  if (scope === "folder") await openFolderFile(row.file);
+  const tab = cur();
+  if (row.layout === "Model") {
+    tab.searchHit = [row.x, row.y];
+    flyTo(tab, nearBox(tab.info, row.x, row.y));
+  } else {
+    tab.searchHit = null;
+    requestPaint();
+    toast(`레이아웃(${row.layout}) 항목이라 도면만 열었습니다`);
+  }
+}
+
+// ── Command palette ─────────────────────────────────────────────────────────
+
+const toggleInspector = () => document.body.classList.toggle("inspector-hidden");
+
+/** AutoCAD aliases. `tab` marks those that need a drawing in front. */
+const COMMANDS = [
+  { alias: "ZE", label: "전체 보기", tab: true, run: () => fitTo(cur(), cur().info.world_bbox) },
+  { alias: "DI", label: "거리 재기", tab: true, run: () => setTool("measure") },
+  { alias: "LAYISO", label: "선택한 도형의 레이어만 보기", tab: true, run: isolatePicked },
+  { alias: "LAYON", label: "모든 레이어 켜기", tab: true, run: () => setAllLayers(true) },
+  { alias: "LAYOFF", label: "모든 레이어 끄기", tab: true, run: () => setAllLayers(false) },
+  { alias: "FIND", label: "문자 검색", run: () => { showSide("search"); $("search-q").focus(); } },
+  { alias: "ATTRS", label: "블록 속성 일람표", run: () => showSide("attrs") },
+  { alias: "COMPARE", label: "2개 도면 비교", run: () => pickFiles("compare") },
+  { alias: "OPEN", label: "도면 열기", run: () => pickFiles("file") },
+  { alias: "FOLDER", label: "폴더 열기", run: () => pickFiles("folder") },
+  { alias: "INSPECTOR", label: "속성 패널 켜기 / 끄기", run: toggleInspector },
+  { alias: "EXPORT", label: "내보내기", run: () => $("export-menu").showPopover() },
+];
+let chosen = 0;
+
+function isolatePicked() {
+  const layer = cur().picked?.layer;
+  if (!layer) toast("레이어를 볼 도형을 먼저 선택하세요");
+  else if (cur().isolated?.name !== layer) toggleIsolation(layer);
+}
+
+/** List the commands that match what is typed, and return the chosen one. */
+function renderPalette() {
+  const typed = $("cmd-input").value.trim().toLowerCase();
+  const matches = COMMANDS.filter((c) => `${c.alias} ${c.label}`.toLowerCase().includes(typed));
+  const ready = matches.filter((c) => !c.tab || cur());
+  chosen = Math.max(0, Math.min(chosen, ready.length - 1));
+  $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
+    className: c === ready[chosen] ? "is-chosen" : "", disabled: !ready.includes(c), onclick: () => runCommand(c),
+  }, el("kbd", { textContent: c.alias }), c.label))));
+  return ready[chosen];
+}
+
+function runCommand(command) {
+  $("cmd-palette").close();
+  command.run();
+}
+
+function openPalette() {
+  const palette = $("cmd-palette");
+  if (palette.open) {
+    palette.close();
+    return;
+  }
+  $("cmd-input").value = "";
+  chosen = 0;
+  renderPalette();
+  palette.showModal();
+}
+
+// ── Start ───────────────────────────────────────────────────────────────────
+
+async function start() {
+  applyWorkspace(await apiJson("/api/workspace"));
+  const [first] = workspace.tabs;
+  if (first) await openTab(first.id);
+  else activateTab(null);
+  showSide(first?.diff_mode ? "compare" : first || !workspace.folder ? "layers" : "search");
 }
 
 $("kind").append(...Object.entries(KINDS).map(([kind, name]) => el("option", { value: kind, textContent: `${kind} ${name}` })));
+$("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
 $("tools").addEventListener("click", (e) => {
   if (e.target.dataset.tool) setTool(e.target.dataset.tool);
 });
 $("finish").addEventListener("click", finishDraft);
-$("fit").addEventListener("click", () => fitTo(info.world_bbox));
-$("save").addEventListener("click", () => run(save));
-$("reload").addEventListener("click", () => run(loadMarkup));
+$("fit").addEventListener("click", () => fitTo(cur(), cur().info.world_bbox));
+$("save").addEventListener("click", () => run(() => save(cur())));
+$("reload").addEventListener("click", () => run(() => loadMarkup(cur())));
 $("layers-on").addEventListener("click", () => setAllLayers(true));
 $("layers-off").addEventListener("click", () => setAllLayers(false));
-for (const button of document.querySelectorAll("[data-export]")) {
-  button.addEventListener("click", () => run(() => exportReport(button.dataset.export)));
-}
-window.addEventListener("beforeunload", (e) => {
-  if (edits !== savedEdits) e.preventDefault();
+$("layer-filter").addEventListener("input", () => renderLayers(cur()));
+$("iso-clear").addEventListener("click", () => toggleIsolation(cur().isolated.name));
+$("diff-toggle").addEventListener("click", () => {
+  const tab = cur();
+  tab.mode = tab.mode === "diff" ? "normal" : "diff";
+  renderDiffBar(tab);
+  visibilityChanged(tab);
 });
-setTool("select");
+$("cluster-prev").addEventListener("click", () => stepCluster(-1));
+$("cluster-next").addEventListener("click", () => stepCluster(1));
+$("swap").addEventListener("click", () => run(() => swapTab(cur())));
+
+$("side-tabs").addEventListener("click", (e) => {
+  if (e.target.dataset.side) showSide(e.target.dataset.side);
+});
+for (const group of [$("attr-scope"), $("search-scope")]) {
+  group.addEventListener("click", (e) => {
+    if (!e.target.dataset.scope) return;
+    wantedScope = e.target.dataset.scope;
+    renderScopes();
+    refreshSide();
+  });
+}
+$("attr-block").addEventListener("change", renderAttrs);
+$("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
+$("search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  query = $("search-q").value.trim();
+  run(search);
+});
+
+$("export-menu").addEventListener("beforetoggle", (e) => {
+  if (e.newState !== "open") return;
+  const tab = cur();
+  for (const item of e.target.querySelectorAll("[data-kind]")) {
+    const { kind } = item.dataset;
+    item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode : kind === "attrs_xlsx" ? tab || workspace.folder : tab);
+  }
+  // The menu hangs below the button, clear of the toolbar that would clip it.
+  const button = $("export").getBoundingClientRect();
+  e.target.style.top = `${button.bottom + 4}px`;
+  e.target.style.right = `${Math.max(8, Math.min(window.innerWidth - button.right, window.innerWidth - 228))}px`;
+});
+$("export-menu").addEventListener("click", (e) => {
+  const { kind } = e.target.dataset;
+  if (!kind) return;
+  e.currentTarget.hidePopover();
+  run(() => exportFile(kind));
+});
+
+$("toggle-inspector").addEventListener("click", toggleInspector);
+$("open-palette").addEventListener("click", openPalette);
+$("cmd-palette").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
+$("cmd-input").addEventListener("input", () => {
+  chosen = 0;
+  renderPalette();
+});
+$("cmd-input").addEventListener("keydown", (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1, Enter: 0, Escape: 0 }[e.key];
+  if (step === undefined || e.isComposing) return;
+  // Kept from the document, where Enter and Escape act on the drawing.
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.key === "Escape") {
+    $("cmd-palette").close();
+    return;
+  }
+  chosen += step;
+  const command = renderPalette();
+  if (e.key === "Enter" && command) runCommand(command);
+});
+
+document.addEventListener("click", (e) => {
+  const kind = e.target.closest("[data-open]")?.dataset.open;
+  if (kind) pickFiles(kind);
+});
+$("pick-file").addEventListener("change", (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  if (pickKind === "compare" && files.length !== 2) {
+    toast("비교할 도면 2개를 함께 선택하세요");
+    return;
+  }
+  run(() => openFiles(files.map((file) => ({ file, path: file.name }))));
+});
+$("pick-folder").addEventListener("change", (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  // Each path starts with the chosen folder, which names the workspace folder instead.
+  const root = files[0]?.webkitRelativePath.split("/")[0] ?? "";
+  run(() => openFiles(files.map((file) => ({ file, path: file.webkitRelativePath.slice(root.length + 1) })), true, root));
+});
+
+const carriesFiles = (e) => e.dataTransfer?.types.includes("Files");
+for (const type of ["dragenter", "dragover"]) {
+  window.addEventListener(type, (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    $("drop-overlay").hidden = false;
+  });
+}
+window.addEventListener("dragleave", (e) => {
+  // Without a next target the drag left the window.
+  if (!e.relatedTarget) $("drop-overlay").hidden = true;
+});
+window.addEventListener("drop", (e) => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  $("drop-overlay").hidden = true;
+  // Both are only there to take while the event runs. Folders come as entries alone.
+  const files = [...e.dataTransfer.files];
+  const entries = [...e.dataTransfer.items].map((item) => item.webkitGetAsEntry()).filter(Boolean);
+  run(() => (entries.some((entry) => entry.isDirectory)
+    ? openDropped(entries)
+    : openFiles(files.map((file) => ({ file, path: file.name })))));
+});
+
+new ResizeObserver(cameraChanged).observe(stage);
+window.addEventListener("beforeunload", (e) => {
+  if ([...tabsMap.values()].some(unsettled)) e.preventDefault();
+});
 run(start);
