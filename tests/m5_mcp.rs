@@ -1,4 +1,4 @@
-//! M5 regressions: MCP tool catalog, read-only policy, all nine tools, and path confinement.
+//! M5 regressions: MCP tool catalog, read-only policy, all ten tools, and path confinement.
 
 use std::fs;
 use std::io::Write;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 const PIER: &str = "local/sample-bridge-pier.dxf";
 const GROUND: &str = "open/contoso-cc0/Ground.dwg";
 const LEVEL_2: &str = "open/contoso-cc0/Level_2.dwg";
-const READ_TOOLS: [&str; 7] = [
+const READ_TOOLS: [&str; 8] = [
     "cad_info",
     "cad_query",
     "cad_measure",
@@ -25,6 +25,7 @@ const READ_TOOLS: [&str; 7] = [
     "cad_takeoff",
     "cad_render_png",
     "cad_markup_list",
+    "cad_grep",
 ];
 const WRITE_TOOLS: [&str; 2] = ["cad_markup_add", "cad_export"];
 
@@ -156,7 +157,7 @@ fn stdio_server_answers_on_the_cad_binary() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(replies[1]["result"]["isError"], false);
 }
 
@@ -253,6 +254,41 @@ async fn diff_and_takeoff_fit_the_response_cap() {
     assert_eq!(page["blocks"].as_array().unwrap().len(), 5);
     assert_eq!(page["has_more"], true);
     server.ok("cad_takeoff", json!({ "file": GROUND })).await;
+}
+
+#[tokio::test]
+async fn grep_pages_matches_across_a_folder() {
+    let server = Server::fixtures();
+    let page = |limit: usize, offset: usize| {
+        json!({
+            "path": "open/acadsharp-mit", "query": "multileader", "limit": limit, "offset": offset,
+        })
+    };
+    let first = server.ok("cad_grep", page(2, 0)).await;
+    assert_eq!(first["query"], "multileader");
+    assert_eq!(first["files_scanned"], 9);
+    assert_eq!(first["total_matches"], 135);
+    assert_eq!((&first["limit"], &first["offset"]), (&json!(2), &json!(0)));
+    assert_eq!(first["errors"], json!([]));
+    let row = &first["matches"][0];
+    assert_eq!(row["layout"], "Model");
+    assert_eq!(row["handle"], "B1A");
+    assert_eq!(row["text"], "MULTILEADER TEST");
+    assert_near(&row["x"], 178.999342);
+    let last = server.ok("cad_grep", page(2, 134)).await;
+    assert_eq!(last["matches"].as_array().unwrap().len(), 1);
+
+    // The reported name works as the `file` of the other tools.
+    server.ok("cad_info", json!({ "file": row["file"] })).await;
+
+    let default = json!({ "path": ".", "query": "multileader" });
+    let default = server.ok("cad_grep", default).await;
+    assert_eq!(default["matches"].as_array().unwrap().len(), 50);
+    let one = json!({ "path": "open/acadsharp-mit/sample_AC1032.dwg", "query": "17" });
+    let one = server.ok("cad_grep", one).await;
+    assert_eq!(one["total_matches"], 1);
+    let empty = json!({ "path": ".", "query": "" });
+    assert!(server.err("cad_grep", empty).await.contains("query"));
 }
 
 #[tokio::test]
@@ -385,11 +421,15 @@ async fn paths_outside_the_root_are_refused() {
                 json!({ "file": "pier.dxf", "diff_old": path }),
             ),
             ("cad_markup_list", json!({ "file": path })),
+            ("cad_grep", json!({ "path": path, "query": "a" })),
         ] {
             let error = server.err(tool, args).await;
             assert!(error.contains("outside --root"), "{tool}: {error}");
         }
     }
+    let folder = json!({ "path": "..", "query": "a" });
+    let error = server.err("cad_grep", folder).await;
+    assert!(error.contains("outside --root"), "{error}");
     let export = json!({ "kind": "svg", "file": "pier.dxf", "output": "../out.svg" });
     let error = server.err("cad_export", export).await;
     assert!(error.contains("outside --root"), "{error}");
@@ -419,6 +459,18 @@ async fn links_leading_out_of_the_root_are_refused() {
         assert!(error.contains("outside --root"), "{tool}: {error}");
     }
     assert_eq!(fs::read(&secret).unwrap(), b"{}");
+
+    // A folder search leaves the linked file out instead.
+    let link = json!({ "path": "link.dxf", "query": "a" });
+    let error = server.err("cad_grep", link).await;
+    assert!(error.contains("outside --root"), "{error}");
+    let folder = server
+        .ok("cad_grep", json!({ "path": ".", "query": "." }))
+        .await;
+    assert_eq!(folder["files_scanned"], 1);
+    assert_eq!(folder["errors"], json!([]));
+    let matches = folder["matches"].as_array().unwrap();
+    assert!(!matches.is_empty() && matches.iter().all(|m| m["file"] == "pier.dxf"));
 }
 
 #[tokio::test]

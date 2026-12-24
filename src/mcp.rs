@@ -21,8 +21,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::batch::collect_cad_files_in_scope;
 use crate::diff::{DiffOptions, LayerDelta, diff_drawings};
 use crate::geom;
+use crate::grep::grep_files;
 use crate::load::load_drawing;
 use crate::markup::{
     Defect, DefectGeometry, append_defect, load_markup, lock_path_for, sidecar_path_for,
@@ -208,6 +210,20 @@ fn tool_defs() -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::read_only(
+            "cad_grep",
+            "Find text in a drawing or in every drawing below a folder: model space, layouts, \
+             blocks, attributes, dimensions, leaders, and tables. File names in the result are \
+             relative to the server root. Page with limit and offset.",
+            schema(
+                &["path", "query"],
+                json!({
+                    "path": text("DWG/DXF file or directory inside the server root"),
+                    "query": text("Case-insensitive substring to search"),
+                    "input_unit": unit(), "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
         McpToolDef::write(
             "cad_markup_add",
             "Record a field defect in the drawing's .cad-markup.json sidecar.",
@@ -276,6 +292,7 @@ fn run_tool(scope: &PathScope, name: &str, args: &Value) -> McpResult<ToolCallRe
             return Ok(ToolCallResponse::from(output).with_image("image/png", STANDARD.encode(png)));
         }
         "cad_markup_list" => markup_list(&call)?,
+        "cad_grep" => grep(&call)?,
         "cad_markup_add" => markup_add(&call)?,
         "cad_export" => export(&call)?,
         _ => return Err(McpError::unknown_tool(name)),
@@ -601,6 +618,23 @@ fn markup_list(call: &Call) -> McpResult<Value> {
         "offset": offset,
         "has_more": has_more(offset, limit, total),
         "defects": defects,
+    }))
+}
+
+fn grep(call: &Call) -> McpResult<Value> {
+    let (limit, offset) = call.page()?;
+    let query = call.args.required_str("query")?;
+    let input_unit = call.unit("input_unit")?;
+    let files = collect_cad_files_in_scope(&call.path("path")?, call.scope).map_err(failed)?;
+    let report = grep_files(&files, call.scope.root(), &query, input_unit);
+    Ok(json!({
+        "query": report.query,
+        "files_scanned": report.files_scanned,
+        "total_matches": report.matches.len(),
+        "offset": offset,
+        "limit": limit,
+        "matches": page_of(&report.matches, offset, limit),
+        "errors": report.errors,
     }))
 }
 

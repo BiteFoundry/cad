@@ -1,5 +1,8 @@
+pub mod attrs;
+pub mod batch;
 pub mod diff;
 pub mod geom;
+pub mod grep;
 pub mod load;
 pub mod markup;
 pub mod mcp;
