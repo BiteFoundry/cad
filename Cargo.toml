@@ -11,14 +11,17 @@ unsafe_code = "forbid"
 [dependencies]
 acadrust = { version = "=0.6.9", default-features = false, features = ["parallel"] }
 anyhow = "1.0"
+bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.3", default-features = false }
 bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.15.6", default-features = false, features = ["cli", "desktop"] }
 bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.3", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 cosmic-text = "0.19"
 foldhash = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.10"
 smol_str = { version = "0.3", features = ["serde"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 

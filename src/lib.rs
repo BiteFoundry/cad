@@ -1,8 +1,11 @@
 pub mod diff;
 pub mod geom;
 pub mod load;
+pub mod markup;
 pub mod model;
 pub mod pdf;
+pub mod render;
+pub mod report;
 pub mod spatial;
 pub mod spike;
 pub mod takeoff;
