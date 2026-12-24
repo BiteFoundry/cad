@@ -3,12 +3,44 @@
 //!
 //! Implemented by M2 Worker 5 (`M2-Pdf-Krilla`).
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
+use bitefoundry_runtime::write_atomic_config;
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Wrap, fontdb};
+use krilla::Document;
+use krilla::color::rgb;
+use krilla::geom::{Path as PdfPath, PathBuilder, Point as PdfPoint, Transform};
+use krilla::metadata::Metadata;
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
+use krilla::surface::Surface;
+use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
-use crate::diff::DiffReport;
-use crate::model::Drawing;
+use crate::diff::{DiffCluster, DiffLeaf, DiffReport, DiffStatus};
+use crate::geom;
+use crate::model::{Drawing, EffectiveStyle, EntityKind, ResolvedLineType, Rgba, Unit};
+use crate::spatial::{self, Aabb, Affine2d, Point};
+
+const PT_PER_MM: f64 = 72.0 / 25.4;
+const MIN_STROKE_PT: f64 = 0.25;
+/// Largest distance between a curve and its flattened chords: a fifth of the thinnest stroke.
+const FLATNESS_PT: f64 = MIN_STROKE_PT / 5.0;
+
+/// Near-black ink used for frames, labels, and white-on-black CAD colors.
+const INK: Rgba = Rgba::rgb(0x11, 0x18, 0x27);
+const CAPTION: Rgba = Rgba::rgb(0x6B, 0x72, 0x80);
+const RULE: Rgba = Rgba::rgb(0xD1, 0xD5, 0xDB);
+const CALLOUT: Rgba = Rgba::rgb(0x47, 0x55, 0x69);
+
+const UNCHANGED: Rgba = with_alpha(Rgba::rgb(0x9C, 0xA3, 0xAF), 140);
+const LAYER_CHANGED: Rgba = Rgba::rgb(0x7C, 0x3A, 0xED);
+const MODIFIED: Rgba = Rgba::rgb(0xD9, 0x77, 0x06);
+const REMOVED: Rgba = Rgba::rgb(0xDC, 0x26, 0x26);
+const OLD_GHOST: Rgba = with_alpha(REMOVED, 90);
+const ADDED: Rgba = Rgba::rgb(0x25, 0x63, 0xEB);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaperSize {
@@ -48,40 +80,838 @@ impl Default for PageFit {
 impl PageFit {
     /// Parse `"a4"`, `"a3"`, `"letter"`, optional `":landscape"` / `":portrait"`, or `"WxHmm"`.
     pub fn parse(spec: &str) -> Result<Self> {
-        let _ = spec;
-        Ok(Self::default())
+        let normalized = spec.trim().to_ascii_lowercase();
+        if let Some((width, height)) = normalized
+            .strip_suffix("mm")
+            .and_then(|dims| dims.split_once('x'))
+        {
+            let side = |s: &str| {
+                s.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|mm| mm.is_finite() && *mm > 0.0)
+                    .with_context(|| format!("invalid page size `{spec}`: sides must be positive"))
+            };
+            return Ok(Self::CustomMm {
+                width_mm: side(width)?,
+                height_mm: side(height)?,
+            });
+        }
+        let (size, orientation) = match normalized.split_once(':') {
+            None => (normalized.as_str(), Orientation::Auto),
+            Some((size, "landscape")) => (size, Orientation::Landscape),
+            Some((size, "portrait")) => (size, Orientation::Portrait),
+            Some(_) => bail!("invalid page size `{spec}`: expected :landscape or :portrait"),
+        };
+        let size = match size {
+            "a4" => PaperSize::A4,
+            "a3" => PaperSize::A3,
+            "letter" => PaperSize::Letter,
+            _ => bail!("invalid page size `{spec}`: expected a4, a3, letter, or WxHmm"),
+        };
+        Ok(Self::Paper { size, orientation })
     }
 
     /// Page size in PDF points (`1 mm = 72 / 25.4 pt`).
     pub fn size_pt(self, content_aspect: f64) -> (f32, f32) {
-        let _ = content_aspect;
-        (1190.55, 841.89)
+        let (width_mm, height_mm) = match self {
+            Self::CustomMm {
+                width_mm,
+                height_mm,
+            } => (width_mm, height_mm),
+            Self::Paper { size, orientation } => {
+                let (short, long) = match size {
+                    PaperSize::A4 => (210.0, 297.0),
+                    PaperSize::A3 => (297.0, 420.0),
+                    PaperSize::Letter => (215.9, 279.4),
+                };
+                let is_landscape = match orientation {
+                    Orientation::Auto => content_aspect >= 1.0,
+                    Orientation::Landscape => true,
+                    Orientation::Portrait => false,
+                };
+                if is_landscape {
+                    (long, short)
+                } else {
+                    (short, long)
+                }
+            }
+        };
+        (
+            (width_mm * PT_PER_MM) as f32,
+            (height_mm * PT_PER_MM) as f32,
+        )
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PdfOptions {
     pub fit: PageFit,
     pub title: Option<String>,
 }
 
-impl Default for PdfOptions {
-    fn default() -> Self {
-        Self {
-            fit: PageFit::default(),
-            title: None,
-        }
-    }
-}
-
 /// Export a single indexed [`Drawing`] to a pure-Rust vector PDF.
 pub fn write_drawing_pdf(drawing: &Drawing, opts: &PdfOptions, dst: &Path) -> Result<()> {
-    let _ = (drawing, opts, dst);
-    anyhow::bail!("write_drawing_pdf not implemented yet")
+    let mut bbox = Aabb::EMPTY;
+    let mut shapes = Vec::new();
+    spatial::walk_all_leaves(drawing, &mut |leaf| {
+        if !leaf.style.visible {
+            return;
+        }
+        bbox = bbox.union(leaf.world_bbox);
+        // Pattern hatches print as a tint so the linework and text under them stay legible.
+        let is_pattern = matches!(leaf.entity.kind, EntityKind::Hatch { solid: false, .. });
+        shapes.push(Shape {
+            kind: &leaf.entity.kind,
+            xform: leaf.xform,
+            pen: Pen::new(&leaf.style, paper_ink(leaf.style.rgba), 1.0),
+            fill_opacity: if is_pattern { 0.25 } else { 1.0 },
+        });
+    });
+    let file = file_name(&drawing.source_path);
+    let assumed = if drawing.unit_assumed {
+        " (assumed)"
+    } else {
+        ""
+    };
+    Sheet {
+        title: opts.title.clone().unwrap_or_else(|| file.clone()),
+        fields: vec![
+            Field::new("FILE", file, 3.0),
+            Field::new("VERSION", drawing.version.to_string(), 1.0),
+            Field::new(
+                "UNIT",
+                format!("{}{assumed}", drawing.unit.short_name()),
+                1.0,
+            ),
+            Field::new("ENTITIES", drawing.entities.len().to_string(), 1.0),
+        ],
+        legend: Vec::new(),
+        unit: drawing.unit,
+        bbox,
+        passes: vec![shapes],
+        callouts: Vec::new(),
+    }
+    .write(opts.fit, dst)
 }
 
 /// Export a geometric [`DiffReport`] to a color-overlay vector PDF with title block and legend.
 pub fn write_diff_pdf(report: &DiffReport, opts: &PdfOptions, dst: &Path) -> Result<()> {
-    let _ = (report, opts, dst);
-    anyhow::bail!("write_diff_pdf not implemented yet")
+    const MAX_CALLOUTS: usize = 20;
+    let mut bbox = Aabb::EMPTY;
+    let mut pass = |status: DiffStatus, use_old: bool, rgba: Rgba, width_factor: f64| {
+        let leaves = report.items.iter().filter(|i| i.status == status);
+        leaves
+            .filter_map(|i| {
+                if use_old {
+                    i.old.as_ref()
+                } else {
+                    i.new.as_ref()
+                }
+            })
+            .filter(|leaf| leaf.style.visible)
+            .map(|leaf: &DiffLeaf| {
+                bbox = bbox.union(leaf.world_bbox);
+                Shape {
+                    kind: &leaf.kind,
+                    xform: leaf.xform,
+                    pen: Pen::new(&leaf.style, rgba, width_factor),
+                    fill_opacity: 0.25,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    // Bottom to top: changes always sit on the unchanged background.
+    let passes = vec![
+        pass(DiffStatus::Unchanged, false, UNCHANGED, 1.0),
+        pass(DiffStatus::LayerChanged, false, LAYER_CHANGED, 1.4),
+        pass(DiffStatus::Modified, true, OLD_GHOST, 1.0),
+        pass(DiffStatus::Modified, false, MODIFIED, 1.5),
+        pass(DiffStatus::Removed, true, REMOVED, 1.6),
+        pass(DiffStatus::Added, false, ADDED, 1.6),
+    ];
+    let mut callouts: Vec<&DiffCluster> = report.clusters.iter().collect();
+    callouts.sort_by_key(|c| std::cmp::Reverse(c.item_count));
+    callouts.truncate(MAX_CALLOUTS);
+
+    let (old, new) = (
+        file_name(Path::new(&report.old_file)),
+        file_name(Path::new(&report.new_file)),
+    );
+    let unit = report.unit.short_name();
+    let n = &report.summary;
+    Sheet {
+        title: opts
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("{old} → {new}")),
+        fields: vec![
+            Field::new("OLD", old, 2.0),
+            Field::new("NEW", new, 2.0),
+            Field::new("UNIT", unit.to_string(), 1.0),
+            Field::new("TOLERANCE", format!("{} {unit}", report.tol), 1.0),
+            Field::new("CHANGE AREAS", report.clusters.len().to_string(), 1.0),
+        ],
+        legend: vec![
+            (UNCHANGED, format!("Unchanged {}", n.unchanged)),
+            (ADDED, format!("Added {}", n.added)),
+            (REMOVED, format!("Removed {}", n.removed)),
+            (MODIFIED, format!("Modified {}", n.modified)),
+            (LAYER_CHANGED, format!("LayerChanged {}", n.layer_changed)),
+        ],
+        unit: report.unit,
+        bbox,
+        passes,
+        callouts,
+    }
+    .write(opts.fit, dst)
+}
+
+const fn with_alpha(c: Rgba, a: u8) -> Rgba {
+    Rgba { a, ..c }
+}
+
+/// AutoCAD's white-on-black foreground prints as dark ink on white paper.
+fn paper_ink(c: Rgba) -> Rgba {
+    if (c.r, c.g, c.b) == (255, 255, 255) {
+        with_alpha(INK, c.a)
+    } else {
+        c
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Drawing scale as printed in a title block, from the PDF points covering one drawing unit.
+fn scale_label(unit: Unit, pt_per_unit: f64) -> String {
+    let ratio = unit.to_meters() * 1000.0 * PT_PER_MM / pt_per_unit;
+    if ratio >= 10.0 {
+        format!("1:{ratio:.0}")
+    } else if ratio >= 1.0 {
+        format!("1:{ratio:.1}")
+    } else {
+        format!("{:.1}:1", 1.0 / ratio)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pen {
+    rgba: Rgba,
+    width_pt: f64,
+    linetype: ResolvedLineType,
+}
+
+impl Pen {
+    fn new(style: &EffectiveStyle, rgba: Rgba, width_factor: f64) -> Self {
+        let width_pt = (f64::from(style.lineweight_mm) * PT_PER_MM).max(MIN_STROKE_PT);
+        Self {
+            rgba,
+            width_pt: width_pt * width_factor,
+            linetype: style.linetype,
+        }
+    }
+
+    /// Strokes with equal keys share one path; widths are told apart to 0.05 pt.
+    fn batch_key(self) -> (u32, u32, u8) {
+        (
+            self.rgba.to_u32(),
+            (self.width_pt * 20.0).round() as u32,
+            self.linetype as u8,
+        )
+    }
+
+    fn stroke(self) -> Stroke {
+        let unit = self.width_pt.max(1.0) as f32;
+        let dash: &[f32] = match self.linetype {
+            ResolvedLineType::Solid => &[],
+            ResolvedLineType::Dashed => &[6.0, 3.0],
+            ResolvedLineType::DashDot => &[8.0, 2.5, 1.0, 2.5],
+            ResolvedLineType::Center => &[14.0, 2.5, 3.0, 2.5],
+            ResolvedLineType::Hidden => &[3.0, 1.5],
+            ResolvedLineType::Dot => &[0.5, 2.0],
+        };
+        Stroke {
+            paint: color(self.rgba).into(),
+            width: self.width_pt as f32,
+            opacity: opacity(self.rgba, 1.0),
+            line_cap: if dash.is_empty() {
+                LineCap::Round
+            } else {
+                LineCap::Butt
+            },
+            line_join: LineJoin::Round,
+            dash: (!dash.is_empty()).then(|| StrokeDash {
+                array: dash.iter().map(|len| len * unit).collect(),
+                offset: 0.0,
+            }),
+            ..Stroke::default()
+        }
+    }
+}
+
+fn color(c: Rgba) -> rgb::Color {
+    rgb::Color::new(c.r, c.g, c.b)
+}
+
+fn opacity(c: Rgba, factor: f32) -> NormalizedF32 {
+    NormalizedF32::new(f32::from(c.a) / 255.0 * factor).unwrap_or(NormalizedF32::ONE)
+}
+
+fn fill(c: Rgba, factor: f32, rule: FillRule) -> Fill {
+    Fill {
+        paint: color(c).into(),
+        opacity: opacity(c, factor),
+        rule,
+    }
+}
+
+/// One world-space leaf ready to draw.
+struct Shape<'a> {
+    kind: &'a EntityKind,
+    xform: Affine2d,
+    pen: Pen,
+    fill_opacity: f32,
+}
+
+struct Field {
+    caption: &'static str,
+    value: String,
+    /// Share of the title block width.
+    weight: f64,
+}
+
+impl Field {
+    fn new(caption: &'static str, value: String, weight: f64) -> Self {
+        Self {
+            caption,
+            value,
+            weight,
+        }
+    }
+}
+
+/// Everything on one page, in drawing units except for the title block.
+struct Sheet<'a> {
+    title: String,
+    fields: Vec<Field>,
+    legend: Vec<(Rgba, String)>,
+    unit: Unit,
+    bbox: Aabb,
+    /// Bottom to top.
+    passes: Vec<Vec<Shape<'a>>>,
+    callouts: Vec<&'a DiffCluster>,
+}
+
+impl Sheet<'_> {
+    fn write(mut self, fit: PageFit, dst: &Path) -> Result<()> {
+        let content = (!self.bbox.is_empty()).then_some(self.bbox);
+        let aspect = content.map_or(1.0, |b| b.width() / b.height());
+        let (page_w, page_h) = fit.size_pt(aspect);
+        let settings = PageSettings::from_wh(page_w, page_h)
+            .with_context(|| format!("page size {page_w} x {page_h} pt cannot be written"))?;
+        let (page_w, page_h) = (f64::from(page_w), f64::from(page_h));
+
+        // Furniture is sized for A4 and only shrinks, on smaller custom pages.
+        let k = (page_w.min(page_h) / (210.0 * PT_PER_MM)).min(1.0);
+        let margin = 10.0 * PT_PER_MM * k;
+        let border = Aabb::new(margin, margin, page_w - margin, page_h - margin);
+        let block_h = if self.legend.is_empty() { 50.0 } else { 68.0 } * k;
+        let block = Aabb::new(
+            border.min_x,
+            border.max_y - block_h,
+            border.max_x,
+            border.max_y,
+        );
+        let frame = Aabb::new(border.min_x, border.min_y, border.max_x, block.min_y)
+            .expand(-3.0 * PT_PER_MM * k);
+
+        let to_page = content.map(|b| fit_to_frame(b, frame));
+        let scale = to_page.map_or_else(|| "-".to_string(), |m| scale_label(self.unit, m.a));
+        self.fields.push(Field::new("SCALE", scale, 1.0));
+
+        let mut document = Document::new();
+        document.set_metadata(
+            Metadata::new()
+                .title(self.title.clone())
+                .creator("cad".to_string()),
+        );
+        let mut page = document.start_page_with(settings);
+        let mut surface = page.surface();
+        let mut text = TextEngine::new();
+        if let Some(to_page) = to_page {
+            for shapes in &self.passes {
+                draw_shapes(&mut surface, &mut text, shapes, to_page);
+            }
+            for cluster in &self.callouts {
+                draw_callout(&mut surface, &mut text, cluster, to_page, k);
+            }
+        }
+        stroke_rect(&mut surface, border, hairline(INK, 1.0));
+        self.draw_title_block(&mut surface, &mut text, block, k);
+        surface.finish();
+        page.finish();
+
+        let bytes = document
+            .finish()
+            .map_err(|e| anyhow!("generating PDF: {e}"))?;
+        write_atomic_config(dst, &bytes).with_context(|| format!("writing {}", dst.display()))
+    }
+
+    fn draw_title_block(&self, s: &mut Surface, text: &mut TextEngine, block: Aabb, k: f64) {
+        let pad = 6.0 * k;
+        stroke_rect(s, block, hairline(INK, 0.75));
+        let title_at = Point::new(block.min_x + pad, block.min_y + 16.0 * k);
+        text.label(
+            s,
+            &self.title,
+            title_at,
+            11.0 * k,
+            block.width() - 2.0 * pad,
+            INK,
+        );
+
+        let row = Aabb::new(
+            block.min_x,
+            block.min_y + 23.0 * k,
+            block.max_x,
+            block.min_y + 50.0 * k,
+        );
+        stroke_line(s, row.min_x, row.min_y, row.max_x, row.min_y);
+        let total: f64 = self.fields.iter().map(|f| f.weight).sum();
+        let mut x = row.min_x;
+        for field in &self.fields {
+            let width = row.width() * field.weight / total;
+            if x > row.min_x {
+                stroke_line(s, x, row.min_y, x, row.max_y);
+            }
+            let max_w = width - 2.0 * pad;
+            let caption_at = Point::new(x + pad, row.min_y + 9.0 * k);
+            text.label(s, field.caption, caption_at, 5.5 * k, max_w, CAPTION);
+            let value_at = Point::new(x + pad, row.min_y + 20.0 * k);
+            text.label(s, &field.value, value_at, 8.5 * k, max_w, INK);
+            x += width;
+        }
+
+        if self.legend.is_empty() {
+            return;
+        }
+        stroke_line(s, row.min_x, row.max_y, row.max_x, row.max_y);
+        let width = block.width() / self.legend.len() as f64;
+        for (i, (rgba, label)) in self.legend.iter().enumerate() {
+            let x = block.min_x + width * i as f64 + pad;
+            let mid = (row.max_y + block.max_y) / 2.0;
+            let swatch = [Point::new(x, mid), Point::new(x + 16.0 * k, mid)];
+            stroke_points(s, &swatch, false, hairline(*rgba, 3.0 * k));
+            let label_at = Point::new(x + 21.0 * k, mid + 2.8 * k);
+            text.label(
+                s,
+                label,
+                label_at,
+                8.0 * k,
+                width - 21.0 * k - 2.0 * pad,
+                INK,
+            );
+        }
+    }
+}
+
+/// Uniform scale centering `content` in the page rectangle `frame`, flipping +Y up to +Y down.
+fn fit_to_frame(content: Aabb, frame: Aabb) -> Affine2d {
+    let scale = (frame.width() / content.width()).min(frame.height() / content.height());
+    // A single point has no size to fit.
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    let left = frame.min_x + (frame.width() - content.width() * scale) / 2.0;
+    let bottom = frame.max_y - (frame.height() - content.height() * scale) / 2.0;
+    Affine2d {
+        a: scale,
+        b: 0.0,
+        c: 0.0,
+        d: -scale,
+        tx: left - content.min_x * scale,
+        ty: bottom + content.min_y * scale,
+    }
+}
+
+fn hairline(rgba: Rgba, width_pt: f64) -> Stroke {
+    Pen {
+        rgba,
+        width_pt,
+        linetype: ResolvedLineType::Solid,
+    }
+    .stroke()
+}
+
+fn add_contour(path: &mut PathBuilder, pts: &[Point], closed: bool) {
+    let [first, rest @ ..] = pts else { return };
+    if rest.is_empty() {
+        return;
+    }
+    path.move_to(first.x as f32, first.y as f32);
+    for p in rest {
+        path.line_to(p.x as f32, p.y as f32);
+    }
+    if closed {
+        path.close();
+    }
+}
+
+fn stroke_path(s: &mut Surface, path: &PdfPath, stroke: Stroke) {
+    s.set_fill(None);
+    s.set_stroke(Some(stroke));
+    s.draw_path(path);
+}
+
+fn stroke_points(s: &mut Surface, pts: &[Point], closed: bool, stroke: Stroke) {
+    let mut path = PathBuilder::new();
+    add_contour(&mut path, pts, closed);
+    if let Some(path) = path.finish() {
+        stroke_path(s, &path, stroke);
+    }
+}
+
+fn stroke_line(s: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let pts = [Point::new(x0, y0), Point::new(x1, y1)];
+    stroke_points(s, &pts, false, hairline(RULE, 0.5));
+}
+
+fn stroke_rect(s: &mut Surface, r: Aabb, stroke: Stroke) {
+    let pts = [
+        Point::new(r.min_x, r.min_y),
+        Point::new(r.max_x, r.min_y),
+        Point::new(r.max_x, r.max_y),
+        Point::new(r.min_x, r.max_y),
+    ];
+    stroke_points(s, &pts, true, stroke);
+}
+
+/// Draw one pass: hatch fills in drawing order, then batched linework, then text on top.
+fn draw_shapes(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: Affine2d) {
+    let mut strokes: BTreeMap<(u32, u32, u8), (Pen, PathBuilder)> = BTreeMap::new();
+    let mut batch = |pen: Pen, pts: &[Point], closed: bool| {
+        let (_, path) = strokes
+            .entry(pen.batch_key())
+            .or_insert_with(|| (pen, PathBuilder::new()));
+        add_contour(path, pts, closed);
+    };
+    for shape in shapes {
+        let xform = shape.xform.then(to_page);
+        let EntityKind::Hatch { style, loops, .. } = shape.kind else {
+            if let Some((pts, closed)) = flatten_curve(shape.kind, xform) {
+                batch(shape.pen, &pts, closed);
+            }
+            continue;
+        };
+        let boundary_pen = Pen {
+            linetype: ResolvedLineType::Solid,
+            ..shape.pen
+        };
+        let mut area = PathBuilder::new();
+        for i in geom::select_hatch_loops(*style, loops) {
+            let pts = geom::flatten_hatch_loop(&loops[i], xform, FLATNESS_PT);
+            add_contour(&mut area, &pts, true);
+            batch(boundary_pen, &pts, true);
+        }
+        if let Some(area) = area.finish() {
+            s.set_stroke(None);
+            s.set_fill(Some(fill(
+                shape.pen.rgba,
+                shape.fill_opacity,
+                FillRule::EvenOdd,
+            )));
+            s.draw_path(&area);
+        }
+    }
+    for (pen, path) in strokes.into_values() {
+        if let Some(path) = path.finish() {
+            stroke_path(s, &path, pen.stroke());
+        }
+    }
+    for shape in shapes {
+        text.draw_entity(s, shape, to_page);
+    }
+}
+
+/// Page-space points of a curve entity and whether they close; `None` for other kinds.
+fn flatten_curve(kind: &EntityKind, xform: Affine2d) -> Option<(Vec<Point>, bool)> {
+    Some(match kind {
+        EntityKind::Line { a, b } => (vec![xform.apply(*a), xform.apply(*b)], false),
+        EntityKind::Polyline { verts, closed } => {
+            let mut pts: Vec<Point> = Vec::with_capacity(verts.len() + 1);
+            pts.extend(verts.first().map(|v| xform.apply(v.0)));
+            let next = verts
+                .iter()
+                .skip(1)
+                .chain(verts.first().filter(|_| *closed));
+            for (&(a, bulge), &(b, _)) in verts.iter().zip(next) {
+                if bulge == 0.0 {
+                    pts.push(xform.apply(b));
+                } else {
+                    let arc = geom::flatten_bulge_arc(a, b, bulge, xform, FLATNESS_PT);
+                    pts.extend_from_slice(&arc[1..]);
+                }
+            }
+            (pts, *closed)
+        }
+        EntityKind::Circle { center, radius } => {
+            let full = std::f64::consts::TAU;
+            let pts = geom::flatten_arc(*center, *radius, 0.0, full, xform, FLATNESS_PT);
+            (pts, true)
+        }
+        EntityKind::Arc {
+            center,
+            radius,
+            start_rad,
+            end_rad,
+        } => (
+            geom::flatten_arc(*center, *radius, *start_rad, *end_rad, xform, FLATNESS_PT),
+            false,
+        ),
+        EntityKind::Ellipse {
+            center,
+            major_axis,
+            ratio,
+            start_param,
+            end_param,
+        } => {
+            let range = (*start_param, *end_param);
+            let pts =
+                geom::flatten_ellipse(*center, *major_axis, *ratio, range, xform, FLATNESS_PT);
+            (pts, false)
+        }
+        EntityKind::Spline {
+            sampled, closed, ..
+        } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
+        EntityKind::Hatch { .. } | EntityKind::Text { .. } | EntityKind::Insert { .. } => {
+            return None;
+        }
+    })
+}
+
+/// Dashed highlight box with a small tag around one change cluster.
+fn draw_callout(
+    s: &mut Surface,
+    text: &mut TextEngine,
+    cluster: &DiffCluster,
+    to_page: Affine2d,
+    k: f64,
+) {
+    let area = Aabb::new(cluster.min_x, cluster.min_y, cluster.max_x, cluster.max_y);
+    let area = to_page.apply_aabb(area).expand(4.0 * k);
+    let pen = Pen {
+        rgba: with_alpha(CALLOUT, 200),
+        width_pt: 0.6 * k,
+        linetype: ResolvedLineType::Dashed,
+    };
+    stroke_rect(s, area, pen.stroke());
+    let tag = format!("#{} ({})", cluster.id, cluster.item_count);
+    let tag_at = Point::new(area.min_x, area.min_y - 2.0 * k);
+    text.label(s, &tag, tag_at, 6.0 * k, f64::INFINITY, CALLOUT);
+}
+
+/// Capital letter height of common sans-serif fonts, as a fraction of the font size. CAD text
+/// height is the capital height.
+const CAP_HEIGHT_EM: f64 = 0.72;
+/// Baseline distance and descender depth in text heights, matching `geom`'s text boxes.
+const LINE_PITCH: f64 = 5.0 / 3.0;
+const DESCENDER: f64 = 0.35;
+
+/// First installed family wins; other scripts and missing glyphs use cosmic-text's fallback.
+const PREFERRED_FAMILIES: [&str; 7] = [
+    "Malgun Gothic",
+    "Apple SD Gothic Neo",
+    "Noto Sans CJK KR",
+    "Noto Sans KR",
+    "NanumGothic",
+    "Nanum Gothic",
+    "DejaVu Sans",
+];
+
+/// System fonts, shaping, and the faces already loaded for embedding.
+struct TextEngine {
+    system: FontSystem,
+    buffer: Buffer,
+    family: Family<'static>,
+    faces: HashMap<(fontdb::ID, fontdb::Weight), Option<Font>>,
+}
+
+/// One shaped line, in em units from its left baseline end.
+#[derive(Default)]
+struct ShapedLine {
+    text: String,
+    width: f64,
+    runs: Vec<GlyphRun>,
+}
+
+struct GlyphRun {
+    font: Font,
+    x: f64,
+    glyphs: Vec<KrillaGlyph>,
+}
+
+impl TextEngine {
+    fn new() -> Self {
+        let system = FontSystem::new();
+        let is_installed = |name: &str| {
+            let mut faces = system.db().faces();
+            faces.any(|face| face.families.iter().any(|(family, _)| family == name))
+        };
+        let family = PREFERRED_FAMILIES
+            .into_iter()
+            .find(|name| is_installed(name))
+            .map_or(Family::SansSerif, Family::Name);
+        let mut buffer = Buffer::new_empty(Metrics::new(Self::SHAPE_SIZE, Self::SHAPE_SIZE));
+        buffer.set_wrap(Wrap::None);
+        Self {
+            system,
+            buffer,
+            family,
+            faces: HashMap::new(),
+        }
+    }
+
+    /// Font size used for shaping; results are divided by it.
+    const SHAPE_SIZE: f32 = 100.0;
+
+    fn shape(&mut self, line: &str) -> ShapedLine {
+        // cosmic-text panics when no font is installed.
+        if self.system.db().is_empty() {
+            return ShapedLine::default();
+        }
+        // Control characters and paragraph separators would split the line again.
+        let text = line.replace(|c: char| c.is_control() || c == '\u{2029}', " ");
+        let attrs = Attrs::new().family(self.family);
+        self.buffer.set_text(&text, &attrs, Shaping::Advanced, None);
+        self.buffer.shape_until_scroll(&mut self.system, false);
+
+        let mut width = 0.0;
+        let mut runs: Vec<GlyphRun> = Vec::new();
+        for glyph in self.buffer.layout_runs().flat_map(|run| run.glyphs) {
+            let x = f64::from(glyph.x / Self::SHAPE_SIZE);
+            let x_advance = glyph.w / Self::SHAPE_SIZE;
+            width = f64::max(width, x + f64::from(x_advance));
+            let (id, weight) = (glyph.font_id, glyph.font_weight);
+            let face = self
+                .faces
+                .entry((id, weight))
+                .or_insert_with(|| load_face(self.system.db(), id, weight));
+            // A face that cannot be embedded leaves a gap instead of failing the export.
+            let Some(font) = face else { continue };
+            if runs.last().is_none_or(|run| run.font != *font) {
+                runs.push(GlyphRun {
+                    font: font.clone(),
+                    x,
+                    glyphs: Vec::new(),
+                });
+            }
+            if let Some(run) = runs.last_mut() {
+                run.glyphs.push(KrillaGlyph {
+                    glyph_id: GlyphId::new(u32::from(glyph.glyph_id)),
+                    text_range: glyph.start..glyph.end,
+                    x_advance,
+                    x_offset: glyph.x_offset,
+                    y_offset: glyph.y_offset,
+                    y_advance: 0.0,
+                    location: None,
+                });
+            }
+        }
+        ShapedLine { text, width, runs }
+    }
+
+    /// Draw a single page-space label, shrunk when it is wider than `max_width`.
+    fn label(
+        &mut self,
+        s: &mut Surface,
+        content: &str,
+        baseline: Point,
+        size: f64,
+        max_width: f64,
+        rgba: Rgba,
+    ) {
+        let line = self.shape(content);
+        s.set_stroke(None);
+        s.set_fill(Some(fill(rgba, 1.0, FillRule::NonZero)));
+        line.draw(s, baseline, size.min(max_width / line.width));
+    }
+
+    /// Draw a `Text` entity; other kinds are ignored.
+    fn draw_entity(&mut self, s: &mut Surface, shape: &Shape, to_page: Affine2d) {
+        let EntityKind::Text {
+            pos,
+            height,
+            rotation,
+            align,
+            content,
+            ..
+        } = shape.kind
+        else {
+            return;
+        };
+        // Text coordinates: x along the baseline, y up, in units of the text height.
+        let place = Affine2d::from_insert(*pos, Point::ZERO, *height, *height, *rotation)
+            .then(shape.xform)
+            .then(to_page);
+        let height_pt = place.det().abs().sqrt();
+        if height_pt == 0.0 {
+            return;
+        }
+        s.set_stroke(None);
+        s.set_fill(Some(fill(shape.pen.rgba, 1.0, FillRule::NonZero)));
+        let below_first = (content.lines().count().max(1) - 1) as f64 * LINE_PITCH;
+        let first_baseline = match align.v_align {
+            1 => below_first + DESCENDER,
+            2 => (below_first - 1.0) / 2.0,
+            3 => -1.0,
+            _ => 0.0,
+        };
+        for (i, content) in content.lines().enumerate() {
+            let line = self.shape(content);
+            let width = line.width / CAP_HEIGHT_EM;
+            let left = match align.h_align {
+                1 => -width / 2.0,
+                2 => -width,
+                _ => 0.0,
+            };
+            let start = place.apply(Point::new(left, first_baseline - i as f64 * LINE_PITCH));
+            s.push_transform(&Transform::from_row(
+                (place.a / height_pt) as f32,
+                (place.c / height_pt) as f32,
+                (-place.b / height_pt) as f32,
+                (-place.d / height_pt) as f32,
+                start.x as f32,
+                start.y as f32,
+            ));
+            line.draw(s, Point::ZERO, height_pt / CAP_HEIGHT_EM);
+            s.pop();
+        }
+    }
+}
+
+impl ShapedLine {
+    fn draw(&self, s: &mut Surface, baseline: Point, size: f64) {
+        for run in &self.runs {
+            let start = PdfPoint::from_xy((baseline.x + run.x * size) as f32, baseline.y as f32);
+            s.draw_glyphs(
+                start,
+                &run.glyphs,
+                run.font.clone(),
+                &self.text,
+                size as f32,
+                false,
+            );
+        }
+    }
+}
+
+/// Load a face for embedding, at the shaped weight when it is a variable font.
+fn load_face(db: &fontdb::Database, id: fontdb::ID, weight: fontdb::Weight) -> Option<Font> {
+    let variation = [(Tag::new(b"wght"), f32::from(weight.0))];
+    db.with_face_data(id, |data, index| {
+        Font::new_variable(data.to_vec().into(), index, &variation)
+    })?
 }
