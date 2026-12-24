@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bitefoundry_runtime::PathScope;
 use bitefoundry_xlsx::{CellValue, SheetGridData, XlsxWorkbook};
 use cad::attrs::{AttrRow, AttrsReport, BlockAttrSheet, extract_attrs, write_attrs_xlsx};
 use cad::batch::{collect_cad_files, collect_cad_files_in_scope, map_cad_files};
@@ -94,9 +93,27 @@ fn folders_are_walked_recursively_in_path_order() {
     assert!(format!("{error:#}").contains("missing"), "{error:#}");
 }
 
+#[test]
+fn in_scope_collection_rejects_paths_outside_root() {
+    use bitefoundry_runtime::PathScope;
+
+    let dir = work_dir("scope_basic");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let ok = root.join("ok.dxf");
+    fs::write(&ok, "").unwrap();
+    let scope = PathScope::new(&root, true).unwrap();
+    assert_eq!(
+        collect_cad_files_in_scope(&root, &scope).unwrap(),
+        [ok.canonicalize().unwrap()]
+    );
+    assert!(collect_cad_files_in_scope(&dir, &scope).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn links_out_of_the_scope_are_skipped() {
+    use bitefoundry_runtime::PathScope;
     use std::os::unix::fs::symlink;
 
     let dir = work_dir("scope");
@@ -353,4 +370,84 @@ fn grep_finds_layout_text_and_reports_unreadable_files() {
         format_match(&note[0]),
         "title.dxf:A1 Sheet:41:NOTES:(5.0,6.0): SCALE 1:100 축척"
     );
+}
+
+// ── CLI end-to-end ──────────────────────────────────────────────────────────
+
+#[test]
+fn cli_attrs_grep_and_diff_changes_end_to_end() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_cad");
+    let dir = work_dir("cli");
+
+    // 1. `cad attrs --xlsx` with a corrupt drawing alongside a valid one exits 1 but writes Excel.
+    let folder = dir.join("sheets");
+    fs::create_dir_all(&folder).unwrap();
+    fs::copy(AC1032, folder.join("valid.dwg")).unwrap();
+    fs::write(folder.join("corrupt.dwg"), "not a dwg").unwrap();
+    let xlsx = dir.join("attrs.xlsx");
+    let out = Command::new(bin)
+        .args([
+            "attrs",
+            folder.to_str().unwrap(),
+            "--xlsx",
+            xlsx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot read"), "{stderr}");
+    let wb = XlsxWorkbook::open(&xlsx).unwrap();
+    assert_eq!(wb.sheet_names(), ["MyBlock", "my_block_v2"]);
+
+    // 2. `cad grep --json` returns structured matches.
+    let out = Command::new(bin)
+        .args(["grep", AC1032, "MULTILEADER", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["files_scanned"], 1);
+    assert_eq!(json["matches"].as_array().unwrap().len(), 15);
+
+    // 3. `cad diff --xlsx` prints `old -> new` text changes and writes the 5th `Changes` sheet.
+    let dxf = |note: &str| {
+        format!(
+            "0\nSECTION\n2\nENTITIES\n0\nLINE\n5\n10\n8\nWALL\n10\n0\n20\n0\n11\n6000\n21\n0\n\
+             0\nTEXT\n5\n20\n8\nANNO\n10\n1000\n20\n5000\n40\n200\n1\n{note}\n0\nENDSEC\n0\nEOF\n"
+        )
+    };
+    let old = dir.join("rev1.dxf");
+    let new = dir.join("rev2.dxf");
+    let diff_xlsx = dir.join("diff.xlsx");
+    fs::write(&old, dxf("D13@200")).unwrap();
+    fs::write(&new, dxf("D13@150")).unwrap();
+    let out = Command::new(bin)
+        .args([
+            "diff",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "--xlsx",
+            diff_xlsx.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("D13@200 -> D13@150"), "{stdout}");
+    let wb = XlsxWorkbook::open(&diff_xlsx).unwrap();
+    assert_eq!(
+        wb.sheet_names(),
+        [
+            "Summary",
+            "Blocks",
+            "Layers_Length_Area",
+            "Summary_Delta",
+            "Changes"
+        ]
+    );
+    let changes = wb.read_sheet("Changes").unwrap();
+    assert_eq!(changes.max_row, 2);
 }

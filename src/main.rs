@@ -4,14 +4,18 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use cad::attrs::{extract_attrs, write_attrs_xlsx};
 use cad::diff::{DiffOptions, DiffReport, diff_drawings};
+use cad::grep::{format_match, grep_path};
 use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg};
 use cad::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
 use cad::serve::ServeArgs;
-use cad::takeoff::{TakeoffOptions, compute_takeoff, diff_takeoff, write_takeoff_xlsx};
+use cad::takeoff::{
+    TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -150,12 +154,39 @@ enum Command {
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
     },
+    /// Extract block attributes (including title blocks) across a drawing or folder into Excel.
+    Attrs {
+        /// DWG/DXF file or directory to scan recursively.
+        path: PathBuf,
+        /// Write one-sheet-per-block attribute workbook (.xlsx) to this path.
+        #[arg(long)]
+        xlsx: Option<PathBuf>,
+        /// Print JSON report instead of text summary.
+        #[arg(long)]
+        json: bool,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+    },
+    /// Search text, attributes, dimensions, leaders, tables, and Paper Space layouts across a file or folder.
+    Grep {
+        /// DWG/DXF file or directory to scan recursively.
+        path: PathBuf,
+        /// Case-insensitive substring to search for.
+        query: String,
+        /// Print JSON instead of one-line matches.
+        #[arg(long)]
+        json: bool,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+    },
     /// Run the JSON-RPC 2.0 MCP server over stdio.
     Mcp {
         /// Root directory boundary for all file tools (defaults to current working directory).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Expose only the 7 read-only tools and refuse markup/export writes.
+        /// Expose only the 8 read-only tools and refuse markup/export writes.
         #[arg(long)]
         read_only: bool,
     },
@@ -320,6 +351,18 @@ fn main() -> Result<()> {
                 root,
             }))
         }
+        Command::Attrs {
+            path,
+            xlsx,
+            json,
+            input_unit,
+        } => run_attrs(&path, xlsx.as_deref(), json, input_unit),
+        Command::Grep {
+            path,
+            query,
+            json,
+            input_unit,
+        } => run_grep(&path, &query, json, input_unit),
         Command::Mcp { root, read_only } => {
             let root = match root {
                 Some(r) => r,
@@ -388,7 +431,7 @@ fn run_diff(
         let new_to = compute_takeoff(&new_doc, t_opts);
         let delta = diff_takeoff(&old_to, &new_to);
         if let Some(xlsx_dst) = xlsx_out {
-            write_takeoff_xlsx(&new_to, Some(&delta), xlsx_dst)?;
+            write_diff_xlsx(&new_to, &delta, &report.text_changes, xlsx_dst)?;
         }
         Some(delta)
     } else {
@@ -568,6 +611,69 @@ fn run_report(
     Ok(())
 }
 
+fn run_attrs(
+    path: &Path,
+    xlsx_out: Option<&Path>,
+    json: bool,
+    input_unit: Option<Unit>,
+) -> Result<()> {
+    if let Some(dst) = xlsx_out
+        && path.is_file()
+    {
+        check_output_collisions(&[path], &[dst])?;
+    }
+    let report = extract_attrs(path, input_unit)?;
+    for err in &report.errors {
+        eprintln!("{}", err.error);
+    }
+    if let Some(dst) = xlsx_out {
+        write_attrs_xlsx(&report, dst)?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Scanned {} file(s); {} block sheet(s), {} error(s).",
+            report.files_scanned,
+            report.sheets.len(),
+            report.errors.len()
+        );
+        for sheet in &report.sheets {
+            println!(
+                "  {}: {} row(s), tags: {}",
+                sheet.block_name,
+                sheet.rows.len(),
+                sheet.tags.join(", ")
+            );
+        }
+        if let Some(dst) = xlsx_out {
+            println!("Wrote XLSX: {}", dst.display());
+        }
+    }
+    if !report.errors.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_grep(path: &Path, query: &str, json: bool, input_unit: Option<Unit>) -> Result<()> {
+    let report = grep_path(path, query, input_unit)?;
+    for err in &report.errors {
+        eprintln!("{}", err.error);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for m in &report.matches {
+            println!("{}", format_match(m));
+        }
+    }
+    if !report.errors.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn diff_json(r: &DiffReport, delta: Option<&cad::takeoff::TakeoffDiff>) -> serde_json::Value {
     serde_json::json!({
         "old_file": r.old_file,
@@ -577,6 +683,7 @@ fn diff_json(r: &DiffReport, delta: Option<&cad::takeoff::TakeoffDiff>) -> serde
         "summary": r.summary,
         "by_layer": r.by_layer,
         "clusters": r.clusters,
+        "text_changes": r.text_changes,
         "takeoff_delta": delta,
     })
 }
@@ -594,6 +701,19 @@ fn print_diff(r: &DiffReport, pdf_out: Option<&Path>, xlsx_out: Option<&Path>) {
         r.summary.layer_changed
     );
     println!("Clusters:     {}", r.clusters.len());
+    println!("Text Changes: {}", r.text_changes.len());
+    for c in &r.text_changes {
+        let change = match (&c.old_text, &c.new_text) {
+            (Some(old), Some(new)) => format!("{old} -> {new}"),
+            (None, Some(new)) => format!("+ {new}"),
+            (Some(old), None) => format!("- {old}"),
+            (None, None) => String::new(),
+        };
+        println!(
+            "  {:<5} {}  {}  ({:.1}, {:.1})",
+            c.kind, c.layer, change, c.x, c.y
+        );
+    }
     if let Some(dst) = pdf_out {
         println!("Wrote PDF:    {}", dst.display());
     }

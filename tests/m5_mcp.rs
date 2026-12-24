@@ -389,7 +389,7 @@ async fn export_writes_every_kind() {
             "pdf" => assert!(bytes.starts_with(b"%PDF-")),
             "xlsx" => {
                 let sheets = XlsxWorkbook::open(&path).unwrap().sheet_names().len();
-                assert_eq!(sheets, if kind == "diff_xlsx" { 4 } else { 3 });
+                assert_eq!(sheets, if kind == "diff_xlsx" { 5 } else { 3 });
             }
             "docx" => drop(DocxDocument::open(&path).unwrap()),
             "png" => assert!(bytes.starts_with(b"\x89PNG")),

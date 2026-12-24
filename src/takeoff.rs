@@ -475,7 +475,9 @@ impl Table {
                 end: col,
                 size: column.width,
             }));
-            if let Some(num_fmt) = column.num_fmt {
+            if let Some(num_fmt) = column.num_fmt
+                && last_row >= 2
+            {
                 edits.push(num_format(sheet_id, range(2, col, last_row, col), num_fmt));
             }
         }

@@ -559,8 +559,15 @@ fn extract_text_changes(
                     let n = &added[j];
                     n.leaf.style.layer == o.leaf.style.layer && o.pos.dist(n.pos) <= reach
                 });
-            } else if !path.is_empty() {
-                candidates.extend(by_path.get(path).into_iter().flatten());
+            } else if o.kind == "DIM" && !path.is_empty() {
+                candidates.extend(
+                    by_path
+                        .get(path)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&j| added[j].kind == "DIM"),
+                );
             }
             pairs.extend(candidates.into_iter().filter(|&j| !new_done[j]).map(|j| {
                 let n = &added[j];

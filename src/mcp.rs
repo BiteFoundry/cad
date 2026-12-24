@@ -36,7 +36,9 @@ use crate::render::{
 };
 use crate::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
 use crate::spatial::{Aabb, Point, VisitedLeaf, walk_all_leaves, walk_viewport};
-use crate::takeoff::{TakeoffOptions, compute_takeoff, diff_takeoff, write_takeoff_xlsx};
+use crate::takeoff::{
+    TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
+};
 
 const DEFAULT_LIMIT: usize = 50;
 /// Rows per detail list of `cad_diff`, largest changes first, so the lists fit one response together.
@@ -522,6 +524,8 @@ fn diff(call: &Call) -> McpResult<Value> {
 
     let cluster_count = report.clusters.len();
     report.clusters.truncate(DIFF_ROWS);
+    let text_change_count = report.text_changes.len();
+    report.text_changes.truncate(DIFF_ROWS);
     delta.blocks.retain(|b| b.delta != 0);
     delta
         .blocks
@@ -548,6 +552,8 @@ fn diff(call: &Call) -> McpResult<Value> {
         "by_layer": by_layer,
         "cluster_count": cluster_count,
         "clusters": report.clusters,
+        "text_change_count": text_change_count,
+        "text_changes": report.text_changes,
         "takeoff": {
             "out_unit": delta.out_unit.short_name(),
             "delta_block_instances": delta.delta_block_instances,
@@ -758,9 +764,10 @@ fn export(call: &Call) -> McpResult<Value> {
             write_diff_pdf(&diff_drawings(old, &d, DiffOptions { tol }), &page, &output)
         }
         (ExportKind::DiffXlsx, Some(old)) => {
+            let report = diff_drawings(old, &d, DiffOptions { tol });
             let new = compute_takeoff(&d, quantities);
             let delta = diff_takeoff(&compute_takeoff(old, quantities), &new);
-            write_takeoff_xlsx(&new, Some(&delta), &output)
+            write_diff_xlsx(&new, &delta, &report.text_changes, &output)
         }
         (ExportKind::DrawingPdf, _) => write_drawing_pdf(&d, &page, &output),
         (ExportKind::TakeoffXlsx, _) => {

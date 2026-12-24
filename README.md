@@ -2,11 +2,12 @@
 
 A single native Rust binary (`unsafe_code = "forbid"`) for real-world 2D CAD workflows (`DWG` R2000–R2018 & `DXF`):
 
-- **Geometric Revision Diff + Vector PDF**: Canonicalizes lines, mixed-bulge polylines, arcs, circles, ellipses, splines, hatches (`Normal`/`Outer`/`Ignore`), and text across nested `INSERT`/`MINSERT` blocks; matches with a 3-pass quantized-hash + 28-byte `FlatBvh` + composite-handle engine; exports color-overlay vector PDFs directly via `krilla 0.8` + `cosmic-text 0.19` (Korean/Unicode glyph shaping).
-- **Quantity Takeoff / BOM → `.xlsx`**: Counts every block placement (including nested & `MINSERT`), computes per-layer lengths and closed-loop / `HatchStyle` areas in local `p - p0` coordinates, and writes styled 3-sheet (or 4-sheet delta) Excel workbooks via `bitefoundry-xlsx`.
-- **60fps Canvas 2D Browser Viewer (`cad serve`)**: Hardened loopback Axum 0.8 server (`bitefoundry-serve`) streaming 4-byte-aligned `CADV` v1 binary viewports from Rust `FlatBvh` to an embedded zero-bundler HTML5 Canvas 2D + SVG SPA (CSS transform 60fps gestures, `evenodd` multi-loop hatches, visibility-matched `/api/pick`, layer toggles, Diff jump, and 2-point ruler).
+- **Geometric & Semantic Revision Diff + Vector PDF**: Canonicalizes lines, mixed-bulge polylines, arcs, circles, ellipses, splines, hatches (`Normal`/`Outer`/`Ignore`), dimensions, leaders, multileaders, tables, solids, attributes, and text across nested `INSERT`/`MINSERT` blocks; reports `old -> new` text and dimension value changes in CLI, JSON, viewer, MCP, and a 5-sheet Excel workbook (`Changes` sheet); exports color-overlay vector PDFs directly via `krilla 0.8` + `cosmic-text 0.19` (Korean/Unicode glyph shaping).
+- **Accurate Quantity Takeoff / BOM → `.xlsx`**: Counts user block placements (skipping `*D`/`*T` dimension/table anonymous subtrees), deduplicates stacked geometry on the same layer in world coordinates, removes hatch/outline double-counted areas, and writes styled 3-sheet (or 5-sheet diff) Excel workbooks via `bitefoundry-xlsx`.
+- **Folder Block-Attribute Register (`cad attrs`) & Text Search (`cad grep`)**: Parallel `std::thread::scope` folder scanning across Model Space and Paper Space layouts — exports all attribute blocks (including title blocks) to one-sheet-per-block `.xlsx` workbooks (`cad attrs`) and searches text/attributes/dimensions/leaders/tables without an index (`cad grep`).
+- **60fps Canvas 2D Browser Viewer (`cad serve`)**: Hardened loopback Axum 0.8 server (`bitefoundry-serve`) streaming 4-byte-aligned `CADV` v1 binary viewports from Rust `FlatBvh` to an embedded zero-bundler HTML5 Canvas 2D + SVG SPA (CSS transform 60fps gestures, clickable per-layer takeoff isolation, clickable text/dimension Diff jumps, visibility-matched `/api/pick`, and 2-point ruler).
 - **Non-Destructive Field Defect Markup → A4 `.docx` & `.pdf`**: Stores defect annotations in model-space `f64` coordinates (`.cad-markup.json`, never normalized bbox coordinates) with SHA-256 ETag (`If-Match` / `If-None-Match: *` → 412), cross-process `.cad-markup.lock` (`std::fs::File::lock()`), atomic writes, 1600 px EXIF-corrected JPEG photo storage, and A4 `.docx` (`bitefoundry-docx`) / `.pdf` (`krilla`) inspection reports.
-- **AI Agent MCP Server (`cad mcp` / `/mcp`)**: Built on `bitefoundry-mcp` with `PathScope` (`--root`), pagination under 32k chars, 9 stdio tools (7 read + 2 write; `--read-only` and HTTP `/mcp` expose the 7 read tools only), and `cad_render_png` returning visual PNG image blocks.
+- **AI Agent MCP Server (`cad mcp` / `/mcp`)**: Built on `bitefoundry-mcp` with `PathScope` (`--root`), pagination under 32k chars, 10 stdio tools (8 read + 2 write, including `cad_grep`; `--read-only` and HTTP `/mcp` expose the 8 read tools only), and `cad_render_png` returning visual PNG image blocks.
 
 ## Quickstart
 
@@ -14,9 +15,15 @@ A single native Rust binary (`unsafe_code = "forbid"`) for real-world 2D CAD wor
 # Inspect a DWG or DXF drawing
 cad info fixtures/open/contoso-cc0/Ground.dwg
 
-# Geometric revision diff -> vector PDF + 4-sheet Excel delta
+# Geometric & semantic revision diff -> vector PDF + 5-sheet Excel delta (with Changes sheet)
 cad diff fixtures/open/contoso-cc0/Ground.dwg fixtures/open/contoso-cc0/Level_2.dwg \
   --pdf diff.pdf --xlsx delta.xlsx
+
+# Extract all block attributes (title blocks, equipment tags) across a folder into Excel
+cad attrs fixtures/open/acadsharp-mit --xlsx attributes.xlsx
+
+# Search text, attributes, dimensions, multileaders, tables, and layouts across a folder
+cad grep fixtures "MULTILEADER"
 
 # Quantity takeoff -> 3-sheet Excel workbook
 cad takeoff fixtures/local/sample-bridge-pier.dxf --xlsx quantities.xlsx
@@ -30,7 +37,7 @@ cad serve fixtures/open/contoso-cc0/Level_2.dwg --diff fixtures/open/contoso-cc0
 # Generate A4 DOCX & PDF field inspection reports
 cad report fixtures/local/sample-bridge-pier.dxf --docx report.docx --pdf report.pdf
 
-# Run stdio MCP server (add --read-only for 7 read tools)
+# Run stdio MCP server (add --read-only for 8 read tools)
 cad mcp --root .
 ```
 
