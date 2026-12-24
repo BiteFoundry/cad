@@ -11,45 +11,68 @@
 </head>
 <body>
 <header class="toolbar">
-  <div class="title"><strong id="file-name">…</strong><span id="file-meta"></span></div>
+  <div class="title"><strong id="file-name"></strong><span id="file-meta"></span></div>
+  <div class="divider" aria-hidden="true"></div>
   <div class="group" id="tools" role="toolbar" aria-label="도구">
-    <button data-tool="select" aria-pressed="true">선택</button>
-    <button data-tool="pan">이동</button>
-    <button data-tool="measure">거리</button>
-    <button data-tool="line">선 결함</button>
-    <button data-tool="polygon">면 결함</button>
-    <button data-tool="point">점 결함</button>
-    <select id="kind" aria-label="결함 종류"></select>
-    <button id="finish" class="primary" hidden>그리기 완료</button>
+    <div class="segmented">
+      <button data-tool="select" aria-pressed="true">선택</button>
+      <button data-tool="pan">이동</button>
+      <button data-tool="measure">거리</button>
+    </div>
+    <div class="segmented">
+      <button data-tool="line">선 결함</button>
+      <button data-tool="polygon">면 결함</button>
+      <button data-tool="point">점 결함</button>
+    </div>
+    <select id="kind" aria-label="결함 종류" hidden></select>
+    <button id="finish" class="primary" hidden>완료</button>
   </div>
-  <div class="group"><button id="fit">전체 보기</button></div>
+  <div class="group"><button id="fit" class="ghost">전체 보기</button></div>
   <div class="group" id="diff-group" hidden>
+    <div class="divider" aria-hidden="true"></div>
     <button id="diff-toggle" aria-pressed="true">변경 비교</button>
-    <button id="cluster-prev" aria-label="이전 변경 구역">◀</button>
-    <span id="cluster-label"></span>
-    <button id="cluster-next" aria-label="다음 변경 구역">▶</button>
+    <div class="stepper">
+      <button id="cluster-prev" class="icon-btn" aria-label="이전 변경 구역">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+      </button>
+      <span id="cluster-label"></span>
+      <button id="cluster-next" class="icon-btn" aria-label="다음 변경 구역">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+      </button>
+    </div>
     <span id="diff-counts"></span>
   </div>
   <div class="group end">
     <button id="save" class="primary" disabled>저장</button>
-    <button data-export="docx">DOCX</button>
-    <button data-export="pdf">PDF</button>
+    <div class="segmented">
+      <button data-export="docx">DOCX</button>
+      <button data-export="pdf">PDF</button>
+    </div>
   </div>
 </header>
 <div id="conflict" class="banner" hidden>
-  <span>다른 곳에서 결함 기록이 변경되어 저장하지 못했습니다. 다시 불러오면 여기서 저장하지 않은 수정은 사라집니다.</span>
+  <span>다른 곳에서 결함 기록이 변경되었습니다. 다시 불러오면 저장하지 않은 수정이 사라집니다.</span>
   <button id="reload">다시 불러오기</button>
 </div>
 <main>
-  <aside class="panel" aria-label="레이어">
+  <aside class="panel" aria-label="도면 탐색">
     <section id="changes" hidden>
       <h2>문자·치수 변경 <span id="change-count"></span></h2>
       <ul id="change-list"></ul>
     </section>
-    <h2>레이어 <span class="actions"><button id="layers-on">모두 켜기</button><button id="layers-off">모두 끄기</button></span></h2>
-    <ul id="layers"></ul>
-    <h2>물량</h2>
-    <div id="takeoff"></div>
+    <section>
+      <h2>레이어 <span class="actions"><button id="layers-on" class="text-btn">켜기</button><button id="layers-off" class="text-btn">끄기</button></span></h2>
+      <ul id="layers">
+        <li class="skeleton-row" aria-hidden="true"></li>
+        <li class="skeleton-row" aria-hidden="true"></li>
+        <li class="skeleton-row" aria-hidden="true"></li>
+        <li class="skeleton-row" aria-hidden="true"></li>
+      </ul>
+    </section>
+    <section>
+      <h2>물량</h2>
+      <div id="takeoff"></div>
+    </section>
   </aside>
   <section id="stage" aria-label="도면">
     <canvas id="canvas"></canvas>

@@ -499,12 +499,19 @@ async function pickAt([x, y]) {
   requestPaint();
 }
 
+function chevronIcon() {
+  const icon = svg("svg", { viewBox: "0 0 16 16", class: "chevron", "aria-hidden": "true" });
+  icon.append(svg("path", { d: "M6 3.5 10.5 8 6 12.5" }));
+  return icon;
+}
+
 function setTool(next) {
   tool = next;
   stage.dataset.tool = next;
   draft = [];
   ruler = [];
   $("finish").hidden = true;
+  $("kind").hidden = !["line", "polygon", "point"].includes(next);
   for (const button of document.querySelectorAll("[data-tool]")) {
     if (button !== stage) button.setAttribute("aria-pressed", button.dataset.tool === next);
   }
@@ -652,18 +659,17 @@ function defectList() {
   if (!defects.length) {
     return [
       el("h2", { textContent: "속성" }),
-      el("p", { className: "hint", textContent: "도형을 클릭하면 속성이 표시됩니다. 결함 도구로 도면 위에 결함을 그리세요." }),
+      el("p", { className: "hint", textContent: "도형을 선택해 속성을 확인하세요." }),
     ];
   }
   const item = (d) => el("li", {}, el("button", {
-    textContent: `${d.code} ${KINDS[d.kind]} ${d.member}`,
     onclick: () => {
       flight += 1;
       [cam.x, cam.y] = d.points[0];
       cameraChanged();
       selectDefect(d.id);
     },
-  }));
+  }, el("span", { textContent: `${d.code} ${KINDS[d.kind]}${d.member ? ` · ${d.member}` : ""}` }), chevronIcon()));
   return [
     el("h2", { textContent: `결함 ${defects.length}건` }),
     el("ul", { className: "defect-list" }, ...defects.map(item)),
@@ -753,7 +759,6 @@ function visibilityChanged() {
 }
 
 function renderLayers() {
-  const lengths = new Map(info.takeoff.layers.map((l) => [l.layer, l]));
   $("layers").replaceChildren(...layers.map((layer) => {
     const box = el("input", { type: "checkbox", checked: layer.on });
     box.addEventListener("change", () => {
@@ -763,10 +768,8 @@ function renderLayers() {
     });
     const dot = el("span", { className: "dot" });
     dot.style.background = layer.color;
-    const total = lengths.get(layer.name);
     return el("li", {}, el("label", { title: layer.name }, box, dot,
-      el("span", { className: "name", textContent: layer.name }),
-      el("span", { className: "length", textContent: total ? `${num(total.total_length * info.unit_to_m, 1)} m` : "" })));
+      el("span", { className: "name", textContent: layer.name })));
   }));
 }
 
@@ -779,8 +782,11 @@ function setAllLayers(on) {
 
 function setIsolated(next) {
   isolated = next;
-  for (const button of document.querySelectorAll("#takeoff .layer-row button")) {
-    button.setAttribute("aria-pressed", button.textContent === isolated?.name);
+  for (const row of document.querySelectorAll("#takeoff .layer-row")) {
+    const button = row.querySelector("button");
+    const active = button?.textContent === isolated?.name;
+    row.classList.toggle("is-isolated", active);
+    if (button) button.setAttribute("aria-pressed", active);
   }
 }
 
@@ -797,14 +803,17 @@ function toggleIsolation(name) {
 function renderTakeoff() {
   const { layers: quantities, blocks } = info.takeoff;
   const toM = info.unit_to_m;
-  const number = (value, digits) => el("td", { className: "num", textContent: num(value, digits) });
+  const metric = (value) => value === 0
+    ? el("td", { className: "num zero", textContent: "–" })
+    : el("td", { className: "num", textContent: value.toLocaleString("ko-KR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) });
+  const count = (value) => el("td", { className: "num", textContent: num(value, 0) });
   const head = el("tr", {}, el("th", { textContent: "레이어" }),
     el("th", { className: "num", textContent: "연장 (m)" }), el("th", { className: "num", textContent: "면적 (㎡)" }));
   const layerRow = (l) => el("tr", {
     className: "layer-row", title: "이 레이어만 보기 / 되돌리기", onclick: () => toggleIsolation(l.layer),
   }, el("td", {}, el("button", { textContent: l.layer })),
-  number(l.total_length * toM, 2), number(l.total_area * toM * toM, 2));
-  const blockRow = (b) => el("tr", {}, el("td", { textContent: b.block_name }), number(b.count));
+  metric(l.total_length * toM), metric(l.total_area * toM * toM));
+  const blockRow = (b) => el("tr", {}, el("td", { textContent: b.block_name }), count(b.count));
   $("takeoff").replaceChildren(
     el("table", {}, head, ...quantities.map(layerRow)),
     el("details", { hidden: !blocks.length }, el("summary", { textContent: "블록별 개수" }), el("table", {}, ...blocks.map(blockRow))),
@@ -821,8 +830,12 @@ function renderChanges() {
     old_text === null ? `+${new_text}` : new_text === null ? `-${old_text}` : `${old_text} → ${new_text}`;
   const item = (c) => el("li", {}, el("button", {
     onclick: () => flyTo({ min_x: c.x - half, min_y: c.y - half, max_x: c.x + half, max_y: c.y + half }),
-  }, el("span", { className: "kind", textContent: c.kind }), el("span", { className: "layer", textContent: c.layer }),
-  el("span", { className: "value", textContent: value(c) })));
+  }, el("span", { className: "body" },
+    el("span", { className: "meta" },
+      el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
+      el("span", { className: "layer", textContent: c.layer })),
+    el("span", { className: "value", textContent: value(c) })),
+  chevronIcon()));
   $("change-count").textContent = `${num(changes.length)}건`;
   $("change-list").replaceChildren(...changes.map(item));
   $("changes").hidden = false;
@@ -832,8 +845,11 @@ function setupDiff() {
   mode = "diff";
   if (info.text_changes.length) renderChanges();
   $("diff-group").hidden = false;
-  const counts = ["added", "removed", "modified", "layer_changed"].map((status) =>
-    el("span", { className: status, textContent: `${DIFF_LABELS[status]} ${num(info.diff_summary[status])}` }));
+  const counts = ["added", "removed", "modified", "layer_changed"]
+    .filter((status) => info.diff_summary[status] > 0)
+    .map((status) =>
+      el("span", { className: status, textContent: `${DIFF_LABELS[status]} ${num(info.diff_summary[status])}` }));
+  if (!counts.length) counts.push(el("span", { className: "none", textContent: "변경 없음" }));
   $("diff-counts").replaceChildren(...counts);
   $("diff-toggle").addEventListener("click", () => {
     mode = mode === "diff" ? "normal" : "diff";
@@ -861,8 +877,8 @@ async function start() {
   document.title = info.file;
   $("file-name").textContent = info.file;
   $("file-meta").textContent = [
-    info.old_file && `이전: ${info.old_file}`,
-    `단위 ${info.unit}${info.unit_assumed ? " (도면에 단위 없음, mm로 가정)" : ""}`,
+    info.old_file && `← ${info.old_file}`,
+    `${info.unit}${info.unit_assumed ? " (가정)" : ""}`,
   ].filter(Boolean).join(" · ");
 
   const byName = new Map([...(info.diff_layers ?? []), ...info.layers].map((l) => [l.name, l]));
