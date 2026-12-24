@@ -46,7 +46,7 @@ impl Server {
     fn start(file: &Path, diff_old: Option<&Path>) -> Self {
         let runtime = Runtime::new().unwrap();
         let args = ServeArgs {
-            file: file.to_path_buf(),
+            file: Some(file.to_path_buf()),
             diff_old: diff_old.map(Path::to_path_buf),
             input_unit: None,
             port: 0,
@@ -221,6 +221,14 @@ fn api_and_mcp_need_the_token_and_a_local_origin() {
         ("POST", "/api/photos"),
         ("GET", "/api/photos/a.jpg"),
         ("POST", "/api/report"),
+        ("GET", "/api/workspace"),
+        ("POST", "/api/open"),
+        ("DELETE", "/api/tabs/t1"),
+        ("POST", "/api/tabs/t1/swap"),
+        ("POST", "/api/folder/open"),
+        ("GET", "/api/attrs"),
+        ("GET", "/api/grep"),
+        ("POST", "/api/export"),
         ("POST", "/mcp"),
     ] {
         assert_eq!(

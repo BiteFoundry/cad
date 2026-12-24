@@ -69,18 +69,38 @@ where
     F: Fn(&Path, &Drawing) -> T + Sync,
     T: Send,
 {
+    let named: Vec<(PathBuf, String)> = files
+        .iter()
+        .map(|path| (path.clone(), path.display().to_string()))
+        .collect();
+    map_named_cad_files(&named, input_unit, |_, drawing| {
+        f(&drawing.source_path, drawing)
+    })
+}
+
+/// [`map_cad_files`] over `(path, name)` pairs. `f` and the errors get the name, and an error
+/// message says the name wherever it would say the path.
+pub fn map_named_cad_files<T, F>(
+    entries: &[(PathBuf, String)],
+    input_unit: Option<Unit>,
+    f: F,
+) -> (Vec<T>, Vec<FileError>)
+where
+    F: Fn(&str, &Drawing) -> T + Sync,
+    T: Send,
+{
     let workers = thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(files.len().max(1));
+        .min(entries.len().max(1));
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(path) = files.get(i) else {
+            let Some((path, name)) = entries.get(i) else {
                 return done;
             };
-            let result = load_drawing(path, input_unit).map(|drawing| f(path, &drawing));
+            let result = load_drawing(path, input_unit).map(|drawing| f(name, &drawing));
             done.push((i, result));
         }
     };
@@ -97,10 +117,13 @@ where
     for (i, result) in results {
         match result {
             Ok(value) => values.push(value),
-            Err(e) => errors.push(FileError {
-                file: files[i].display().to_string(),
-                error: format!("{e:#}"),
-            }),
+            Err(e) => {
+                let (path, name) = &entries[i];
+                errors.push(FileError {
+                    file: name.clone(),
+                    error: format!("{e:#}").replace(&path.display().to_string(), name),
+                });
+            }
         }
     }
     (values, errors)

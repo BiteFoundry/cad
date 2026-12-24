@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::batch::{FileError, collect_cad_files, display_name, map_cad_files};
-use crate::model::{EntityKind, Unit};
+use crate::model::{Drawing, EntityKind, Unit};
 use crate::spatial::{VisitedLeaf, walk_all_leaves, walk_layout_leaves};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,30 +51,7 @@ pub fn grep_files(
 ) -> GrepReport {
     let needle = query.to_lowercase();
     let (matches, mut errors) = map_cad_files(files, input_unit, |file, drawing| {
-        let file = display_name(file, base_dir);
-        let mut found = Vec::new();
-        let mut visit = |layout: &SmolStr, leaf: VisitedLeaf| {
-            if let EntityKind::Text { pos, content, .. } = &leaf.entity.kind
-                && content.to_lowercase().contains(&needle)
-            {
-                let at = leaf.xform.apply(*pos);
-                found.push(GrepMatch {
-                    file: file.clone(),
-                    layout: layout.clone(),
-                    handle: format!("{:X}", leaf.entity.handle),
-                    layer: leaf.style.layer,
-                    x: at.x,
-                    y: at.y,
-                    text: content.clone(),
-                });
-            }
-        };
-        let model = SmolStr::new_static("Model");
-        walk_all_leaves(drawing, &mut |leaf| visit(&model, leaf));
-        for layout in &drawing.layouts {
-            walk_layout_leaves(drawing, layout, &mut |leaf| visit(&layout.name, leaf));
-        }
-        found
+        drawing_texts(&display_name(file, base_dir), drawing, &needle)
     });
     for error in &mut errors {
         error.file = display_name(Path::new(&error.file), base_dir);
@@ -85,6 +62,49 @@ pub fn grep_files(
         matches: matches.into_iter().flatten().collect(),
         errors,
     }
+}
+
+/// Every text of a loaded drawing under the name `file_label`: Model Space before layouts, then
+/// drawing order.
+pub fn collect_drawing_texts(file_label: &str, drawing: &Drawing) -> Vec<GrepMatch> {
+    drawing_texts(file_label, drawing, "")
+}
+
+/// Search one loaded drawing, under the name `file_label`, for text containing `query`.
+pub fn grep_drawing(file_label: &str, drawing: &Drawing, query: &str) -> GrepReport {
+    GrepReport {
+        query: query.to_owned(),
+        files_scanned: 1,
+        matches: drawing_texts(file_label, drawing, &query.to_lowercase()),
+        errors: Vec::new(),
+    }
+}
+
+/// The texts of `drawing` that contain the lowercase `needle`.
+fn drawing_texts(file_label: &str, drawing: &Drawing, needle: &str) -> Vec<GrepMatch> {
+    let mut found = Vec::new();
+    let mut visit = |layout: &SmolStr, leaf: VisitedLeaf| {
+        if let EntityKind::Text { pos, content, .. } = &leaf.entity.kind
+            && content.to_lowercase().contains(needle)
+        {
+            let at = leaf.xform.apply(*pos);
+            found.push(GrepMatch {
+                file: file_label.to_owned(),
+                layout: layout.clone(),
+                handle: format!("{:X}", leaf.entity.handle),
+                layer: leaf.style.layer,
+                x: at.x,
+                y: at.y,
+                text: content.clone(),
+            });
+        }
+    };
+    let model = SmolStr::new_static("Model");
+    walk_all_leaves(drawing, &mut |leaf| visit(&model, leaf));
+    for layout in &drawing.layouts {
+        walk_layout_leaves(drawing, layout, &mut |leaf| visit(&layout.name, leaf));
+    }
+    found
 }
 
 /// `<file>:<layout>:<handle>:<layer>:(<x>,<y>): <text>` on one line, with the line breaks of an

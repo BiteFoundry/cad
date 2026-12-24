@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::batch::{FileError, collect_cad_files, display_name, map_cad_files};
-use crate::model::{AttrInstance, Unit};
+use crate::model::{AttrInstance, Drawing, Unit};
 
 /// One `INSERT` with attributes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,25 +50,43 @@ pub fn extract_attrs(path: &Path, input_unit: Option<Unit>) -> Result<AttrsRepor
     let files = collect_cad_files(path)?;
     let base = path.is_dir().then_some(path);
     let (rows, mut errors) = map_cad_files(&files, input_unit, |file, drawing| {
-        let file = display_name(file, base);
-        let row = |a: &AttrInstance| AttrRow {
-            file: file.clone(),
-            layout: a.layout.clone(),
-            block_name: a.block_name.clone(),
-            layer: a.layer.clone(),
-            handle: format!("{:X}", a.handle),
-            x: a.pos.x,
-            y: a.pos.y,
-            values: a.values.iter().cloned().collect(),
-        };
-        drawing.attrs.iter().map(row).collect::<Vec<_>>()
+        drawing_attr_rows(&display_name(file, base), drawing)
     });
     for error in &mut errors {
         error.file = display_name(Path::new(&error.file), base);
     }
+    let rows = rows.into_iter().flatten().collect();
+    Ok(group_attr_rows(files.len(), rows, errors))
+}
 
+/// The attributed `INSERT`s of a loaded drawing, in file order, under the name `file_label`.
+pub fn drawing_attr_rows(file_label: &str, drawing: &Drawing) -> Vec<AttrRow> {
+    let row = |a: &AttrInstance| AttrRow {
+        file: file_label.to_owned(),
+        layout: a.layout.clone(),
+        block_name: a.block_name.clone(),
+        layer: a.layer.clone(),
+        handle: format!("{:X}", a.handle),
+        x: a.pos.x,
+        y: a.pos.y,
+        values: a.values.iter().cloned().collect(),
+    };
+    drawing.attrs.iter().map(row).collect()
+}
+
+/// The block attributes of one loaded drawing, under the name `file_label`.
+pub fn attrs_from_drawing(file_label: &str, drawing: &Drawing) -> AttrsReport {
+    group_attr_rows(1, drawing_attr_rows(file_label, drawing), Vec::new())
+}
+
+/// One sheet per block name, its rows sorted by file, layout, and handle.
+pub fn group_attr_rows(
+    files_scanned: usize,
+    rows: Vec<AttrRow>,
+    errors: Vec<FileError>,
+) -> AttrsReport {
     let mut by_block: BTreeMap<SmolStr, Vec<AttrRow>> = BTreeMap::new();
-    for row in rows.into_iter().flatten() {
+    for row in rows {
         by_block
             .entry(row.block_name.clone())
             .or_default()
@@ -88,11 +106,11 @@ pub fn extract_attrs(path: &Path, input_unit: Option<Unit>) -> Result<AttrsRepor
             }
         })
         .collect();
-    Ok(AttrsReport {
-        files_scanned: files.len(),
+    AttrsReport {
+        files_scanned,
         sheets,
         errors,
-    })
+    }
 }
 
 /// Fixed columns and their widths; one column per tag follows.

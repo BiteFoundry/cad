@@ -1,6 +1,7 @@
 //! Non-destructive field defect markup sidecar (`.cad-markup.json`) stored in
 //! model-space `f64` coordinates with SHA-256 ETag (`If-Match` / `If-None-Match`),
-//! cross-process `.cad-markup.lock` file locking, atomic writes, and 1600 px JPEG photo storage.
+//! cross-process `.cad-markup.lock` file locking, atomic writes, 1600 px JPEG photo storage, and
+//! a `drawing_file` ownership check for drawings that share a stem.
 //!
 //! Implemented by Wave 3A Worker 7 (`M4-Markup-Report`).
 
@@ -108,6 +109,7 @@ pub enum SaveError {
         expected: Option<String>,
         actual: Option<String>,
     },
+    NotOwner(OwnershipError),
     Other(String),
 }
 
@@ -118,12 +120,34 @@ impl std::fmt::Display for SaveError {
                 f,
                 "markup sidecar changed on disk (expected etag {expected:?}, found {actual:?}); reload before saving"
             ),
+            Self::NotOwner(e) => write!(f, "{e}"),
             Self::Other(msg) => write!(f, "{msg}"),
         }
     }
 }
 
 impl std::error::Error for SaveError {}
+
+/// The sidecar beside a drawing belongs to another drawing with the same stem, as `plan.dwg`
+/// and `plan.dxf` in one folder would share `plan.cad-markup.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnershipError {
+    pub drawing_file: String,
+    /// `drawing_file` of the sidecar.
+    pub owner: String,
+}
+
+impl std::fmt::Display for OwnershipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the markup beside {} belongs to '{}', so it is not opened or changed for this drawing",
+            self.drawing_file, self.owner
+        )
+    }
+}
+
+impl std::error::Error for OwnershipError {}
 
 pub fn sidecar_path_for(drawing_path: &Path) -> PathBuf {
     let stem = drawing_path
@@ -167,6 +191,7 @@ pub fn load_markup(drawing_path: &Path, default_unit: Unit) -> Result<LoadedMark
             etag: None,
         });
     };
+    check_sidecar_owner(drawing_path, &bytes)?;
     let file: MarkupFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("cannot parse {}", sidecar.display()))?;
     check_photo_paths(drawing_path, &file.defects)?;
@@ -183,12 +208,15 @@ pub fn save_markup(
     condition: SaveCondition,
 ) -> std::result::Result<String, SaveError> {
     let other = |e: anyhow::Error| SaveError::Other(format!("{e:#}"));
+    check_owner(drawing_path, &markup.drawing_file).map_err(SaveError::NotOwner)?;
     check_photo_paths(drawing_path, &markup.defects).map_err(other)?;
     let sidecar = sidecar_path_for(drawing_path);
     let _lock = lock_sidecar(&sidecar).map_err(other)?;
-    let actual = read_sidecar(&sidecar)
-        .map_err(other)?
-        .map(|bytes| sha256_hex(&bytes));
+    let on_disk = read_sidecar(&sidecar).map_err(other)?;
+    if let Some(bytes) = &on_disk {
+        check_sidecar_owner(drawing_path, bytes).map_err(SaveError::NotOwner)?;
+    }
+    let actual = on_disk.map(|bytes| sha256_hex(&bytes));
     let expected = match condition {
         SaveCondition::IfNoneMatch => None,
         SaveCondition::IfMatch(etag) => Some(etag),
@@ -215,6 +243,9 @@ pub fn append_defect(drawing_path: &Path, default_unit: Unit, defect: Defect) ->
 /// The name holds a hash of the content, so a replacement never overwrites the photo the sidecar
 /// still refers to.
 pub fn store_field_photo(drawing_path: &Path, defect_id: &str, raw_bytes: &[u8]) -> Result<String> {
+    if let Some(bytes) = read_sidecar(&sidecar_path_for(drawing_path))? {
+        check_sidecar_owner(drawing_path, &bytes)?;
+    }
     let mut decoder = ImageReader::new(Cursor::new(raw_bytes))
         .with_guessed_format()?
         .into_decoder()
@@ -277,6 +308,37 @@ fn check_photo_paths(drawing_path: &Path, defects: &[Defect]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `owner`, the `drawing_file` of a sidecar, has to name `drawing_path`. Letter case is not
+/// compared, since `PLAN.DXF` opens `plan.dxf` on Windows and macOS.
+fn check_owner(drawing_path: &Path, owner: &str) -> std::result::Result<(), OwnershipError> {
+    let name = drawing_path.file_name().unwrap_or_default();
+    let name = name.to_string_lossy();
+    if owner.to_lowercase() == name.to_lowercase() {
+        return Ok(());
+    }
+    Err(OwnershipError {
+        drawing_file: name.into_owned(),
+        owner: owner.to_owned(),
+    })
+}
+
+/// [`check_owner`] for the sidecar `bytes` on disk; one that names no drawing has no owner yet.
+fn check_sidecar_owner(
+    drawing_path: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), OwnershipError> {
+    #[derive(Deserialize)]
+    struct Owner {
+        drawing_file: String,
+    }
+    match serde_json::from_slice::<Owner>(bytes) {
+        Ok(Owner { drawing_file }) if !drawing_file.is_empty() => {
+            check_owner(drawing_path, &drawing_file)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

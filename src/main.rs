@@ -21,8 +21,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "cad", version, about = "Pure-Rust 2D CAD engine")]
 struct Cli {
+    /// Without a subcommand, `cad` opens an empty workspace in the browser.
     #[command(subcommand)]
-    cmd: Command,
+    cmd: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -137,9 +138,10 @@ enum Command {
     },
     /// Serve the local Canvas 2D browser viewer, markup API, and read-only HTTP /mcp endpoint.
     Serve {
-        file: PathBuf,
+        /// DWG/DXF drawing or folder of drawings to open; without one the workspace starts empty.
+        file: Option<PathBuf>,
         /// Optional older revision to open directly in geometric Diff overlay mode.
-        #[arg(long)]
+        #[arg(long, requires = "file")]
         diff: Option<PathBuf>,
         /// Localhost bind port (`0` selects an available ephemeral port).
         #[arg(long, default_value_t = 0)]
@@ -147,7 +149,8 @@ enum Command {
         /// Open the viewer in the default browser after binding.
         #[arg(long)]
         open: bool,
-        /// Root directory boundary for MCP and file access (defaults to the drawing's folder).
+        /// Root directory boundary for MCP and file access (defaults to the served folder, the
+        /// drawing's folder, or the current directory when nothing is opened).
         #[arg(long)]
         root: Option<PathBuf>,
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
@@ -250,8 +253,10 @@ fn check_output_collisions(inputs: &[&Path], outputs: &[&Path]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
+    let Some(cmd) = Cli::parse().cmd else {
+        return run_serve(None, None, 0, true, None, None);
+    };
+    match cmd {
         Command::Info {
             file,
             input_unit,
@@ -332,25 +337,7 @@ fn main() -> Result<()> {
             open,
             root,
             input_unit,
-        } => {
-            let root = match root {
-                Some(r) => r,
-                None => file
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or(std::env::current_dir()?),
-            };
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(cad::serve::run_server(ServeArgs {
-                file,
-                diff_old: diff,
-                input_unit,
-                port,
-                open,
-                root,
-            }))
-        }
+        } => run_serve(file, diff, port, open, root, input_unit),
         Command::Attrs {
             path,
             xlsx,
@@ -372,6 +359,35 @@ fn main() -> Result<()> {
         }
         Command::Spike { fixtures } => cad::spike::run_spike(&fixtures),
     }
+}
+
+fn run_serve(
+    file: Option<PathBuf>,
+    diff_old: Option<PathBuf>,
+    port: u16,
+    open: bool,
+    root: Option<PathBuf>,
+    input_unit: Option<Unit>,
+) -> Result<()> {
+    let root = match (root, &file) {
+        (Some(root), _) => root,
+        // The folder itself, so that /mcp does not reach its parent.
+        (None, Some(dir)) if dir.is_dir() => dir.clone(),
+        (None, Some(file)) => match file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent.to_path_buf(),
+            None => std::env::current_dir()?,
+        },
+        (None, None) => std::env::current_dir()?,
+    };
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(cad::serve::run_server(ServeArgs {
+        file,
+        diff_old,
+        input_unit,
+        port,
+        open,
+        root,
+    }))
 }
 
 fn run_info(file: &Path, input_unit: Option<Unit>, json: bool) -> Result<()> {
