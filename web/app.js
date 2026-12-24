@@ -658,7 +658,7 @@ function defectList() {
   const item = (d) => el("li", {}, el("button", {
     textContent: `${d.code} ${KINDS[d.kind]} ${d.member}`,
     onclick: () => {
-      cancelFlight();
+      flight += 1;
       [cam.x, cam.y] = d.points[0];
       cameraChanged();
       selectDefect(d.id);

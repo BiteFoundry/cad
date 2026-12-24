@@ -518,3 +518,49 @@ fn nested_block_attributes_are_extracted_with_world_coords_and_effective_layer()
         ]
     );
 }
+
+#[test]
+fn minsert_with_direct_attributes_emits_one_row_per_cell() {
+    let dir = work_dir("minsert_attrs");
+    let path = dir.join("grid.dxf");
+    let body = "0 SECTION\n2 TABLES\n0 TABLE\n2 BLOCK_RECORD\n5 1\n70 3
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 BLOCK_RECORD\n5 30\n2 TAG\n340 0
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 TAG\n70 2\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 INSERT\n5 60\n8 EQUIP\n66 1\n2 TAG\n10 100\n20 200\n70 3\n71 2\n44 50\n45 30
+        0 ATTRIB\n5 61\n8 EQUIP\n10 100\n20 200\n40 2\n1 G-01\n2 EQ_NO\n70 0
+        0 SEQEND\n5 62\n8 EQUIP
+        0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 A1\n330 1B
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC\n0 EOF";
+    let mut dxf = String::new();
+    for line in body.lines() {
+        let (code, value) = line.trim().split_once(' ').unwrap();
+        dxf.push_str(&format!("{code}\n{value}\n"));
+    }
+    fs::write(&path, dxf).unwrap();
+
+    let report = extract_attrs(&path, None).unwrap();
+    assert_eq!(report.sheets.len(), 1);
+    let coords: Vec<(f64, f64)> = report.sheets[0].rows.iter().map(|r| (r.x, r.y)).collect();
+    assert_eq!(
+        coords,
+        [
+            (100.0, 200.0),
+            (150.0, 200.0),
+            (200.0, 200.0),
+            (100.0, 230.0),
+            (150.0, 230.0),
+            (200.0, 230.0),
+        ]
+    );
+}

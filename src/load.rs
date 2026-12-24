@@ -199,6 +199,8 @@ fn resolve_linetype(name: &str) -> ResolvedLineType {
 // ── Entities ────────────────────────────────────────────────────────────────
 
 struct RawAttr {
+    /// Index of the owning `INSERT` in its space's `entities`, or `None` when the block is absent.
+    entity_idx: Option<usize>,
     block_name: SmolStr,
     style: RawStyle,
     handle: u64,
@@ -218,7 +220,7 @@ fn collect_attrs(
     ancestors: &mut Vec<u32>,
     out: &mut Vec<AttrInstance>,
 ) {
-    for raw in direct {
+    for raw in direct.iter().filter(|r| r.entity_idx.is_none()) {
         out.push(AttrInstance {
             layout: SmolStr::new(layout),
             block_name: raw.block_name.clone(),
@@ -228,36 +230,49 @@ fn collect_attrs(
             values: raw.values.clone(),
         });
     }
-    for entity in entities {
-        if !entity.visible {
-            continue;
-        }
+    for (idx, entity) in entities.iter().enumerate() {
+        let own = direct.iter().find(|r| r.entity_idx == Some(idx));
         let Some(grid) = InsertGrid::new(&entity.kind, &drawing.blocks, xform) else {
             continue;
         };
-        if ancestors.contains(&grid.block_idx) {
-            continue;
-        }
         let style = resolve_effective_style(drawing, &entity.style, parent);
-        ancestors.push(grid.block_idx);
         let block = &drawing.blocks[grid.block_idx as usize];
+        let descend = entity.visible && !ancestors.contains(&grid.block_idx);
+        if descend {
+            ancestors.push(grid.block_idx);
+        }
         let nested = &block_attrs[grid.block_idx as usize];
         for row in 0..grid.rows {
             for col in 0..grid.cols {
-                collect_attrs(
-                    drawing,
-                    block_attrs,
-                    layout,
-                    &block.entities,
-                    nested,
-                    grid.cell_xform(col, row),
-                    Some(&style),
-                    ancestors,
-                    out,
-                );
+                let cell_xform = grid.cell_xform(col, row);
+                if let Some(raw) = own {
+                    out.push(AttrInstance {
+                        layout: SmolStr::new(layout),
+                        block_name: raw.block_name.clone(),
+                        layer: style.layer.clone(),
+                        handle: raw.handle,
+                        pos: cell_xform.apply(block.base_point),
+                        values: raw.values.clone(),
+                    });
+                }
+                if descend {
+                    collect_attrs(
+                        drawing,
+                        block_attrs,
+                        layout,
+                        &block.entities,
+                        nested,
+                        cell_xform,
+                        Some(&style),
+                        ancestors,
+                        out,
+                    );
+                }
             }
         }
-        ancestors.pop();
+        if descend {
+            ancestors.pop();
+        }
     }
 }
 
@@ -275,15 +290,22 @@ impl Translator<'_> {
         let mut out = Vec::new();
         let mut attrs = Vec::new();
         for e in source {
-            match self.kind(e) {
-                Some(kind) => out.push(CadEntity {
-                    handle: e.common().handle.value(),
-                    style: self.style(e.common()),
-                    visible: !e.common().invisible,
-                    kind,
-                }),
-                None => *self.skipped.entry(e.entity_type().into()).or_insert(0) += 1,
-            }
+            let entity_idx = match self.kind(e) {
+                Some(kind) => {
+                    let idx = out.len();
+                    out.push(CadEntity {
+                        handle: e.common().handle.value(),
+                        style: self.style(e.common()),
+                        visible: !e.common().invisible,
+                        kind,
+                    });
+                    Some(idx)
+                }
+                None => {
+                    *self.skipped.entry(e.entity_type().into()).or_insert(0) += 1;
+                    None
+                }
+            };
             // Attribute values hang off their INSERT, outside the entity stream.
             let EntityType::Insert(i) = e else { continue };
             out.extend(i.attributes.iter().map(|a| CadEntity {
@@ -294,6 +316,7 @@ impl Translator<'_> {
             }));
             if !i.attributes.is_empty() {
                 attrs.push(RawAttr {
+                    entity_idx,
                     block_name: SmolStr::new(&i.block_name),
                     style: self.style(&i.common),
                     handle: i.common.handle.value(),

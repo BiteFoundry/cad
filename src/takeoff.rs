@@ -188,8 +188,8 @@ const GRID: f64 = 1e-6;
 /// non-uniform scaling never splits them into mismatched chords or merges them with polygons.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum OutlineKey {
-    /// `[cx, cy, major_a, minor_b, angle_q]` with `major_a >= minor_b` and `angle_q` in `[0, pi)`.
-    FullEllipse([i64; 5]),
+    /// `[cx, cy, a, b, (a - b) * cos(2θ), (a - b) * sin(2θ)]` in world coordinates.
+    FullEllipse([i64; 6]),
     /// Open or closed curve: `(closed, [[x, y, bulge], ...])`.
     Path(bool, Vec<[i64; 3]>),
 }
@@ -231,17 +231,6 @@ fn outline_keys(
             start_rad,
             end_rad,
         } => {
-            if (*end_rad - *start_rad).abs() >= TAU - 1e-6 {
-                return (
-                    vec![full_ellipse_key(
-                        *center,
-                        Point::new(*radius, 0.0),
-                        Point::new(0.0, *radius),
-                        xform,
-                    )],
-                    Vec::new(),
-                );
-            }
             let edge = HatchEdge::Arc {
                 center: *center,
                 radius: *radius,
@@ -261,8 +250,7 @@ fn outline_keys(
             start_param,
             end_param,
         } => {
-            let sweep = (*end_param - *start_param).abs();
-            if sweep < 1e-9 || sweep >= TAU - 1e-6 {
+            if (ccw_sweep(*start_param, *end_param) - TAU).abs() < 1e-6 {
                 let minor = Point::new(-major_axis.y * *ratio, major_axis.x * *ratio);
                 return (
                     vec![full_ellipse_key(*center, *major_axis, minor, xform)],
@@ -293,32 +281,132 @@ fn outline_keys(
     }
 }
 
+fn ccw_sweep(start: f64, end: f64) -> f64 {
+    if end > start {
+        (end - start).min(TAU)
+    } else {
+        TAU - (start - end) % TAU
+    }
+}
+
 fn hatch_loop_key(loop_: &crate::model::HatchLoop, joint: f64, xform: Affine2d) -> OutlineKey {
     if loop_.polyline.is_none()
-        && let [
-            HatchEdge::EllipseArc {
-                center,
-                major_axis,
-                ratio,
-                start_param,
-                end_param,
-                ..
-            },
-        ] = loop_.edges.as_ref()
+        && let Some(key) = full_ellipse_hatch_loop(&loop_.edges, xform)
     {
-        let sweep = (*end_param - *start_param).abs();
-        if sweep < 1e-9 || sweep >= TAU - 1e-6 {
-            let minor = Point::new(-major_axis.y * *ratio, major_axis.x * *ratio);
-            return full_ellipse_key(*center, *major_axis, minor, xform);
-        }
+        return key;
     }
     let local = diff::hatch_boundary(loop_, joint, xform);
     path_key(&local, true, xform)
 }
 
+/// Detect one or more `EllipseArc` edges that share the same ellipse and cover one full turn.
+fn full_ellipse_hatch_loop(edges: &[HatchEdge], xform: Affine2d) -> Option<OutlineKey> {
+    let HatchEdge::EllipseArc {
+        center: c0,
+        major_axis: u0,
+        ratio: r0,
+        ..
+    } = *edges.first()?
+    else {
+        return None;
+    };
+    let v0 = Point::new(-u0.y * r0, u0.x * r0);
+    let u0_sq = u0.x * u0.x + u0.y * u0.y;
+    let v0_sq = v0.x * v0.x + v0.y * v0.y;
+    if u0_sq <= GRID * GRID || v0_sq <= GRID * GRID {
+        return None;
+    }
+    let ref_key = full_ellipse_key(c0, u0, v0, Affine2d::IDENTITY);
+    let param_of = |p: Point| -> f64 {
+        let d = Point::new(p.x - c0.x, p.y - c0.y);
+        let cx = (d.x * u0.x + d.y * u0.y) / u0_sq;
+        let cy = (d.x * v0.x + d.y * v0.y) / v0_sq;
+        cy.atan2(cx).rem_euclid(TAU)
+    };
+
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut raw_sweep = 0.0;
+    for edge in edges {
+        let HatchEdge::EllipseArc {
+            center,
+            major_axis,
+            ratio,
+            start_param,
+            end_param,
+            ccw,
+        } = *edge
+        else {
+            return None;
+        };
+        let minor = Point::new(-major_axis.y * ratio, major_axis.x * ratio);
+        if full_ellipse_key(center, major_axis, minor, Affine2d::IDENTITY) != ref_key {
+            return None;
+        }
+        let sweep = if ccw {
+            ccw_sweep(start_param, end_param)
+        } else {
+            ccw_sweep(end_param, start_param)
+        };
+        raw_sweep += sweep;
+        if sweep >= TAU - 1e-6 {
+            intervals.push((0.0, TAU));
+            continue;
+        }
+        let at = |s: f64| {
+            Point::new(
+                center.x + s.cos() * major_axis.x + s.sin() * minor.x,
+                center.y + s.cos() * major_axis.y + s.sin() * minor.y,
+            )
+        };
+        let mid_s = if ccw {
+            start_param + sweep * 0.5
+        } else {
+            start_param - sweep * 0.5
+        };
+        let (a, b, m) = (
+            param_of(at(start_param)),
+            param_of(at(end_param)),
+            param_of(at(mid_s)),
+        );
+        // Pick the arc between `a` and `b` that contains `m`.
+        let (lo, hi) = if ccw_sweep(a, m) <= ccw_sweep(a, b) + 1e-6 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if lo <= hi {
+            intervals.push((lo, hi));
+        } else {
+            intervals.push((lo, TAU));
+            intervals.push((0.0, hi));
+        }
+    }
+    if raw_sweep > TAU + 1e-4 {
+        return None;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered = 0.0;
+    let mut cur: Option<(f64, f64)> = None;
+    for (lo, hi) in intervals {
+        match cur {
+            Some((c_lo, c_hi)) if lo <= c_hi + 1e-5 => cur = Some((c_lo, c_hi.max(hi))),
+            Some((c_lo, c_hi)) => {
+                covered += c_hi - c_lo;
+                cur = Some((lo, hi));
+            }
+            None => cur = Some((lo, hi)),
+        }
+    }
+    if let Some((c_lo, c_hi)) = cur {
+        covered += c_hi - c_lo;
+    }
+    (covered >= TAU - 1e-5).then(|| full_ellipse_key(c0, u0, v0, xform))
+}
+
 fn full_ellipse_key(center: Point, local_u: Point, local_v: Point, xform: Affine2d) -> OutlineKey {
     let linear =
         |p: Point| Point::new(xform.a * p.x + xform.b * p.y, xform.c * p.x + xform.d * p.y);
+    let q = |v: f64| (v / GRID).round() as i64;
     let c = xform.apply(center);
     let (u, v) = (linear(local_u), linear(local_v));
     let mxx = u.x * u.x + v.x * v.x;
@@ -329,22 +417,14 @@ fn full_ellipse_key(center: Point, local_u: Point, local_v: Point, xform: Affine
     let disc = delta.hypot(2.0 * mxy);
     let a = ((trace + disc) * 0.5).max(0.0).sqrt();
     let b = ((trace - disc) * 0.5).max(0.0).sqrt();
-    let theta = if (a - b).abs() <= GRID {
-        0.0
+    // `(a - b) * (cos 2θ, sin 2θ)` = `(mxx - myy, 2 mxy) / (a + b)`: smooth, 0/π-free, reflection-symmetric.
+    let scale = a + b;
+    let (c2, s2) = if scale > GRID {
+        (delta / scale, (2.0 * mxy) / scale)
     } else {
-        let mut t = 0.5 * (2.0 * mxy).atan2(delta);
-        if t < 0.0 {
-            t += PI;
-        }
-        if (PI - t).abs() <= 1e-6 { 0.0 } else { t }
+        (0.0, 0.0)
     };
-    OutlineKey::FullEllipse([
-        (c.x / GRID).round() as i64,
-        (c.y / GRID).round() as i64,
-        (a / GRID).round() as i64,
-        (b / GRID).round() as i64,
-        (theta / 1e-6).round() as i64,
-    ])
+    OutlineKey::FullEllipse([q(c.x), q(c.y), q(a), q(b), q(c2), q(s2)])
 }
 
 fn path_key(local_verts: &[(Point, f64)], closed: bool, xform: Affine2d) -> OutlineKey {

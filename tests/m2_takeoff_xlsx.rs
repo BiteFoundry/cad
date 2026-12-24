@@ -563,6 +563,88 @@ fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
         vec![entity(20, "H", h_normal), entity(21, "H", h_ignore)],
     );
     assert_close(layer(&r2, "H").hatch_area, 196.0, 1e-6);
+
+    // Delta B1-2: two half-ellipse arcs in a hatch loop match an identical ELLIPSE without double area.
+    let e_arc = |start_param, end_param| HatchEdge::EllipseArc {
+        center: Point::ZERO,
+        major_axis: Point::new(20.0, 0.0),
+        ratio: 0.5,
+        start_param,
+        end_param,
+        ccw: true,
+    };
+    let split_ellipse_hatch = EntityKind::Hatch {
+        style: HatchStyle::Normal,
+        loops: [hatch_loop(vec![e_arc(0.0, PI), e_arc(PI, 2.0 * PI)])].into(),
+        solid: true,
+        pattern: SmolStr::new("SOLID"),
+        acadrust_area: None,
+    };
+    let full_ellipse = EntityKind::Ellipse {
+        center: Point::ZERO,
+        major_axis: Point::new(20.0, 0.0),
+        ratio: 0.5,
+        start_param: 0.0,
+        end_param: 2.0 * PI,
+    };
+    let r3 = synthetic(
+        vec![],
+        vec![
+            entity(30, "E", split_ellipse_hatch),
+            entity(31, "E", full_ellipse),
+        ],
+    );
+    assert_close(layer(&r3, "E").closed_polyline_area, 0.0, 1e-6);
+    assert_close(layer(&r3, "E").total_area, 200.0 * PI, 1e-2);
+
+    // Delta B1-3: reflection around θ=0 preserves identical dedupe behavior for +0.8e-6 vs -0.8e-6.
+    let tilted = |angle: f64| EntityKind::Ellipse {
+        center: Point::ZERO,
+        major_axis: Point::new(20.0 * angle.cos(), 20.0 * angle.sin()),
+        ratio: 0.5,
+        start_param: 0.0,
+        end_param: 2.0 * PI,
+    };
+    let r_pos = synthetic(
+        vec![],
+        vec![
+            entity(40, "R", tilted(0.0)),
+            entity(41, "R", tilted(0.8e-6)),
+        ],
+    );
+    let r_neg = synthetic(
+        vec![],
+        vec![
+            entity(40, "R", tilted(0.0)),
+            entity(41, "R", tilted(-0.8e-6)),
+        ],
+    );
+    assert_eq!(
+        layer(&r_pos, "R").entity_count,
+        layer(&r_neg, "R").entity_count
+    );
+    assert_close(
+        layer(&r_pos, "R").total_area,
+        layer(&r_neg, "R").total_area,
+        1e-9,
+    );
+
+    // Delta B1-4: a 360° ARC before an identical CIRCLE must not drop the CIRCLE's closed area.
+    let full_arc = EntityKind::Arc {
+        center: Point::ZERO,
+        radius: 10.0,
+        start_rad: 0.0,
+        end_rad: 2.0 * PI,
+    };
+    let same_circle = EntityKind::Circle {
+        center: Point::ZERO,
+        radius: 10.0,
+    };
+    let r4 = synthetic(
+        vec![],
+        vec![entity(50, "C", full_arc), entity(51, "C", same_circle)],
+    );
+    assert_close(layer(&r4, "C").total_area, 100.0 * PI, 1e-6);
 }
 
 #[test]
