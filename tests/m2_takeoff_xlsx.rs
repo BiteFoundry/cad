@@ -3,11 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use bitefoundry_xlsx::{CellCoord, CellValue, SheetGridData, XlsxWorkbook};
+use cad::diff::TextChange;
 use cad::load::load_drawing;
-use cad::model::{BlockDef, CadEntity, Drawing, EntityKind, RawStyle, Unit};
+use cad::model::{
+    BlockDef, CadEntity, Drawing, EntityKind, HatchEdge, HatchLoop, HatchStyle, RawStyle, Unit,
+};
 use cad::spatial::{Affine2d, Point, index_drawing};
 use cad::takeoff::{
-    LayerTakeoffRow, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff,
+    LayerTakeoffRow, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff, write_diff_xlsx,
     write_takeoff_xlsx,
 };
 use smol_str::SmolStr;
@@ -237,6 +240,255 @@ fn nested_minsert_and_empty_block_count_on_inherited_layer() {
     assert_eq!(equip.hatch_area, 0.0);
 }
 
+fn synthetic(blocks: Vec<(&str, Vec<CadEntity>)>, entities: Vec<CadEntity>) -> TakeoffReport {
+    let mut d = Drawing::empty(PathBuf::from("synthetic.dxf"), Unit::Millimeters, true);
+    d.blocks = blocks
+        .into_iter()
+        .map(|(name, entities)| BlockDef {
+            name: SmolStr::new(name),
+            entities,
+            ..BlockDef::default()
+        })
+        .collect();
+    d.entities = entities;
+    index_drawing(&mut d);
+    compute_takeoff(&d, TakeoffOptions::default())
+}
+
+fn insert_at(handle: u64, layer: &str, block_idx: u32, x: f64) -> CadEntity {
+    let mut placed = insert(handle, layer, block_idx, 1, 1);
+    if let EntityKind::Insert { origin, .. } = &mut placed.kind {
+        origin.x = x;
+    }
+    placed
+}
+
+fn poly(verts: &[(f64, f64, f64)], closed: bool) -> EntityKind {
+    EntityKind::Polyline {
+        verts: verts
+            .iter()
+            .map(|&(x, y, b)| (Point::new(x, y), b))
+            .collect(),
+        closed,
+    }
+}
+
+fn line(a: (f64, f64), b: (f64, f64)) -> EntityKind {
+    EntityKind::Line {
+        a: Point::new(a.0, a.1),
+        b: Point::new(b.0, b.1),
+    }
+}
+
+/// 100 x 100 with a half circle bulging out of its right side.
+const D_SHAPE: [(f64, f64, f64); 4] = [
+    (0.0, 0.0, 0.0),
+    (100.0, 0.0, 1.0),
+    (100.0, 100.0, 0.0),
+    (0.0, 100.0, 0.0),
+];
+
+#[test]
+fn stacked_duplicates_count_once() {
+    use std::f64::consts::PI;
+    // The same outline from another corner, and drawn clockwise.
+    let mut rotated = D_SHAPE;
+    rotated.rotate_left(2);
+    let reversed = [
+        (0.0, 100.0, 0.0),
+        (100.0, 100.0, -1.0),
+        (100.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ];
+    let r = synthetic(
+        vec![],
+        vec![
+            entity(1, "A", poly(&D_SHAPE, true)),
+            entity(2, "A", poly(&D_SHAPE, true)),
+            entity(3, "A", poly(&rotated, true)),
+            entity(4, "A", poly(&reversed, true)),
+            entity(5, "B", poly(&D_SHAPE, true)),
+            entity(6, "LINES", line((0.0, 0.0), (30.0, 40.0))),
+            entity(7, "LINES", line((30.0, 40.0), (0.0, 0.0))),
+            entity(8, "LINES", line((0.0, 0.0), (30.0, 40.1))),
+        ],
+    );
+    for name in ["A", "B"] {
+        let row = layer(&r, name);
+        assert_eq!(row.entity_count, 1, "{name}");
+        assert_close(row.total_length, 300.0 + 50.0 * PI, 1e-9);
+        assert_close(row.total_area, 10_000.0 + 1250.0 * PI, 1e-9);
+    }
+    assert_eq!(layer(&r, "LINES").entity_count, 2);
+}
+
+#[test]
+fn stacked_curves_count_once() {
+    let spline = || EntityKind::Spline {
+        degree: 3,
+        closed: false,
+        control_points: Box::default(),
+        weights: None,
+        knots: Box::default(),
+        fit_points: Box::default(),
+        sampled: [(0.0, 0.0), (3.0, 2.0), (7.0, 1.0)]
+            .map(|(x, y)| Point::new(x, y))
+            .into(),
+    };
+    let ellipse = |end_param| EntityKind::Ellipse {
+        center: Point::ZERO,
+        major_axis: Point::new(10.0, 0.0),
+        ratio: 0.5,
+        start_param: 0.0,
+        end_param,
+    };
+    let arc = |end_rad| EntityKind::Arc {
+        center: Point::ZERO,
+        radius: 5.0,
+        start_rad: 0.5,
+        end_rad,
+    };
+    let circle = |radius| EntityKind::Circle {
+        center: Point::ZERO,
+        radius,
+    };
+    let kinds = [
+        spline(),
+        ellipse(std::f64::consts::TAU),
+        ellipse(1.0),
+        arc(1.0),
+        arc(2.0),
+        circle(5.0),
+        circle(6.0),
+    ];
+    let twice = kinds.iter().chain(&kinds).zip(1..);
+    let r = synthetic(
+        vec![],
+        twice.map(|(k, h)| entity(h, "A", k.clone())).collect(),
+    );
+    assert_eq!(layer(&r, "A").entity_count, kinds.len());
+}
+
+#[test]
+fn a_block_placed_twice_counts_twice_unless_stacked() {
+    let block = || vec![("DOOR", vec![entity(10, "0", poly(&D_SHAPE, true))])];
+    let area = |x: f64| {
+        let r = synthetic(
+            block(),
+            vec![insert_at(1, "A", 0, 0.0), insert_at(2, "A", 0, x)],
+        );
+        assert_eq!(r.total_block_instances, 2);
+        r.total_area
+    };
+    let once = synthetic(block(), vec![insert_at(1, "A", 0, 0.0)]).total_area;
+    assert_close(area(500.0), 2.0 * once, 1e-9);
+    assert_close(area(0.0), once, 1e-9);
+}
+
+#[test]
+fn hatch_outlines_on_its_layer_add_length_but_no_area() {
+    use std::f64::consts::PI;
+    let hatch_loop = |edges: Vec<HatchEdge>| HatchLoop {
+        is_external: true,
+        is_outermost: false,
+        polyline: None,
+        edges: edges.into(),
+        closed: true,
+    };
+    let edge = |a: (f64, f64), b: (f64, f64)| HatchEdge::Line {
+        a: Point::new(a.0, a.1),
+        b: Point::new(b.0, b.1),
+    };
+    let arc = |start_rad, end_rad| HatchEdge::Arc {
+        center: Point::new(50.0, 50.0),
+        radius: 10.0,
+        start_rad,
+        end_rad,
+        ccw: true,
+    };
+    // Edges of mixed direction around a square, and a round island split off its axes.
+    let outer = hatch_loop(vec![
+        edge((100.0, 0.0), (100.0, 100.0)),
+        edge((0.0, 100.0), (100.0, 100.0)),
+        edge((0.0, 100.0), (0.0, 0.0)),
+        edge((100.0, 0.0), (0.0, 0.0)),
+    ]);
+    let island = hatch_loop(vec![arc(0.3, 2.0), arc(2.0, 0.3)]);
+    let hatch = EntityKind::Hatch {
+        style: HatchStyle::Normal,
+        loops: [outer, island].into(),
+        solid: true,
+        pattern: SmolStr::new("SOLID"),
+        acadrust_area: None,
+    };
+    let square = |s: f64| {
+        poly(
+            &[(0.0, 0.0, 0.0), (s, 0.0, 0.0), (s, s, 0.0), (0.0, s, 0.0)],
+            true,
+        )
+    };
+    let circle = EntityKind::Circle {
+        center: Point::new(50.0, 50.0),
+        radius: 10.0,
+    };
+    // In a block, so that the outlines are compared in world coordinates.
+    let block = vec![
+        entity(10, "0", square(100.0)),
+        entity(11, "0", hatch),
+        entity(12, "0", circle),
+        entity(13, "OTHER", square(100.0)),
+        entity(14, "0", square(50.0)),
+    ];
+    let r = synthetic(
+        vec![("SLAB", block)],
+        vec![insert_at(1, "A", 0, 0.0), insert_at(2, "A", 0, 1234.5)],
+    );
+    let filled = 10_000.0 - 100.0 * PI;
+    let a = layer(&r, "A");
+    assert_eq!(a.entity_count, 8);
+    assert_close(a.total_length, 2.0 * (400.0 + 20.0 * PI + 200.0), 1e-9);
+    assert_close(a.hatch_area, 2.0 * filled, 1e-6);
+    // Only the square that outlines nothing.
+    assert_close(a.closed_polyline_area, 2.0 * 2500.0, 1e-9);
+    assert_close(layer(&r, "OTHER").total_area, 20_000.0, 1e-9);
+}
+
+#[test]
+fn dimension_and_table_graphics_are_left_out() {
+    let arrow = || entity(20, "DIM", poly(&D_SHAPE, true));
+    let r = synthetic(
+        vec![
+            (
+                "*D1",
+                vec![
+                    entity(21, "DIM", line((0.0, 0.0), (900.0, 0.0))),
+                    insert(22, "DIM", 1, 1, 1),
+                ],
+            ),
+            ("_ArchTick", vec![arrow()]),
+            (
+                "*T1",
+                vec![entity(23, "TABLE", line((0.0, 0.0), (0.0, 700.0)))],
+            ),
+            (
+                "ROOM",
+                vec![
+                    entity(24, "WALL", line((0.0, 0.0), (10.0, 0.0))),
+                    insert(25, "DIM", 0, 1, 1),
+                ],
+            ),
+        ],
+        vec![
+            insert(1, "DIM", 0, 1, 1),
+            insert(2, "TABLE", 2, 1, 1),
+            insert(3, "ROOM", 3, 1, 1),
+        ],
+    );
+    let names: Vec<_> = r.layers.iter().map(|l| l.layer.as_str()).collect();
+    assert_eq!(names, ["WALL"]);
+    assert_eq!((r.total_length, r.total_area), (10.0, 0.0));
+}
+
 #[test]
 fn single_takeoff_xlsx_round_trips() {
     let dir = out_dir("single");
@@ -350,6 +602,57 @@ fn delta_xlsx_round_trips() {
     assert_eq!(layer_total as usize, delta.layers.len() + 2);
     assert_eq!(number(&sheet, layer_total, 10), delta.delta_length);
     assert_eq!(number(&sheet, layer_total, 13), delta.delta_area);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn diff_xlsx_lists_text_changes() {
+    let dir = out_dir("changes");
+    let path = dir.join("diff.xlsx");
+    let (old, new) = (takeoff(PIER), takeoff(PIER));
+    let change = |kind, cluster_id, old: Option<&str>, new: Option<&str>| TextChange {
+        kind: SmolStr::new(kind),
+        cluster_id,
+        layer: SmolStr::new("치수"),
+        old_text: old.map(SmolStr::new),
+        new_text: new.map(SmolStr::new),
+        x: 1600.5,
+        y: -20.0,
+    };
+    let changes = [
+        change("DIM", Some(2), Some("3000"), Some("3200")),
+        change("TXT", None, None, Some("=D13@150")),
+    ];
+    write_diff_xlsx(&new, &diff_takeoff(&old, &new), &changes, &path).unwrap();
+
+    let wb = XlsxWorkbook::open(&path).unwrap();
+    assert_eq!(
+        wb.sheet_names(),
+        [
+            "Summary",
+            "Blocks",
+            "Layers_Length_Area",
+            "Summary_Delta",
+            "Changes"
+        ]
+    );
+    let sheet = wb.read_sheet("Changes").unwrap();
+    let headers: Vec<_> = (1..=7).map(|c| string(&sheet, 1, c)).collect();
+    assert_eq!(
+        headers,
+        ["Cluster", "Kind", "Layer", "Old", "New", "X", "Y"]
+    );
+    assert_eq!(sheet.max_row, 3);
+    let words = |row| [2, 3, 4, 5].map(|col| string(&sheet, row, col));
+    assert_eq!(words(2), ["DIM", "치수", "3000", "3200"]);
+    assert_eq!(
+        [1, 6, 7].map(|c| number(&sheet, 2, c)),
+        [2.0, 1600.5, -20.0]
+    );
+    assert_eq!(string(&sheet, 3, 2), "TXT");
+    assert_eq!(string(&sheet, 3, 5), "=D13@150");
+    let header = wb.cell_style("Changes", CellCoord::new(1, 1).unwrap());
+    assert!(header.unwrap().font.bold);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -239,6 +239,7 @@ fn info_json(drawing: &Drawing, diff: Option<(&Drawing, &DiffReport)>) -> Value 
         info["diff_layers"] = layers.collect();
         info["diff_summary"] = json!(report.summary);
         info["clusters"] = json!(report.clusters);
+        info["text_changes"] = json!(report.text_changes);
     }
     info
 }

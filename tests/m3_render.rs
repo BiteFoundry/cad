@@ -162,6 +162,7 @@ fn diff_report() -> DiffReport {
         by_layer: BTreeMap::from([(SmolStr::new("WALL"), LayerDelta::default())]),
         clusters: Vec::new(),
         items,
+        text_changes: Vec::new(),
     }
 }
 

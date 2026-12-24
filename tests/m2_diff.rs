@@ -143,7 +143,9 @@ fn every_open_fixture_matches_itself() {
         for file in std::fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
             let d = load(path.to_str().unwrap());
-            assert_eq!(counts(&diff(&d, &d))[1..], [0; 4], "{}", path.display());
+            let r = diff(&d, &d);
+            assert_eq!(counts(&r)[1..], [0; 4], "{}", path.display());
+            assert!(r.text_changes.is_empty(), "{}", path.display());
         }
     }
 }
@@ -508,6 +510,129 @@ fn text_edits_are_detected() {
         let r = diff(&old, &with(kind.clone()));
         assert_eq!(counts(&r), expected, "{kind:?}");
     }
+}
+
+// ── Text and dimension changes ──────────────────────────────────────────────
+
+fn text_at(handle: u64, content: &str, x: f64, y: f64) -> CadEntity {
+    let mut kind = text(content, 250.0, 0.0);
+    if let EntityKind::Text { pos, .. } = &mut kind {
+        *pos = pt(x, y);
+    }
+    entity(handle, "T", kind)
+}
+
+/// `(kind, old, new, x, y)`
+type Change<'a> = (&'a str, Option<&'a str>, Option<&'a str>, f64, f64);
+
+fn changes(r: &DiffReport) -> Vec<Change<'_>> {
+    r.text_changes
+        .iter()
+        .map(|c| {
+            (
+                c.kind.as_str(),
+                c.old_text.as_deref(),
+                c.new_text.as_deref(),
+                c.x,
+                c.y,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn edited_text_is_listed_with_both_values() {
+    let old = drawing(vec![
+        text_at(1, "D13@200", 0.0, 0.0),
+        text_at(2, "moved", 0.0, 9000.0),
+        text_at(3, "same", 0.0, 20_000.0),
+    ]);
+    // The same handle, then a new handle nearby.
+    for handle in [1, 50] {
+        let new = drawing(vec![
+            text_at(handle, " D13@150 ", 40.0, 0.0),
+            text_at(2, "moved", 5000.0, 9000.0),
+            text_at(3, "same", 0.0, 20_000.0),
+        ]);
+        let r = diff(&old, &new);
+        assert_eq!(
+            changes(&r),
+            [("TXT", Some("D13@200"), Some("D13@150"), 40.0, 0.0)]
+        );
+        let c = &r.text_changes[0];
+        assert_eq!(c.layer, "T");
+        let cluster = &r.clusters[c.cluster_id.unwrap() - 1];
+        assert!(cluster.min_x <= 40.0 && cluster.max_x >= 40.0);
+    }
+}
+
+#[test]
+fn edited_dimension_pairs_through_its_insert() {
+    // Editing the dimension gives it a new `*D` block and moves the text by half the difference.
+    // `first` is the first handle in the block.
+    let dimension = |name: &str, first: u64, width: f64, value: &str| {
+        let mut d = Drawing::empty(PathBuf::from("dim.dxf"), Unit::Millimeters, false);
+        d.blocks = vec![
+            BlockDef {
+                name: name.into(),
+                entities: vec![
+                    line(first, "DIM", pt(0.0, 0.0), pt(width, 0.0)),
+                    text_at(first + 1, value, width / 2.0, 50.0),
+                    text_at(first + 2, "(TYP)", width / 2.0, -900.0),
+                ],
+                ..BlockDef::default()
+            },
+            BlockDef {
+                name: "ROOM".into(),
+                entities: vec![entity(0x30, "DIM", insert(0, pt(0.0, 0.0), 1.0, 1.0))],
+                ..BlockDef::default()
+            },
+        ];
+        // Once in Model Space and once inside a user block.
+        d.entities = vec![
+            entity(0x20, "DIM", insert(0, pt(0.0, 0.0), 1.0, 1.0)),
+            entity(0x21, "ROOMS", insert(1, pt(0.0, 90_000.0), 1.0, 1.0)),
+        ];
+        index_drawing(&mut d);
+        d
+    };
+    let old = dimension("*D5", 0x100, 3000.0, "3000");
+    let new = dimension("*D9", 0x200, 3200.0, "3200");
+    let edit = |y| ("DIM", Some("3000"), Some("3200"), 1600.0, y);
+    assert_eq!(changes(&diff(&old, &new)), [edit(50.0), edit(90_050.0)]);
+}
+
+#[test]
+fn added_and_removed_texts_have_one_value() {
+    let mut note = text_at(2, "NOTE\n 1", 70_000.0, 0.0);
+    if let EntityKind::Text { is_mtext, .. } = &mut note.kind {
+        *is_mtext = true;
+    }
+    let old = drawing(vec![text_at(1, "A", 0.0, 0.0)]);
+    let r = diff(&old, &drawing(vec![note]));
+    let mut found = changes(&r);
+    found.sort_by(|a, b| a.0.cmp(b.0));
+    assert_eq!(
+        found,
+        [
+            ("MTEXT", None, Some("NOTE 1"), 70_000.0, 0.0),
+            ("TXT", Some("A"), None, 0.0, 0.0),
+        ]
+    );
+}
+
+/// Re-created texts that only moved are no edits, and do not steal the partner of one.
+#[test]
+fn a_moved_text_is_not_paired_with_another() {
+    let old = drawing(vec![text_at(1, "101", 0.0, 0.0)]);
+    let new = drawing(vec![
+        text_at(8, "102", 100.0, 0.0),
+        text_at(9, "101", 300.0, 0.0),
+    ]);
+    assert_eq!(
+        changes(&diff(&old, &new)),
+        [("TXT", None, Some("102"), 100.0, 0.0)]
+    );
 }
 
 // ── Clusters ────────────────────────────────────────────────────────────────

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
-use foldhash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt, HashSet};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
@@ -86,6 +86,23 @@ pub struct DiffSummary {
     pub layer_changed: usize,
 }
 
+/// A text or dimension value that was edited, added, or removed. Moving or restyling a text without
+/// changing its words is only a geometric change. Whitespace in the texts is collapsed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextChange {
+    /// `"DIM"`, `"MTEXT"`, or `"TXT"`.
+    pub kind: SmolStr,
+    /// Cluster whose box contains `(x, y)`.
+    pub cluster_id: Option<usize>,
+    pub layer: SmolStr,
+    /// `None` when the text was added.
+    pub old_text: Option<SmolStr>,
+    /// `None` when the text was removed.
+    pub new_text: Option<SmolStr>,
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiffReport {
     pub old_file: String,
@@ -98,6 +115,8 @@ pub struct DiffReport {
     pub by_layer: BTreeMap<SmolStr, LayerDelta>,
     pub clusters: Vec<DiffCluster>,
     pub items: Vec<DiffItem>,
+    /// Sorted by cluster (texts outside every cluster last), layer, y, and x.
+    pub text_changes: Vec<TextChange>,
 }
 
 impl LayerDelta {
@@ -176,6 +195,7 @@ pub fn diff_drawings(old: &Drawing, new: &Drawing, opts: DiffOptions) -> DiffRep
     by_layer.values().for_each(|d| total.merge(d));
 
     let margin = (tol * 20.0).max(world_bbox.map_or(0.0, Aabb::max_side) * 0.01);
+    let clusters = cluster_changes(&items, margin);
     DiffReport {
         old_file: old.source_path.display().to_string(),
         new_file: new.source_path.display().to_string(),
@@ -190,7 +210,8 @@ pub fn diff_drawings(old: &Drawing, new: &Drawing, opts: DiffOptions) -> DiffRep
             layer_changed: total.layer_changed,
         },
         by_layer,
-        clusters: cluster_changes(&items, margin),
+        text_changes: extract_text_changes(old, new, &items, &clusters, tol),
+        clusters,
         items,
     }
 }
@@ -409,6 +430,173 @@ fn cluster_changes(items: &[DiffItem], margin: f64) -> Vec<DiffCluster> {
         .collect()
 }
 
+// ── Text and dimension changes ──────────────────────────────────────────────
+
+/// Handles of the `INSERT`s, at any depth, of blocks whose name starts with one of `prefixes`.
+pub(crate) fn insert_handles(drawing: &Drawing, prefixes: &[&str]) -> HashSet<u64> {
+    let nested = drawing.blocks.iter().flat_map(|b| &b.entities);
+    nested
+        .chain(&drawing.entities)
+        .filter(|e| match e.kind {
+            EntityKind::Insert { block_idx, .. } => {
+                let block = drawing.blocks.get(block_idx as usize);
+                block.is_some_and(|b| prefixes.iter().any(|p| b.name.starts_with(p)))
+            }
+            _ => false,
+        })
+        .map(|e| e.handle)
+        .collect()
+}
+
+struct TextLeaf<'a> {
+    leaf: &'a DiffLeaf,
+    kind: &'static str,
+    content: SmolStr,
+    pos: Point,
+    height: f64,
+}
+
+impl<'a> TextLeaf<'a> {
+    /// `None` for other entities. `dimensions` are the `*D` inserts of the leaf's drawing.
+    fn new(leaf: &'a DiffLeaf, dimensions: &HashSet<u64>) -> Option<Self> {
+        let EntityKind::Text {
+            pos,
+            height,
+            content,
+            is_mtext,
+            ..
+        } = &leaf.kind
+        else {
+            return None;
+        };
+        let mut path = leaf.key.instance_path.iter();
+        Some(Self {
+            leaf,
+            kind: if path.any(|(insert, ..)| dimensions.contains(insert)) {
+                "DIM"
+            } else if *is_mtext {
+                "MTEXT"
+            } else {
+                "TXT"
+            },
+            content: content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into(),
+            pos: leaf.xform.apply(*pos),
+            height: height * leaf.xform.det().abs().sqrt(),
+        })
+    }
+}
+
+fn extract_text_changes(
+    old: &Drawing,
+    new: &Drawing,
+    items: &[DiffItem],
+    clusters: &[DiffCluster],
+    tol: f64,
+) -> Vec<TextChange> {
+    let [old_dims, new_dims] = [old, new].map(|d| insert_handles(d, &["*D"]));
+    let change = |at: &TextLeaf, old: Option<&TextLeaf>, new: Option<&TextLeaf>| {
+        let Point { x, y } = at.pos;
+        let holds =
+            |c: &&DiffCluster| (c.min_x..=c.max_x).contains(&x) && (c.min_y..=c.max_y).contains(&y);
+        TextChange {
+            kind: SmolStr::new_static(at.kind),
+            cluster_id: clusters.iter().find(holds).map(|c| c.id),
+            layer: at.leaf.style.layer.clone(),
+            old_text: old.map(|t| t.content.clone()),
+            new_text: new.map(|t| t.content.clone()),
+            x,
+            y,
+        }
+    };
+
+    let mut changes = Vec::new();
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    for item in items {
+        let old = || TextLeaf::new(item.old.as_ref()?, &old_dims);
+        let new = || TextLeaf::new(item.new.as_ref()?, &new_dims);
+        match item.status {
+            DiffStatus::Modified => {
+                if let (Some(o), Some(n)) = (old(), new())
+                    && o.content != n.content
+                {
+                    changes.push(change(&n, Some(&o), Some(&n)));
+                }
+            }
+            DiffStatus::Removed => removed.extend(old()),
+            DiffStatus::Added => added.extend(new()),
+            DiffStatus::Unchanged | DiffStatus::LayerChanged => {}
+        }
+    }
+
+    // An edited dimension gets a new `*D` block, so its text has a new handle and place, but the
+    // path through the `DIMENSION` stays. Texts without such a path pair up by proximity.
+    let mut by_path: HashMap<&[(u64, u16, u16)], Vec<usize>> = HashMap::new();
+    for (j, n) in added.iter().enumerate() {
+        by_path
+            .entry(&n.leaf.key.instance_path)
+            .or_default()
+            .push(j);
+    }
+    let boxes: Vec<Aabb> = added.iter().map(|n| Aabb::from_point(n.pos)).collect();
+    let bvh = FlatBvh::build(&boxes);
+    let mut old_done = vec![false; removed.len()];
+    let mut new_done = vec![false; added.len()];
+    for same_path in [true, false] {
+        // Equal contents go first: that text only moved, and must not pass for an edit of another.
+        let mut pairs: Vec<(bool, f64, usize, usize)> = Vec::new();
+        for (i, o) in removed.iter().enumerate().filter(|&(i, _)| !old_done[i]) {
+            let path = o.leaf.key.instance_path.as_slice();
+            let mut candidates: Vec<usize> = Vec::new();
+            if !same_path {
+                let reach = (tol * 20.0).max(o.height.max(1.0) * 2.5);
+                let view = Aabb::from_point(o.pos).expand(reach);
+                bvh.query(view, 0.0, &mut |j| candidates.push(j as usize));
+                candidates.retain(|&j| {
+                    let n = &added[j];
+                    n.leaf.style.layer == o.leaf.style.layer && o.pos.dist(n.pos) <= reach
+                });
+            } else if !path.is_empty() {
+                candidates.extend(by_path.get(path).into_iter().flatten());
+            }
+            pairs.extend(candidates.into_iter().filter(|&j| !new_done[j]).map(|j| {
+                let n = &added[j];
+                (o.content != n.content, o.pos.dist(n.pos), i, j)
+            }));
+        }
+        pairs.sort_unstable_by(|a, b| {
+            (a.0.cmp(&b.0))
+                .then(a.1.total_cmp(&b.1))
+                .then((a.2, a.3).cmp(&(b.2, b.3)))
+        });
+        for (is_edit, _, i, j) in pairs {
+            if old_done[i] || new_done[j] {
+                continue;
+            }
+            (old_done[i], new_done[j]) = (true, true);
+            if is_edit {
+                changes.push(change(&added[j], Some(&removed[i]), Some(&added[j])));
+            }
+        }
+    }
+    let gone = removed.iter().zip(old_done).filter(|(_, done)| !done);
+    changes.extend(gone.map(|(o, _)| change(o, Some(o), None)));
+    let fresh = added.iter().zip(new_done).filter(|(_, done)| !done);
+    changes.extend(fresh.map(|(n, _)| change(n, None, Some(n))));
+
+    changes.sort_by(|a, b| {
+        let cluster = |c: &TextChange| c.cluster_id.unwrap_or(usize::MAX);
+        (cluster(a).cmp(&cluster(b)))
+            .then_with(|| a.layer.cmp(&b.layer))
+            .then(a.y.total_cmp(&b.y))
+            .then(a.x.total_cmp(&b.x))
+    });
+    changes
+}
+
 // ── Canonical world-space shapes ────────────────────────────────────────────
 
 /// Chords per bulge segment or elliptical hatch edge without an exact bulge form. The count is
@@ -615,15 +803,15 @@ impl Conic {
 
 /// Vertices with the bulge of the segment that follows each.
 #[derive(Debug, PartialEq)]
-struct Path {
-    verts: Vec<(Point, f64)>,
-    closed: bool,
+pub(crate) struct Path {
+    pub(crate) verts: Vec<(Point, f64)>,
+    pub(crate) closed: bool,
     /// Bulges were replaced by chords because the transform made them elliptical.
     chorded: bool,
 }
 
 impl Path {
-    fn new(verts: &[(Point, f64)], closed: bool, xform: Affine2d) -> Self {
+    pub(crate) fn new(verts: &[(Point, f64)], closed: bool, xform: Affine2d) -> Self {
         let keeps_circles = || geom::transform_arc(Point::ZERO, 1.0, 0.0, 1.0, xform).is_some();
         let chorded = verts.iter().any(|v| v.1 != 0.0) && !keeps_circles();
         Self {
@@ -736,7 +924,7 @@ fn chord_bulges(verts: &[(Point, f64)], closed: bool, xform: Affine2d) -> Vec<(P
 
 /// Local boundary of a hatch loop as an implicitly closed path. Edges stored against the running
 /// direction are reversed, as in `geom`.
-fn hatch_boundary(loop_: &HatchLoop, joint: f64, xform: Affine2d) -> Vec<(Point, f64)> {
+pub(crate) fn hatch_boundary(loop_: &HatchLoop, joint: f64, xform: Affine2d) -> Vec<(Point, f64)> {
     if let Some(verts) = &loop_.polyline {
         return verts.to_vec();
     }
@@ -779,7 +967,7 @@ fn is_joint(verts: &[(Point, f64)], p: Point, joint: f64, xform: Affine2d) -> bo
 }
 
 /// A hatch edge as an open path from its start to its end point.
-fn edge_path(edge: &HatchEdge) -> Vec<(Point, f64)> {
+pub(crate) fn edge_path(edge: &HatchEdge) -> Vec<(Point, f64)> {
     match edge {
         HatchEdge::Line { a, b } => vec![(*a, 0.0), (*b, 0.0)],
         HatchEdge::Arc {

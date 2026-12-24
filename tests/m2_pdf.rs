@@ -373,6 +373,7 @@ fn diff_report() -> DiffReport {
             layer_changed: 0,
         }],
         items,
+        text_changes: Vec::new(),
     }
 }
 

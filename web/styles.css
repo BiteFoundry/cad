@@ -90,6 +90,19 @@ td, th { padding: 3px 0; text-align: left; font-weight: 400; vertical-align: top
 th { color: var(--muted); padding-right: 10px; white-space: nowrap; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
 summary { cursor: pointer; padding: 4px 0; }
+th.num { text-align: right; padding-right: 0; }
+#takeoff td.num { padding-left: 8px; white-space: nowrap; }
+#takeoff .layer-row { cursor: pointer; }
+#takeoff .layer-row:hover { background: var(--raised); }
+#takeoff .layer-row button { padding: 0; border: 0; background: none; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+
+#changes { margin-bottom: 14px; }
+#change-count { color: var(--muted); font-weight: 400; }
+#change-list { list-style: none; margin: 0; padding: 0; max-height: 40vh; overflow-y: auto; }
+#change-list button { width: 100%; margin-bottom: 4px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+#change-list .kind { margin-right: 6px; padding: 0 4px; border: 1px solid var(--muted); border-radius: 3px; font-size: 10px; }
+#change-list .layer { color: var(--muted); font-size: 11px; }
+#change-list .value { display: block; }
 
 #stage { position: relative; overflow: hidden; touch-action: none; user-select: none; cursor: default; }
 #stage[data-tool="pan"] { cursor: grab; }

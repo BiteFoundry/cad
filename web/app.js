@@ -4,6 +4,7 @@ const TOKEN = document.querySelector('meta[name="cad-token"]').content;
 /** Must match OVERSCAN in src/serve.rs. */
 const OVERSCAN = 1.3;
 const SETTLE_MS = 120;
+const FLY_MS = 300;
 const CLICK_SLOP_PX = 4;
 const PICK_TOL_PX = 6;
 /** Capital height per em and descender depth in text heights, as in src/render.rs. */
@@ -26,6 +27,8 @@ const overlay = $("overlay");
 
 let info;
 let layers = [];
+/** The only layer shown and the visibility to go back to, after a click on its takeoff row. */
+let isolated = null;
 let mode = "normal";
 let tool = "select";
 /** World point at the stage center and CSS pixels per drawing unit. */
@@ -119,6 +122,7 @@ const toWorld = ([sx, sy]) => [
 ];
 
 function fitTo(box, margin = 1.08) {
+  flight += 1;
   const { min_x, min_y, max_x, max_y } = box ?? { min_x: 0, min_y: 0, max_x: 1, max_y: 1 };
   cam.x = (min_x + max_x) / 2;
   cam.y = (min_y + max_y) / 2;
@@ -128,7 +132,36 @@ function fitTo(box, margin = 1.08) {
   cameraChanged();
 }
 
+let flight = 0;
+/** Fit `box` with a short animation, which the next camera move by hand ends. */
+function flyTo(box) {
+  const from = { ...cam };
+  fitTo(box);
+  const to = { ...cam };
+  Object.assign(cam, from);
+  const id = ++flight;
+  const started = performance.now();
+  const step = (now) => {
+    if (id !== flight) return;
+    const t = Math.min(Math.max(now - started, 0) / FLY_MS, 1);
+    if (t === 1) {
+      Object.assign(cam, to);
+      cameraChanged();
+      return;
+    }
+    cam.scale = from.scale * (to.scale / from.scale) ** t;
+    // Tied to the scale, so that the target moves straight to the center.
+    const done = to.scale === from.scale ? t : (1 / cam.scale - 1 / from.scale) / (1 / to.scale - 1 / from.scale);
+    cam.x = from.x + (to.x - from.x) * done;
+    cam.y = from.y + (to.y - from.y) * done;
+    requestPaint();
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
 function zoomAt([sx, sy], factor) {
+  flight += 1;
   const [x, y] = toWorld([sx, sy]);
   cam.scale = Math.min(Math.max(cam.scale * factor, fitScale * 1e-2), fitScale * 1e6);
   cam.x = x - (sx - stage.clientWidth / 2) / cam.scale;
@@ -410,6 +443,7 @@ stage.addEventListener("pointermove", (e) => {
 });
 
 function pan(dx, dy) {
+  flight += 1;
   cam.x -= dx / cam.scale;
   cam.y += dy / cam.scale;
   cameraChanged();
@@ -723,6 +757,7 @@ function renderLayers() {
     const box = el("input", { type: "checkbox", checked: layer.on });
     box.addEventListener("change", () => {
       layer.on = box.checked;
+      setIsolated(null);
       visibilityChanged();
     });
     const dot = el("span", { className: "dot" });
@@ -736,26 +771,65 @@ function renderLayers() {
 
 function setAllLayers(on) {
   for (const layer of layers) layer.on = on;
+  setIsolated(null);
+  renderLayers();
+  visibilityChanged();
+}
+
+function setIsolated(next) {
+  isolated = next;
+  for (const button of document.querySelectorAll("#takeoff .layer-row button")) {
+    button.setAttribute("aria-pressed", button.textContent === isolated?.name);
+  }
+}
+
+/** Show only the layer `name`, or go back to the earlier visibility when it already is alone. */
+function toggleIsolation(name) {
+  const saved = isolated?.saved ?? new Map(layers.map((l) => [l.name, l.on]));
+  const restore = isolated?.name === name;
+  for (const layer of layers) layer.on = restore ? saved.get(layer.name) : layer.name === name;
+  setIsolated(restore ? null : { name, saved });
   renderLayers();
   visibilityChanged();
 }
 
 function renderTakeoff() {
-  const { total_length, total_area, total_block_instances, blocks } = info.takeoff;
+  const { layers: quantities, blocks } = info.takeoff;
   const toM = info.unit_to_m;
-  const row = (b) => el("tr", {}, el("td", { textContent: b.block_name }), el("td", { className: "num", textContent: num(b.count) }));
+  const number = (value, digits) => el("td", { className: "num", textContent: num(value, digits) });
+  const head = el("tr", {}, el("th", { textContent: "레이어" }),
+    el("th", { className: "num", textContent: "연장 (m)" }), el("th", { className: "num", textContent: "면적 (㎡)" }));
+  const layerRow = (l) => el("tr", {
+    className: "layer-row", title: "이 레이어만 보기 / 되돌리기", onclick: () => toggleIsolation(l.layer),
+  }, el("td", {}, el("button", { textContent: l.layer })),
+  number(l.total_length * toM, 2), number(l.total_area * toM * toM, 2));
+  const blockRow = (b) => el("tr", {}, el("td", { textContent: b.block_name }), number(b.count));
   $("takeoff").replaceChildren(
-    rows([
-      ["총 연장", `${num(total_length * toM)} m`],
-      ["총 면적", `${num(total_area * toM * toM)} ㎡`],
-      ["블록", `${num(total_block_instances)}개`],
-    ]),
-    el("details", { hidden: !blocks.length }, el("summary", { textContent: "블록별 개수" }), el("table", {}, ...blocks.map(row))),
+    el("table", {}, head, ...quantities.map(layerRow)),
+    el("details", { hidden: !blocks.length }, el("summary", { textContent: "블록별 개수" }), el("table", {}, ...blocks.map(blockRow))),
   );
+  setIsolated(null);
+}
+
+function renderChanges() {
+  const { text_changes: changes, world_bbox: world } = info;
+  const extent = Math.max(world.max_x - world.min_x, world.max_y - world.min_y);
+  // At least 250 mm to each side.
+  const half = Math.max(extent * 0.035, 0.25 / info.unit_to_m);
+  const value = ({ old_text, new_text }) =>
+    old_text === null ? `+${new_text}` : new_text === null ? `-${old_text}` : `${old_text} → ${new_text}`;
+  const item = (c) => el("li", {}, el("button", {
+    onclick: () => flyTo({ min_x: c.x - half, min_y: c.y - half, max_x: c.x + half, max_y: c.y + half }),
+  }, el("span", { className: "kind", textContent: c.kind }), el("span", { className: "layer", textContent: c.layer }),
+  el("span", { className: "value", textContent: value(c) })));
+  $("change-count").textContent = `${num(changes.length)}건`;
+  $("change-list").replaceChildren(...changes.map(item));
+  $("changes").hidden = false;
 }
 
 function setupDiff() {
   mode = "diff";
+  if (info.text_changes.length) renderChanges();
   $("diff-group").hidden = false;
   const counts = ["added", "removed", "modified", "layer_changed"].map((status) =>
     el("span", { className: status, textContent: `${DIFF_LABELS[status]} ${num(info.diff_summary[status])}` }));
@@ -763,6 +837,7 @@ function setupDiff() {
   $("diff-toggle").addEventListener("click", () => {
     mode = mode === "diff" ? "normal" : "diff";
     $("diff-toggle").setAttribute("aria-pressed", mode === "diff");
+    $("changes").hidden = mode !== "diff" || !info.text_changes.length;
     visibilityChanged();
   });
   const total = info.clusters.length;

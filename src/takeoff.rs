@@ -4,6 +4,7 @@
 //! Implemented by M2 Worker 4 (`M2-Takeoff-Xlsx`).
 
 use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -11,12 +12,14 @@ use bitefoundry_xlsx::{
     AxisEdit, BorderEdge, BorderLineStyle, CalcDiff, CellCoord, CellRange, EditOptions, EditValue,
     PaneEdit, PatchField, SheetEdit, StyleColor, StylePatch, XlsxEdit, XlsxWorkbook,
 };
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+use crate::diff::{self, TextChange};
 use crate::geom;
-use crate::model::{Drawing, EntityKind, Unit};
-use crate::spatial::{walk_all_inserts, walk_all_leaves};
+use crate::model::{Drawing, EntityKind, HatchEdge, Unit};
+use crate::spatial::{Affine2d, Point, walk_all_inserts, walk_all_leaves};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TakeoffOptions {
@@ -88,6 +91,9 @@ pub struct TakeoffDiff {
 }
 
 /// Compute quantity takeoff for an indexed [`Drawing`].
+///
+/// Dimension and table graphics are left out. Geometry drawn twice in one place on a layer counts
+/// once, and the outline of a hatch on its own layer adds its length but not its area again.
 pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport {
     let out_unit = opts.out_unit.unwrap_or(drawing.unit);
     let lin_scale = drawing.unit.scale_to(out_unit);
@@ -108,10 +114,36 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
         })
         .collect();
 
-    let mut by_layer: BTreeMap<SmolStr, LayerTakeoffRow> = BTreeMap::new();
+    let annotations = diff::insert_handles(drawing, &["*D", "*T"]);
+    let joint = Unit::Millimeters.scale_to(drawing.unit);
+    let mut hatched: HashMap<SmolStr, HashSet<OutlineKey>> = HashMap::new();
+    let mut leaves = Vec::new();
     walk_all_leaves(drawing, &mut |leaf| {
+        let mut path = leaf.key.instance_path.iter();
+        if path.any(|(insert, ..)| annotations.contains(insert)) {
+            return;
+        }
         let kind = &leaf.entity.kind;
-        let area = geom::entity_closed_area(kind, leaf.xform) * area_scale;
+        let keys = outline_keys(kind, leaf.xform, joint);
+        if matches!(kind, EntityKind::Hatch { .. }) {
+            let layer = hatched.entry(leaf.style.layer.clone()).or_default();
+            layer.extend(keys.iter().cloned());
+        }
+        leaves.push((leaf, keys));
+    });
+
+    let mut by_layer: BTreeMap<SmolStr, LayerTakeoffRow> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for (leaf, keys) in leaves {
+        let kind = &leaf.entity.kind;
+        let is_hatch = matches!(kind, EntityKind::Hatch { .. });
+        let fills_again = !is_hatch
+            && (hatched.get(&leaf.style.layer))
+                .is_some_and(|outlines| keys.iter().any(|k| outlines.contains(k)));
+        // Texts have no outline.
+        if !keys.is_empty() && !seen.insert((leaf.style.layer.clone(), is_hatch, keys)) {
+            continue;
+        }
         let row = by_layer
             .entry(leaf.style.layer)
             .or_insert_with_key(|layer| LayerTakeoffRow {
@@ -124,12 +156,13 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
             });
         row.entity_count += 1;
         row.total_length += geom::entity_length(kind, leaf.xform) * lin_scale;
-        if matches!(kind, EntityKind::Hatch { .. }) {
+        let area = geom::entity_closed_area(kind, leaf.xform) * area_scale;
+        if is_hatch {
             row.hatch_area += area;
-        } else {
+        } else if !fills_again {
             row.closed_polyline_area += area;
         }
-    });
+    }
     let mut layers: Vec<LayerTakeoffRow> = by_layer.into_values().collect();
     for row in &mut layers {
         row.total_area = row.closed_polyline_area + row.hatch_area;
@@ -146,6 +179,131 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
         blocks,
         layers,
     }
+}
+
+/// Grid of [`OutlineKey`] in drawing units.
+const GRID: f64 = 1e-6;
+
+/// World outline on the [`GRID`]: whether it is closed, then `[x, y, bulge]` per vertex. The same
+/// curve has the same key whatever its direction, start vertex, or entity type.
+type OutlineKey = (bool, Vec<[i64; 3]>);
+
+/// One key per hatch loop, sorted, or the single key of a curve. Empty for `Text`.
+fn outline_keys(kind: &EntityKind, xform: Affine2d, joint: f64) -> Vec<OutlineKey> {
+    let key = |verts: &[(Point, f64)], closed| outline_key(diff::Path::new(verts, closed, xform));
+    match kind {
+        EntityKind::Line { a, b } => vec![key(&[(*a, 0.0), (*b, 0.0)], false)],
+        EntityKind::Polyline { verts, closed } => vec![key(verts, *closed)],
+        EntityKind::Spline {
+            sampled, closed, ..
+        } => {
+            let verts: Vec<_> = sampled.iter().map(|&p| (p, 0.0)).collect();
+            vec![key(&verts, *closed)]
+        }
+        EntityKind::Circle { center, radius } => {
+            let edge = HatchEdge::Arc {
+                center: *center,
+                radius: *radius,
+                start_rad: 0.0,
+                end_rad: TAU,
+                ccw: true,
+            };
+            vec![key(&diff::edge_path(&edge), true)]
+        }
+        EntityKind::Arc {
+            center,
+            radius,
+            start_rad,
+            end_rad,
+        } => {
+            let edge = HatchEdge::Arc {
+                center: *center,
+                radius: *radius,
+                start_rad: *start_rad,
+                end_rad: *end_rad,
+                ccw: true,
+            };
+            vec![key(&diff::edge_path(&edge), false)]
+        }
+        EntityKind::Ellipse {
+            center,
+            major_axis,
+            ratio,
+            start_param,
+            end_param,
+        } => {
+            let verts = diff::edge_path(&HatchEdge::EllipseArc {
+                center: *center,
+                major_axis: *major_axis,
+                ratio: *ratio,
+                start_param: *start_param,
+                end_param: *end_param,
+                ccw: true,
+            });
+            let is_full = verts[0].0.dist(verts[verts.len() - 1].0) <= GRID;
+            vec![key(&verts, is_full)]
+        }
+        EntityKind::Hatch { loops, .. } => {
+            let mut keys: Vec<_> = loops
+                .iter()
+                .map(|l| key(&diff::hatch_boundary(l, joint, xform), true))
+                .collect();
+            keys.sort_unstable();
+            keys
+        }
+        EntityKind::Text { .. } | EntityKind::Insert { .. } => Vec::new(),
+    }
+}
+
+fn outline_key(path: diff::Path) -> OutlineKey {
+    let (mut verts, closed) = (path.verts, path.closed);
+    if closed {
+        // Some closed curves end at their start point again.
+        while verts.len() > 1 && verts[0].0.dist(verts[verts.len() - 1].0) <= GRID {
+            verts.pop();
+        }
+        if let Some((c, r)) = full_circle(&verts) {
+            // A circle may be split into arcs anywhere.
+            verts = vec![
+                (Point::new(c.x + r, c.y), 1.0),
+                (Point::new(c.x - r, c.y), 1.0),
+            ];
+        }
+    } else if let Some(last) = verts.last_mut() {
+        last.1 = 0.0;
+    }
+    let starts = if closed { verts.len() } else { 1 };
+    let least_ring = |verts: &[(Point, f64)]| {
+        let ring: Vec<_> = verts
+            .iter()
+            .map(|&(p, bulge)| [p.x, p.y, bulge].map(|v| (v / GRID).round() as i64))
+            .collect();
+        let twice = [ring.as_slice(), &ring].concat();
+        let rotations = (0..starts).map(|i| &twice[i..i + ring.len()]);
+        rotations.min().unwrap_or_default().to_vec()
+    };
+    let reversed = geom::reverse_polyline(&verts, closed);
+    (closed, least_ring(&verts).min(least_ring(&reversed)))
+}
+
+/// Center and radius when the arcs of a closed path make up one circle.
+fn full_circle(verts: &[(Point, f64)]) -> Option<(Point, f64)> {
+    let mut circle: Option<(Point, f64)> = None;
+    let mut sweep = 0.0;
+    for (i, &(a, bulge)) in verts.iter().enumerate() {
+        if bulge == 0.0 {
+            return None;
+        }
+        let b = verts[(i + 1) % verts.len()].0;
+        let (dx, dy, k) = (b.x - a.x, b.y - a.y, (1.0 - bulge * bulge) / (4.0 * bulge));
+        let center = Point::new(a.x + dx / 2.0 - dy * k, a.y + dy / 2.0 + dx * k);
+        let (c, _) = *circle.get_or_insert((center, a.dist(center)));
+        if c.dist(center) > GRID {
+            return None;
+        }
+        sweep += 4.0 * bulge.atan();
+    }
+    circle.filter(|_| (sweep.abs() - 2.0 * PI).abs() < 1e-6)
 }
 
 /// Compute quantity delta between two takeoff reports (converting `old` to `new.out_unit` if needed).
@@ -212,6 +370,7 @@ const SUMMARY_ID: u32 = 1;
 const BLOCKS_ID: u32 = 2;
 const LAYERS_ID: u32 = 3;
 const DELTA_ID: u32 = 4;
+const CHANGES_ID: u32 = 5;
 
 const COUNT_FMT: &str = "#,##0";
 const QUANTITY_FMT: &str = "#,##0.000";
@@ -556,12 +715,60 @@ fn delta_tables(delta: &TakeoffDiff) -> [Table; 2] {
     [blocks, layers]
 }
 
+fn changes_table(changes: &[TextChange]) -> Table {
+    let row = |c: &TextChange| {
+        vec![
+            c.cluster_id.map_or_else(|| text(""), int),
+            text(&c.kind),
+            text(&c.layer),
+            text(c.old_text.as_deref().unwrap_or_default()),
+            text(c.new_text.as_deref().unwrap_or_default()),
+            EditValue::Number(c.x),
+            EditValue::Number(c.y),
+        ]
+    };
+    Table {
+        sheet_id: CHANGES_ID,
+        first_col: 1,
+        cols: vec![
+            number_col("Cluster", COUNT_FMT),
+            name_col("Kind"),
+            name_col("Layer"),
+            name_col("Old"),
+            name_col("New"),
+            number_col("X", QUANTITY_FMT),
+            number_col("Y", QUANTITY_FMT),
+        ],
+        rows: changes.iter().map(row).collect(),
+        has_total: false,
+    }
+}
+
 /// Write a styled `.xlsx` workbook via `bitefoundry-xlsx v0.20.3` 3-phase batching.
 /// Produces 3 sheets (`Summary`, `Blocks`, `Layers_Length_Area`) or 4 sheets (`Summary_Delta`)
 /// when `delta` is `Some`. An existing `dst` is replaced only if it is a readable workbook.
 pub fn write_takeoff_xlsx(
     report: &TakeoffReport,
     delta: Option<&TakeoffDiff>,
+    dst: &Path,
+) -> Result<()> {
+    write_workbook(report, delta, None, dst)
+}
+
+/// [`write_takeoff_xlsx`] with `delta`, plus a `Changes` sheet listing text and dimension `changes`.
+pub fn write_diff_xlsx(
+    report: &TakeoffReport,
+    delta: &TakeoffDiff,
+    changes: &[TextChange],
+    dst: &Path,
+) -> Result<()> {
+    write_workbook(report, Some(delta), Some(changes), dst)
+}
+
+fn write_workbook(
+    report: &TakeoffReport,
+    delta: Option<&TakeoffDiff>,
+    changes: Option<&[TextChange]>,
     dst: &Path,
 ) -> Result<()> {
     if dst.exists() {
@@ -592,6 +799,10 @@ pub fn write_takeoff_xlsx(
     if let Some(delta) = delta {
         tables.extend(delta_tables(delta));
         structure.push(add_sheet("Summary_Delta", DELTA_ID));
+    }
+    if let Some(changes) = changes {
+        tables.push(changes_table(changes));
+        structure.push(add_sheet("Changes", CHANGES_ID));
     }
 
     let mut styling = Vec::new();

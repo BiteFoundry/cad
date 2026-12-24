@@ -324,6 +324,12 @@ fn diff_mode_reports_clusters_and_picks_changes() {
     let (old, new) = (dir.join("old.dxf"), dir.join("new.dxf"));
     write_lines_dxf(&old, &[("WALL", 0.0), ("DIMS", 40.0)]);
     write_lines_dxf(&new, &[("WALL", 0.0), ("WALL", 9000.0)]);
+    for (path, value) in [(&old, "D13@200"), (&new, "D13@150")] {
+        let text = format!("0\nTEXT\n5\nF0\n8\nDIMS\n10\n5.0\n20\n9000.0\n40\n2.5\n1\n{value}\n");
+        let dxf = fs::read_to_string(path).unwrap();
+        let end = dxf.rfind("0\nENDSEC").unwrap();
+        fs::write(path, format!("{}{text}{}", &dxf[..end], &dxf[end..])).unwrap();
+    }
     let server = Server::start(&new, Some(&old));
 
     let info = server.get("/api/info").json();
@@ -335,7 +341,13 @@ fn diff_mode_reports_clusters_and_picks_changes() {
     let clusters = info["clusters"].as_array().unwrap();
     assert_eq!(clusters.len(), 2);
     assert!(clusters.iter().all(|c| c["min_x"].is_number()));
-    assert_eq!(info["world_bbox"]["max_y"], 9000.0);
+    let change = &info["text_changes"][0];
+    assert_eq!(info["text_changes"].as_array().unwrap().len(), 1);
+    assert_eq!(change["kind"], "TXT");
+    assert_eq!(change["old_text"], "D13@200");
+    assert_eq!(change["new_text"], "D13@150");
+    assert_eq!((&change["x"], &change["y"]), (&json!(5.0), &json!(9000.0)));
+    assert!(change["cluster_id"].is_number());
 
     let pick = |y: u32, query: &str| {
         let path = format!("/api/pick?x=50&y={y}&tol=0.5{query}");
