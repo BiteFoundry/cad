@@ -1,0 +1,77 @@
+{
+  "version": "2.0",
+  "buildingLevels": {
+    "dwgLayers": [
+      "GROS$"
+    ],
+    "levels": [
+      {
+        "filename": "Ground.dwg",
+        "levelName": "level 1",
+        "ordinal": 0
+      },
+      {
+        "filename": "Level_2.dwg",
+        "levelName": "level 2",
+        "ordinal": 1
+      }
+    ]
+  },
+  "georeference": {
+    "lat": 47.63529901,
+    "lon": -122.13355885,
+    "angle": 0
+  },
+  "featureClasses": [
+    {
+      "featureClassName": "room",
+      "dwgLayers": [
+        "RM$"
+      ],
+      "featureClassProperties": [
+        {
+          "featureClassPropertyName": "name",
+          "dwgLayers": [
+            "A-IDEN-NUMR-EXST"
+          ]
+        },
+        {
+          "featureClassPropertyName": "roomType",
+          "dwgLayers": [
+            "A-IDEN-NAME-EXST"
+          ]
+        }
+      ]
+    },
+    {
+      "featureClassName": "wall",
+      "dwgLayers": [
+        "A-WALL-EXST",
+        "A-WALL-CORE-EXST",
+        "A-GLAZ-SILL-EXST",
+        "A-GLAZ-SHEL-SILL-EXST",
+        "A-GLAZ-SHEL-EXST",
+        "A-GLAZ-EXST"
+      ]
+    },
+    {
+      "featureClassName": "workspace",
+      "dwgLayers": [
+        "A-BOMA"
+      ]
+    },
+    {
+      "featureClassName": "workspaceFurniture",
+      "dwgLayers": [
+        "A-FURN-SYTM-EXST"
+      ]
+    },
+    {
+      "featureClassName": "buildingFurniture",
+      "dwgLayers": [
+        "A-FURN-FREE-EXST"
+      ]
+    }
+  ],
+  "facilityName": "Contoso Building"
+}

@@ -1,0 +1,10 @@
+/target
+/fixtures/synth
+*.cad-markup.lock
+*.pdf
+*.xlsx
+*.docx
+*.png
+*.svg
+/web/node_modules
+/web/dist

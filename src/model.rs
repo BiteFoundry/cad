@@ -1,0 +1,377 @@
+//! Core `f64` model-space CAD IR shared across loader, geometry, spatial index,
+//! diff, takeoff, rendering, export, and MCP.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
+
+use crate::spatial::{Aabb, Affine2d, FlatBvh, Point};
+
+/// Linear drawing unit (`$INSUNITS`). Defaults to `Millimeters` when `$INSUNITS == 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unit {
+    Millimeters,
+    Centimeters,
+    Meters,
+    Inches,
+    Feet,
+}
+
+impl Unit {
+    /// Map AutoCAD `$INSUNITS` integer to a supported [`Unit`].
+    pub fn from_insunits(code: i16) -> Option<Self> {
+        match code {
+            1 => Some(Self::Inches),
+            2 => Some(Self::Feet),
+            4 => Some(Self::Millimeters),
+            5 => Some(Self::Centimeters),
+            6 => Some(Self::Meters),
+            _ => None,
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeters" => Some(Self::Millimeters),
+            "cm" | "centimeters" => Some(Self::Centimeters),
+            "m" | "meters" => Some(Self::Meters),
+            "in" | "inch" | "inches" => Some(Self::Inches),
+            "ft" | "foot" | "feet" => Some(Self::Feet),
+            _ => None,
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Millimeters => "mm",
+            Self::Centimeters => "cm",
+            Self::Meters => "m",
+            Self::Inches => "in",
+            Self::Feet => "ft",
+        }
+    }
+
+    /// Meters per 1 drawing unit.
+    pub const fn to_meters(self) -> f64 {
+        match self {
+            Self::Millimeters => 0.001,
+            Self::Centimeters => 0.01,
+            Self::Meters => 1.0,
+            Self::Inches => 0.0254,
+            Self::Feet => 0.3048,
+        }
+    }
+
+    /// Linear scale factor converting a value from `self` into `target`.
+    pub fn scale_to(self, target: Self) -> f64 {
+        self.to_meters() / target.to_meters()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const WHITE: Self = Self::rgb(255, 255, 255);
+    pub const BLACK: Self = Self::rgb(0, 0, 0);
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ColorSpec {
+    #[default]
+    ByLayer,
+    ByBlock,
+    Fixed(Rgba),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LineWeightSpec {
+    #[default]
+    ByLayer,
+    ByBlock,
+    Default,
+    Mm(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ResolvedLineType {
+    #[default]
+    Solid = 0,
+    Dashed = 1,
+    DashDot = 2,
+    Center = 3,
+    Hidden = 4,
+    Dot = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LineTypeSpec {
+    #[default]
+    ByLayer,
+    ByBlock,
+    Resolved(ResolvedLineType),
+}
+
+/// Raw style attributes on an entity before `Layer 0` / `ByBlock` inheritance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawStyle {
+    pub layer: SmolStr,
+    pub color: ColorSpec,
+    pub lineweight: LineWeightSpec,
+    pub linetype: LineTypeSpec,
+}
+
+impl Default for RawStyle {
+    fn default() -> Self {
+        Self {
+            layer: SmolStr::new_static("0"),
+            color: ColorSpec::ByLayer,
+            lineweight: LineWeightSpec::ByLayer,
+            linetype: LineTypeSpec::ByLayer,
+        }
+    }
+}
+
+/// Final resolved style shared by Diff, Takeoff, Render, and Pick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveStyle {
+    pub layer: SmolStr,
+    pub rgba: Rgba,
+    pub lineweight_mm: f32,
+    pub linetype: ResolvedLineType,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerDef {
+    pub name: SmolStr,
+    pub color: Rgba,
+    pub lineweight_mm: f32,
+    pub linetype: ResolvedLineType,
+    pub on: bool,
+    pub frozen: bool,
+}
+
+impl LayerDef {
+    pub fn is_visible(&self) -> bool {
+        self.on && !self.frozen
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextAlign {
+    /// 0=Left, 1=Center, 2=Right
+    pub h_align: u8,
+    /// 0=Baseline, 1=Bottom, 2=Middle, 3=Top
+    pub v_align: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HatchStyle {
+    #[default]
+    Normal,
+    Outer,
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HatchEdge {
+    Line {
+        a: Point,
+        b: Point,
+    },
+    Arc {
+        center: Point,
+        radius: f64,
+        start_rad: f64,
+        end_rad: f64,
+        ccw: bool,
+    },
+    EllipseArc {
+        center: Point,
+        major_axis: Point,
+        ratio: f64,
+        start_param: f64,
+        end_param: f64,
+        ccw: bool,
+    },
+    Spline {
+        points: Box<[Point]>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HatchLoop {
+    pub is_external: bool,
+    pub is_outermost: bool,
+    /// Polyline boundary (`(vertex, bulge)`), when the DXF/DWG loop is polyline-type.
+    pub polyline: Option<Box<[(Point, f64)]>>,
+    /// Edge boundary list when the loop is edge-type.
+    pub edges: Box<[HatchEdge]>,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntityKind {
+    Line {
+        a: Point,
+        b: Point,
+    },
+    Polyline {
+        verts: Box<[(Point, f64)]>,
+        closed: bool,
+    },
+    Circle {
+        center: Point,
+        radius: f64,
+    },
+    /// CCW circular arc with normalized `[0, 2pi)` start and sweep end (`end_rad >= start_rad`).
+    Arc {
+        center: Point,
+        radius: f64,
+        start_rad: f64,
+        end_rad: f64,
+    },
+    Ellipse {
+        center: Point,
+        major_axis: Point,
+        ratio: f64,
+        start_param: f64,
+        end_param: f64,
+    },
+    Spline {
+        degree: u16,
+        closed: bool,
+        control_points: Box<[Point]>,
+        weights: Option<Box<[f64]>>,
+        knots: Box<[f64]>,
+        fit_points: Box<[Point]>,
+        sampled: Box<[Point]>,
+    },
+    Hatch {
+        style: HatchStyle,
+        loops: Box<[HatchLoop]>,
+        solid: bool,
+        pattern: SmolStr,
+        acadrust_area: Option<f64>,
+    },
+    Text {
+        pos: Point,
+        height: f64,
+        rotation: f64,
+        align: TextAlign,
+        content: SmolStr,
+        is_mtext: bool,
+    },
+    Insert {
+        block_idx: u32,
+        origin: Point,
+        sx: f64,
+        sy: f64,
+        rotation: f64,
+        ocs: Affine2d,
+        cols: u16,
+        rows: u16,
+        col_spacing: f64,
+        row_spacing: f64,
+    },
+}
+
+impl EntityKind {
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Line { .. } => "LINE",
+            Self::Polyline { .. } => "POLYLINE",
+            Self::Circle { .. } => "CIRCLE",
+            Self::Arc { .. } => "ARC",
+            Self::Ellipse { .. } => "ELLIPSE",
+            Self::Spline { .. } => "SPLINE",
+            Self::Hatch { .. } => "HATCH",
+            Self::Text { is_mtext: true, .. } => "MTEXT",
+            Self::Text {
+                is_mtext: false, ..
+            } => "TEXT",
+            Self::Insert { .. } => "INSERT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CadEntity {
+    pub handle: u64,
+    pub style: RawStyle,
+    pub kind: EntityKind,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BlockDef {
+    pub name: SmolStr,
+    pub base_point: Point,
+    pub entities: Vec<CadEntity>,
+    pub entity_bboxes: Vec<Aabb>,
+    pub local_bbox: Option<Aabb>,
+    pub bvh: FlatBvh,
+}
+
+#[derive(Debug, Clone)]
+pub struct Drawing {
+    pub source_path: PathBuf,
+    pub version: SmolStr,
+    pub code_page: SmolStr,
+    pub unit: Unit,
+    pub unit_assumed: bool,
+    pub layers: BTreeMap<SmolStr, LayerDef>,
+    pub blocks: Vec<BlockDef>,
+    pub block_index: BTreeMap<SmolStr, u32>,
+    pub entities: Vec<CadEntity>,
+    pub entity_bboxes: Vec<Aabb>,
+    pub world_bbox: Option<Aabb>,
+    pub bvh: FlatBvh,
+    pub skipped_types: BTreeMap<SmolStr, usize>,
+    pub skipped_cycles: Vec<SmolStr>,
+}
+
+impl Drawing {
+    pub fn empty(source_path: PathBuf, unit: Unit, unit_assumed: bool) -> Self {
+        Self {
+            source_path,
+            version: SmolStr::new_static("UNKNOWN"),
+            code_page: SmolStr::new_static("UTF-8"),
+            unit,
+            unit_assumed,
+            layers: BTreeMap::new(),
+            blocks: Vec::new(),
+            block_index: BTreeMap::new(),
+            entities: Vec::new(),
+            entity_bboxes: Vec::new(),
+            world_bbox: None,
+            bvh: FlatBvh::default(),
+            skipped_types: BTreeMap::new(),
+            skipped_cycles: Vec::new(),
+        }
+    }
+}
+
+/// Unique hierarchical path key for a visited leaf placement (disambiguates block handles).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LeafKey {
+    /// Stack of `(insert_handle, col, row)` from root Model Space to the leaf's parent block.
+    pub instance_path: Vec<(u64, u16, u16)>,
+    pub handle: u64,
+}
