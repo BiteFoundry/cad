@@ -1,5 +1,16 @@
 //! Compact 2D spatial primitives (`Point`, `Aabb`, `Affine2d`) and 28-byte `FlatBvh`
-//! adapted from `BiteFoundry/sililand` (`sililand-phys`) for CAD geometry.
+//! adapted from `BiteFoundry/sililand` (`sililand-phys`) for CAD geometry,
+//! plus bottom-up block indexing, effective styles, and lazy `INSERT`/`MINSERT` traversal.
+
+use std::ops::Range;
+
+use smol_str::SmolStr;
+
+use crate::geom;
+use crate::model::{
+    BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, LayerDef, LeafKey,
+    LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba,
+};
 
 /// 2D point in model-space `f64` coordinates (`+Y` up).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -30,6 +41,14 @@ pub struct Aabb {
 }
 
 impl Aabb {
+    /// Contains nothing, intersects nothing, and is the identity of [`Aabb::union`].
+    pub const EMPTY: Self = Self::new(
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+
     pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
         Self {
             min_x,
@@ -49,6 +68,19 @@ impl Aabb {
         Some(iter.fold(Self::from_point(first), |acc, p| {
             acc.union(Self::from_point(p))
         }))
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.min_x > self.max_x || self.min_y > self.max_y
+    }
+
+    pub fn expand(self, by: f64) -> Self {
+        Self::new(
+            self.min_x - by,
+            self.min_y - by,
+            self.max_x + by,
+            self.max_y + by,
+        )
     }
 
     pub fn width(self) -> f64 {
@@ -132,9 +164,18 @@ impl Affine2d {
         }
     }
 
+    pub fn det(self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+
+    /// Largest factor by which the linear part can grow a box side, at any rotation.
+    pub fn max_abs_row_sum(self) -> f64 {
+        (self.a.abs() + self.b.abs()).max(self.c.abs() + self.d.abs())
+    }
+
     /// Inverse transform, or `None` for degenerate (zero-area) scales.
     pub fn inverse(self) -> Option<Self> {
-        let det = self.a * self.d - self.b * self.c;
+        let det = self.det();
         if !det.is_finite() || det.abs() < 1e-18 {
             return None;
         }
@@ -349,76 +390,443 @@ impl FlatBvh {
     }
 }
 
+/// `INSERT`/`MINSERT` placement: `world(p) = frame([col*dc, row*dr] + S * (p - base))` with
+/// `frame = parent * ocs * translate(origin) * R(rotation)`.
+struct InsertGrid {
+    block_idx: u32,
+    /// `S * (p - base)`: block coordinates to the array cell at `(0, 0)`.
+    scale: Affine2d,
+    /// Pre-rotation array coordinates to the parent's (or world) coordinates.
+    frame: Affine2d,
+    cols: u16,
+    rows: u16,
+    col_spacing: f64,
+    row_spacing: f64,
+}
+
+impl InsertGrid {
+    /// `None` for leaf entities.
+    fn new(kind: &EntityKind, blocks: &[BlockDef], parent: Affine2d) -> Option<Self> {
+        let EntityKind::Insert {
+            block_idx,
+            origin,
+            sx,
+            sy,
+            rotation,
+            ocs,
+            cols,
+            rows,
+            col_spacing,
+            row_spacing,
+        } = *kind
+        else {
+            return None;
+        };
+        let base = blocks[block_idx as usize].base_point;
+        Some(Self {
+            block_idx,
+            scale: Affine2d::from_insert(Point::ZERO, base, sx, sy, 0.0),
+            frame: Affine2d::from_insert(origin, Point::ZERO, 1.0, 1.0, rotation)
+                .then(ocs)
+                .then(parent),
+            cols,
+            rows,
+            col_spacing,
+            row_spacing,
+        })
+    }
+
+    fn cell_xform(&self, col: u16, row: u16) -> Affine2d {
+        let mut cell = self.scale;
+        cell.tx += f64::from(col) * self.col_spacing;
+        cell.ty += f64::from(row) * self.row_spacing;
+        cell.then(self.frame)
+    }
+
+    /// Bounds of the whole array: cell offsets are linear, so the corner cells span it.
+    fn bbox(&self, block_bbox: Aabb) -> Aabb {
+        let (c, r) = (self.cols.max(1) - 1, self.rows.max(1) - 1);
+        [(c, 0), (0, r), (c, r)].into_iter().fold(
+            self.cell_xform(0, 0).apply_aabb(block_bbox),
+            |acc, (c, r)| acc.union(self.cell_xform(c, r).apply_aabb(block_bbox)),
+        )
+    }
+
+    /// Column and row ranges whose cells can intersect the world `view` (all without one).
+    fn visible_cells(&self, block_bbox: Aabb, view: Option<Aabb>) -> (Range<u16>, Range<u16>) {
+        let Some(v) = view.and_then(|v| view_in(self.frame, v)) else {
+            return (0..self.cols, 0..self.rows);
+        };
+        let b = self.scale.apply_aabb(block_bbox);
+        (
+            visible_steps(
+                b.min_x,
+                b.max_x,
+                self.col_spacing,
+                self.cols,
+                v.min_x,
+                v.max_x,
+            ),
+            visible_steps(
+                b.min_y,
+                b.max_y,
+                self.row_spacing,
+                self.rows,
+                v.min_y,
+                v.max_y,
+            ),
+        )
+    }
+}
+
+/// Steps `k < count` for which `[lo, hi] + k * step` meets `[view_lo, view_hi]`.
+fn visible_steps(
+    lo: f64,
+    hi: f64,
+    step: f64,
+    count: u16,
+    view_lo: f64,
+    view_hi: f64,
+) -> Range<u16> {
+    if step == 0.0 {
+        let visible = lo <= view_hi && hi >= view_lo;
+        return 0..if visible { count } else { 0 };
+    }
+    let (t0, t1) = ((view_lo - hi) / step, (view_hi - lo) / step);
+    // Float-to-integer casts saturate, which clamps to the array.
+    let first = t0.min(t1).ceil().max(0.0) as u16;
+    let end = (t0.max(t1).floor() + 1.0).max(0.0) as u16;
+    first..end.min(count)
+}
+
+/// World `view` in the source coordinates of `xform`, padded by its rounding error.
+/// `None` when `xform` is degenerate and cannot be used for culling.
+fn view_in(xform: Affine2d, view: Aabb) -> Option<Aabb> {
+    let inv = xform.inverse()?;
+    let magnitude = [
+        view.min_x, view.min_y, view.max_x, view.max_y, xform.tx, xform.ty,
+    ]
+    .into_iter()
+    .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    let pad = 1e-14 * magnitude * inv.max_abs_row_sum();
+    Some(inv.apply_aabb(view).expand(pad))
+}
+
 /// Build bottom-up block bounding boxes, per-block `FlatBvh`, Model Space `FlatBvh`,
 /// and circular-block cycle diagnostics (`drawing.skipped_cycles`).
 ///
-/// Implemented by M1 Worker 1 (`M1-Geom-Spatial`).
-pub fn index_drawing(drawing: &mut crate::model::Drawing) {
-    let _ = drawing;
+/// Entities without geometry (empty polylines, cyclic or empty `INSERT`s) get [`Aabb::EMPTY`].
+pub fn index_drawing(drawing: &mut Drawing) {
+    let mut indexer = BlockIndexer {
+        indexed: vec![false; drawing.blocks.len()],
+        blocks: std::mem::take(&mut drawing.blocks),
+        ancestors: Vec::new(),
+        cycles: Vec::new(),
+    };
+    for idx in 0..indexer.blocks.len() {
+        if !indexer.indexed[idx] {
+            indexer.index_block(idx as u32);
+        }
+    }
+    drawing.blocks = indexer.blocks;
+    drawing.skipped_cycles = indexer.cycles;
+    drawing.entity_bboxes = drawing
+        .entities
+        .iter()
+        .map(|e| {
+            match InsertGrid::new(&e.kind, &drawing.blocks, Affine2d::IDENTITY) {
+                Some(grid) => drawing.blocks[grid.block_idx as usize]
+                    .local_bbox
+                    .map(|b| grid.bbox(b)),
+                None => geom::entity_local_bbox(e),
+            }
+            .unwrap_or(Aabb::EMPTY)
+        })
+        .collect();
+    drawing.world_bbox = union_all(&drawing.entity_bboxes);
+    drawing.bvh = FlatBvh::build(&drawing.entity_bboxes);
+}
+
+fn union_all(boxes: &[Aabb]) -> Option<Aabb> {
+    boxes
+        .iter()
+        .copied()
+        .filter(|b| !b.is_empty())
+        .reduce(Aabb::union)
+}
+
+struct BlockIndexer {
+    blocks: Vec<BlockDef>,
+    /// Blocks outside any cycle whose bounds are final and reusable everywhere.
+    indexed: Vec<bool>,
+    /// Blocks being expanded, outermost first.
+    ancestors: Vec<u32>,
+    cycles: Vec<SmolStr>,
+}
+
+impl BlockIndexer {
+    /// Index a block after its children. Returns its bounds and the shallowest ancestor depth at
+    /// which a cycle was cut (`usize::MAX` if none).
+    ///
+    /// What a cyclic block contains depends on the ancestors it is reached through, so its
+    /// bounds are recomputed per reference and stored only for the outermost expansion, which
+    /// covers all others.
+    fn index_block(&mut self, idx: u32) -> (Option<Aabb>, usize) {
+        let depth = self.ancestors.len();
+        self.ancestors.push(idx);
+        let mut cut_at = usize::MAX;
+        let mut bboxes = Vec::with_capacity(self.blocks[idx as usize].entities.len());
+        for i in 0..self.blocks[idx as usize].entities.len() {
+            let entity = &self.blocks[idx as usize].entities[i];
+            let bbox = match InsertGrid::new(&entity.kind, &self.blocks, Affine2d::IDENTITY) {
+                Some(grid) => {
+                    let (child_bbox, child_cut_at) = self.child_bbox(grid.block_idx);
+                    cut_at = cut_at.min(child_cut_at);
+                    child_bbox.map(|b| grid.bbox(b))
+                }
+                None => geom::entity_local_bbox(entity),
+            };
+            bboxes.push(bbox.unwrap_or(Aabb::EMPTY));
+        }
+        self.ancestors.pop();
+        let local_bbox = union_all(&bboxes);
+        let is_cyclic = cut_at <= depth;
+        if !is_cyclic || depth == 0 {
+            let block = &mut self.blocks[idx as usize];
+            block.local_bbox = local_bbox;
+            block.bvh = FlatBvh::build(&bboxes);
+            block.entity_bboxes = bboxes;
+            self.indexed[idx as usize] = !is_cyclic;
+        }
+        (local_bbox, cut_at)
+    }
+
+    fn child_bbox(&mut self, idx: u32) -> (Option<Aabb>, usize) {
+        let block = &self.blocks[idx as usize];
+        if let Some(depth) = self.ancestors.iter().position(|&a| a == idx) {
+            if !self.cycles.contains(&block.name) {
+                self.cycles.push(block.name.clone());
+            }
+            (None, depth)
+        } else if self.indexed[idx as usize] {
+            (block.local_bbox, usize::MAX)
+        } else {
+            self.index_block(idx)
+        }
+    }
 }
 
 /// Resolve `RawStyle` against `drawing.layers` and an optional parent `INSERT` [`EffectiveStyle`].
-///
-/// Implemented by M1 Worker 1 (`M1-Geom-Spatial`).
 pub fn resolve_effective_style(
-    drawing: &crate::model::Drawing,
-    raw: &crate::model::RawStyle,
-    parent: Option<&crate::model::EffectiveStyle>,
-) -> crate::model::EffectiveStyle {
-    let _ = (drawing, parent);
-    crate::model::EffectiveStyle {
-        layer: raw.layer.clone(),
-        rgba: crate::model::Rgba::WHITE,
-        lineweight_mm: 0.18,
-        linetype: crate::model::ResolvedLineType::Solid,
-        visible: true,
+    drawing: &Drawing,
+    raw: &RawStyle,
+    parent: Option<&EffectiveStyle>,
+) -> EffectiveStyle {
+    const DEFAULT_LINEWEIGHT_MM: f32 = 0.18;
+    let layer = match parent {
+        Some(p) if raw.layer == "0" => &p.layer,
+        _ => &raw.layer,
+    };
+    let def = drawing.layers.get(layer);
+    EffectiveStyle {
+        layer: layer.clone(),
+        rgba: match raw.color {
+            ColorSpec::Fixed(rgba) => rgba,
+            ColorSpec::ByLayer => def.map_or(Rgba::WHITE, |l| l.color),
+            ColorSpec::ByBlock => parent.map_or(Rgba::WHITE, |p| p.rgba),
+        },
+        lineweight_mm: match raw.lineweight {
+            LineWeightSpec::Mm(mm) => mm,
+            LineWeightSpec::Default => DEFAULT_LINEWEIGHT_MM,
+            LineWeightSpec::ByLayer => def.map_or(DEFAULT_LINEWEIGHT_MM, |l| l.lineweight_mm),
+            LineWeightSpec::ByBlock => parent.map_or(DEFAULT_LINEWEIGHT_MM, |p| p.lineweight_mm),
+        },
+        linetype: match raw.linetype {
+            LineTypeSpec::Resolved(linetype) => linetype,
+            LineTypeSpec::ByLayer => def.map_or(ResolvedLineType::Solid, |l| l.linetype),
+            LineTypeSpec::ByBlock => parent.map_or(ResolvedLineType::Solid, |p| p.linetype),
+        },
+        visible: def.is_none_or(LayerDef::is_visible) && parent.is_none_or(|p| p.visible),
     }
 }
 
 /// One visited leaf entity during hierarchical viewport or full-drawing traversal.
 #[derive(Debug, Clone)]
 pub struct VisitedLeaf<'a> {
-    pub entity: &'a crate::model::CadEntity,
-    pub key: crate::model::LeafKey,
+    pub entity: &'a CadEntity,
+    pub key: LeafKey,
     pub xform: Affine2d,
-    pub style: crate::model::EffectiveStyle,
+    pub style: EffectiveStyle,
     pub world_bbox: Aabb,
 }
 
-/// Traverse all Model Space and nested `INSERT`/`MINSERT` leaf entities intersecting `view`
-/// (with `min_extent` LOD for screen rendering; pass `0.0` for lossless traversal).
-///
-/// Implemented by M1 Worker 1 (`M1-Geom-Spatial`).
+struct Walker<'a, 'f, F> {
+    drawing: &'a Drawing,
+    /// World viewport; `None` visits everything.
+    view: Option<Aabb>,
+    min_extent: f64,
+    ancestors: Vec<u32>,
+    path: Vec<(u64, u16, u16)>,
+    on_leaf: &'f mut F,
+}
+
+impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
+    fn walk_model_space(&mut self) {
+        let d = self.drawing;
+        self.walk(
+            &d.entities,
+            &d.entity_bboxes,
+            &d.bvh,
+            Affine2d::IDENTITY,
+            None,
+        );
+    }
+
+    fn is_culled(&self, world_bbox: Aabb) -> bool {
+        self.view
+            .is_some_and(|v| !world_bbox.intersects(v) || world_bbox.max_side() < self.min_extent)
+    }
+
+    /// Visit one entity list placed by `xform`, in drawing order.
+    fn walk(
+        &mut self,
+        entities: &'a [CadEntity],
+        bboxes: &'a [Aabb],
+        bvh: &'a FlatBvh,
+        xform: Affine2d,
+        parent: Option<&EffectiveStyle>,
+    ) {
+        let mut hits: Vec<u32> = Vec::new();
+        match self.view.and_then(|v| view_in(xform, v)) {
+            Some(local_view) => {
+                let local_extent = self.min_extent / xform.max_abs_row_sum();
+                bvh.query(local_view, local_extent, &mut |i| hits.push(i));
+                hits.sort_unstable();
+            }
+            None => hits.extend(0..entities.len() as u32),
+        }
+        for i in hits {
+            let (entity, bbox) = (&entities[i as usize], bboxes[i as usize]);
+            if bbox.is_empty() || self.is_culled(xform.apply_aabb(bbox)) {
+                continue;
+            }
+            if let Some(grid) = InsertGrid::new(&entity.kind, &self.drawing.blocks, xform) {
+                self.walk_insert(entity, &grid, parent);
+                continue;
+            }
+            // A mapped box is exact only while its sides stay axis-aligned.
+            let axis_aligned =
+                (xform.b == 0.0 && xform.c == 0.0) || (xform.a == 0.0 && xform.d == 0.0);
+            let world_bbox = if axis_aligned {
+                xform.apply_aabb(bbox)
+            } else {
+                geom::entity_bbox(&entity.kind, xform).unwrap_or(Aabb::EMPTY)
+            };
+            if self.is_culled(world_bbox) {
+                continue;
+            }
+            (self.on_leaf)(VisitedLeaf {
+                entity,
+                key: LeafKey {
+                    instance_path: self.path.clone(),
+                    handle: entity.handle,
+                },
+                xform,
+                style: resolve_effective_style(self.drawing, &entity.style, parent),
+                world_bbox,
+            });
+        }
+    }
+
+    fn walk_insert(
+        &mut self,
+        insert: &CadEntity,
+        grid: &InsertGrid,
+        parent: Option<&EffectiveStyle>,
+    ) {
+        let block = &self.drawing.blocks[grid.block_idx as usize];
+        let Some(block_bbox) = block.local_bbox else {
+            return;
+        };
+        // Every cell has the same size, so one too small for the viewport rules out the array.
+        let cell_side = grid.cell_xform(0, 0).apply_aabb(block_bbox).max_side();
+        if self.ancestors.contains(&grid.block_idx) || cell_side < self.min_extent {
+            return;
+        }
+        let style = resolve_effective_style(self.drawing, &insert.style, parent);
+        let (cols, rows) = grid.visible_cells(block_bbox, self.view);
+        self.ancestors.push(grid.block_idx);
+        for row in rows {
+            for col in cols.clone() {
+                self.path.push((insert.handle, col, row));
+                self.walk(
+                    &block.entities,
+                    &block.entity_bboxes,
+                    &block.bvh,
+                    grid.cell_xform(col, row),
+                    Some(&style),
+                );
+                self.path.pop();
+            }
+        }
+        self.ancestors.pop();
+    }
+}
+
+/// Traverse all Model Space and nested `INSERT`/`MINSERT` leaf entities intersecting the finite `view`
+/// (with `min_extent` LOD for screen rendering; pass `0.0` for lossless traversal), in drawing order.
+/// Requires [`index_drawing`]. Leaves on hidden layers are visited with `style.visible == false`.
 pub fn walk_viewport<'a>(
-    drawing: &'a crate::model::Drawing,
+    drawing: &'a Drawing,
     view: Aabb,
     min_extent: f64,
     on_leaf: &mut impl FnMut(VisitedLeaf<'a>),
 ) {
-    let _ = (drawing, view, min_extent, on_leaf);
+    Walker {
+        drawing,
+        view: Some(view),
+        min_extent,
+        ancestors: Vec::new(),
+        path: Vec::new(),
+        on_leaf,
+    }
+    .walk_model_space();
 }
 
-/// Traverse every leaf entity in the drawing losslessly (`min_extent = 0.0`, no viewport culling).
-///
-/// Implemented by M1 Worker 1 (`M1-Geom-Spatial`).
-pub fn walk_all_leaves<'a>(
-    drawing: &'a crate::model::Drawing,
-    on_leaf: &mut impl FnMut(VisitedLeaf<'a>),
-) {
-    let _ = (drawing, on_leaf);
+/// Traverse every leaf entity in the drawing losslessly (`min_extent = 0.0`, no viewport culling),
+/// in drawing order. Requires [`index_drawing`].
+pub fn walk_all_leaves<'a>(drawing: &'a Drawing, on_leaf: &mut impl FnMut(VisitedLeaf<'a>)) {
+    Walker {
+        drawing,
+        view: None,
+        min_extent: 0.0,
+        ancestors: Vec::new(),
+        path: Vec::new(),
+        on_leaf,
+    }
+    .walk_model_space();
 }
 
-/// Find the nearest leaf entity within `tol` world units of `query` matching `layer_filter`.
-///
-/// Implemented by M1 Worker 1 (`M1-Geom-Spatial`).
+/// Find the nearest visible leaf entity within `tol` world units of `query` matching `layer_filter`.
+/// Equally near leaves resolve to the one drawn last (on top).
 pub fn pick_nearest<'a>(
-    drawing: &'a crate::model::Drawing,
+    drawing: &'a Drawing,
     query: Point,
     tol: f64,
     layer_filter: Option<&dyn Fn(&str) -> bool>,
 ) -> Option<(VisitedLeaf<'a>, f64)> {
-    let _ = (drawing, query, tol, layer_filter);
-    None
+    let mut best: Option<(VisitedLeaf<'a>, f64)> = None;
+    let view = Aabb::from_point(query).expand(tol);
+    walk_viewport(drawing, view, 0.0, &mut |leaf| {
+        if !leaf.style.visible || layer_filter.is_some_and(|accept| !accept(&leaf.style.layer)) {
+            return;
+        }
+        let dist = geom::point_to_entity_distance(query, &leaf.entity.kind, leaf.xform);
+        if dist <= best.as_ref().map_or(tol, |(_, d)| *d) {
+            best = Some((leaf, dist));
+        }
+    });
+    best
 }
 
 #[cfg(test)]
