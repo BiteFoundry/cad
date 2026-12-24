@@ -550,6 +550,7 @@ async function pickAt(tab, [x, y]) {
   if (seq !== tab.pickSeq) return;
   tab.picked = hit;
   tab.selectedId = null;
+  if (hit && inspectorMode === "closed") inspectorMode = "auto";
   if (tab.id !== activeTabId) return;
   renderInspector();
   requestPaint();
@@ -577,10 +578,14 @@ function setTool(next) {
 function renderTools() {
   const tab = cur();
   const tool = tab?.tool ?? "select";
+  const inDefect = DEFECT_TOOLS.includes(tool);
   stage.dataset.tool = tool;
+  $("tools").hidden = !tab;
+  $("defect-bar").hidden = !tab || !inDefect;
+  $("defect-toggle").setAttribute("aria-pressed", inDefect);
+  $("defect-toggle").disabled = !canEditMarkup(tab);
   $("finish").hidden = !draft.length;
   $("finish").disabled = !canEditMarkup(tab);
-  $("kind").hidden = !DEFECT_TOOLS.includes(tool);
   $("kind").disabled = !canEditMarkup(tab);
   if (tab) $("kind").value = tab.defectKind;
   for (const button of $("tools").querySelectorAll("[data-tool]")) {
@@ -603,6 +608,11 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.target.closest("input, select, textarea")) return;
+  if (e.key === "[") {
+    e.preventDefault();
+    toggleSidebar();
+    return;
+  }
   if (e.key === "/") {
     e.preventDefault();
     openPalette();
@@ -655,6 +665,7 @@ function selectDefect(id) {
   tab.pickSeq += 1;
   tab.selectedId = id;
   tab.picked = null;
+  if (id && inspectorMode === "closed") inspectorMode = "auto";
   renderInspector();
   requestPaint();
 }
@@ -666,7 +677,11 @@ function edited(tab, defect) {
 }
 
 function updateSaveButton(tab) {
-  if (tab.id === activeTabId) $("save").disabled = !canEditMarkup(tab) || !unsaved(tab);
+  if (tab.id === activeTabId) {
+    const dirty = unsaved(tab);
+    $("save").hidden = !dirty;
+    $("save").disabled = !canEditMarkup(tab) || !dirty;
+  }
   $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab));
 }
 
@@ -836,6 +851,7 @@ function renderInspector() {
   const hint = (textContent) => el("p", { className: "hint", textContent });
   if (!tab) {
     $("inspector").replaceChildren(el("h2", { textContent: "속성" }), hint("도면을 열면 도형 속성과 결함 기록을 여기에서 봅니다."));
+    syncInspectorVisibility();
     return;
   }
   const defect = canEditMarkup(tab) ? selectedDefect(tab) : undefined;
@@ -844,6 +860,7 @@ function renderInspector() {
     content.push(hint("이 도면 옆의 결함 기록은 이름이 같은 다른 도면의 것이라, 이 탭에서는 결함을 기록하지 않습니다."), hint(tab.markupBlocked));
   }
   $("inspector").replaceChildren(...content);
+  syncInspectorVisibility();
 }
 
 function defectList(tab) {
@@ -1144,6 +1161,7 @@ const closingTabs = new Set();
 /** Bring a tab of the workspace to the front, reading its drawing the first time. */
 async function openTab(id) {
   if (closingTabs.has(id)) return;
+  let fresh = false;
   if (!tabsMap.has(id)) {
     const info = await apiJson(`/api/info?tab=${encodeURIComponent(id)}`);
     if (closingTabs.has(id) || !workspace.tabs.some((tab) => tab.id === id)) return;
@@ -1151,15 +1169,16 @@ async function openTab(id) {
     if (!tabsMap.has(id)) {
       const tab = createTabState(id, info);
       tabsMap.set(id, tab);
+      fresh = true;
       run(() => loadMarkup(tab));
     }
   }
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
-  if (id !== activeTabId) activateTab(id);
+  if (id !== activeTabId) activateTab(id, fresh);
 }
 
 /** Put the tab `id`, or no tab, in front. What the last one left on the stage goes first. */
-function activateTab(id) {
+function activateTab(id, fitInitial = false) {
   request?.abort();
   clearTimeout(settleTimer);
   flight += 1;
@@ -1196,6 +1215,10 @@ function activateTab(id) {
   renderActiveTab();
   const tab = cur();
   if (!tab) return;
+  if (fitInitial) {
+    Object.assign(tab.cam, fitCam(tab.info.world_bbox));
+    tab.fitScale = tab.cam.scale;
+  }
   requestPaint();
   refresh(tab);
 }
@@ -1204,15 +1227,15 @@ function activateTab(id) {
 function renderActiveTab() {
   const tab = cur();
   const info = tab?.info;
+  const blank = !tab && !workspace.folder;
+  document.body.classList.toggle("is-blank", blank);
   document.title = info?.file ?? "cad";
-  $("file-name").textContent = info?.file ?? "";
-  $("file-meta").textContent = info ? [
-    info.old_file && `← ${info.old_file}`,
-    `${info.unit}${info.unit_assumed ? " (가정)" : ""}`,
-  ].filter(Boolean).join(" · ") : "";
+  $("file-meta").textContent = info ? `${info.unit}${info.unit_assumed ? " (가정)" : ""}` : "";
   $("empty-state").hidden = Boolean(tab);
   $("conflict").hidden = !(tab?.conflict ?? false);
-  $("save").disabled = !canEditMarkup(tab) || !unsaved(tab);
+  const dirty = Boolean(tab && unsaved(tab));
+  $("save").hidden = !dirty;
+  $("save").disabled = !canEditMarkup(tab) || !dirty;
   $("coords").textContent = "";
   renderTabs();
   renderTools();
@@ -1245,6 +1268,7 @@ function applyWorkspace(next) {
   for (const id of tabsMap.keys()) {
     if (!next.tabs.some((tab) => tab.id === id)) tabsMap.delete(id);
   }
+  document.body.classList.toggle("is-blank", !cur() && !workspace.folder);
   renderTabs();
   renderScopes();
 }
@@ -1553,9 +1577,31 @@ async function jumpTo(scope, originTabId, row) {
   }
 }
 
-// ── Command palette ─────────────────────────────────────────────────────────
+// ── Command palette & panels ────────────────────────────────────────────────
 
-const toggleInspector = () => document.body.classList.toggle("inspector-hidden");
+/** `"auto"` shows the inspector only when something is selected or blocked; `"open"`/`"closed"` pins it. */
+let inspectorMode = "auto";
+
+function syncInspectorVisibility() {
+  const tab = cur();
+  const hasContent = Boolean(tab && (tab.picked || tab.selectedId || tab.markupBlocked));
+  const show = Boolean(tab) && (inspectorMode === "open" || (inspectorMode === "auto" && hasContent));
+  document.body.classList.toggle("inspector-hidden", !show);
+  $("toggle-inspector").setAttribute("aria-pressed", show);
+  $("toggle-inspector").disabled = !tab;
+}
+
+function toggleInspector() {
+  if (!cur()) return;
+  const hidden = document.body.classList.contains("inspector-hidden");
+  inspectorMode = hidden ? "open" : "closed";
+  syncInspectorVisibility();
+}
+
+function toggleSidebar() {
+  const hidden = document.body.classList.toggle("sidebar-hidden");
+  $("toggle-sidebar").setAttribute("aria-pressed", !hidden);
+}
 
 /** AutoCAD aliases. `tab` marks those that need a drawing in front. */
 const COMMANDS = [
@@ -1564,12 +1610,12 @@ const COMMANDS = [
   { alias: "LAYISO", label: "선택한 도형의 레이어만 보기", tab: true, run: isolatePicked },
   { alias: "LAYON", label: "모든 레이어 켜기", tab: true, run: () => setAllLayers(true) },
   { alias: "LAYOFF", label: "모든 레이어 끄기", tab: true, run: () => setAllLayers(false) },
-  { alias: "FIND", label: "문자 검색", run: () => { showSide("search"); $("search-q").focus(); } },
-  { alias: "ATTRS", label: "블록 속성 일람표", run: () => showSide("attrs") },
+  { alias: "FIND", label: "문자 검색", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
+  { alias: "ATTRS", label: "블록 속성 일람표", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
   { alias: "COMPARE", label: "2개 도면 비교", run: () => pickFiles("compare") },
   { alias: "OPEN", label: "도면 열기", run: () => pickFiles("file") },
   { alias: "FOLDER", label: "폴더 열기", run: () => pickFiles("folder") },
-  { alias: "INSPECTOR", label: "속성 패널 켜기 / 끄기", run: toggleInspector },
+  { alias: "INSPECTOR", label: "속성 패널 켜기 / 끄기", tab: true, run: toggleInspector },
   { alias: "EXPORT", label: "내보내기", anyData: true, run: () => $("export-menu").showPopover() },
 ];
 let chosen = 0;
@@ -1622,8 +1668,15 @@ async function start() {
 $("kind").append(...Object.entries(KINDS).map(([kind, name]) => el("option", { value: kind, textContent: `${kind} ${name}` })));
 $("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
 $("tools").addEventListener("click", (e) => {
-  if (e.target.dataset.tool) setTool(e.target.dataset.tool);
+  const tool = e.target.closest("[data-tool]")?.dataset.tool;
+  if (tool) setTool(tool);
 });
+$("defect-toggle").addEventListener("click", () => {
+  const tab = cur();
+  if (!canEditMarkup(tab)) return;
+  setTool(DEFECT_TOOLS.includes(tab.tool) ? "select" : "line");
+});
+$("toggle-sidebar").addEventListener("click", toggleSidebar);
 $("finish").addEventListener("click", finishDraft);
 $("fit").addEventListener("click", () => fitTo(cur(), cur().info.world_bbox));
 $("save").addEventListener("click", () => run(() => save(cur())));
