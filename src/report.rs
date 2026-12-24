@@ -4,17 +4,264 @@
 //!
 //! Implemented by Wave 3A Worker 7 (`M4-Markup-Report`).
 
+use std::collections::{BTreeSet, HashMap};
+use std::io::Cursor;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
+use bitefoundry_docx::{
+    DocEdit, DocxDocument, EditOptions, ParagraphAlign, PropChange, StyledRunInput,
+};
+use bitefoundry_runtime::write_atomic_config;
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, fontdb};
+use image::{ImageFormat, ImageReader};
+use krilla::Document;
+use krilla::color::rgb;
+use krilla::geom::{PathBuilder, Point as PdfPoint, Rect, Size, Transform};
+use krilla::image::Image;
+use krilla::metadata::Metadata;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, Stroke};
+use krilla::surface::Surface;
+use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
-use crate::markup::MarkupFile;
+use crate::markup::{Defect, DefectGeometry, DefectKind, MarkupFile, resolve_photo_path};
 use crate::model::Drawing;
+use crate::render::{OverlayMarker, PngOptions, RenderTheme, render_drawing_png};
+use crate::spatial::{Aabb, Point};
+
+const EMU_PER_MM: f64 = 36_000.0;
+const EMU_PER_PT: f32 = 12_700.0;
+
+/// Largest printed size of the overview and of each crop or photo, in millimeters.
+const OVERVIEW_MM: (f64, f64) = (176.0, 110.0);
+const CARD_IMAGE_MM: (f64, f64) = (80.0, 60.0);
+const OVERVIEW_PX: (u32, u32) = (1920, 1200);
+const CROP_PX: (u32, u32) = (1200, 900);
+
+const DEFAULT_TITLE: &str = "외관조사 결함 보고서";
+const NO_PHOTO: &str = "사진 없음";
+const SUMMARY_HEADER: [&str; 5] = ["번호", "종류", "부재", "치수", "메모"];
+const CARD_HEADER: [&str; 2] = ["결함 위치", "현장 사진"];
+const MARKER_COLOR: (u8, u8, u8) = (0xDC, 0x26, 0x26);
 
 #[derive(Debug, Clone, Default)]
 pub struct ReportOptions {
     pub title: Option<String>,
     pub inspector: Option<String>,
+}
+
+/// Everything both report formats print.
+struct ReportData {
+    title: String,
+    /// Drawing name, unit, inspector, and defect counts, one per line.
+    metadata: String,
+    overview: Picture,
+    cards: Vec<Card>,
+}
+
+struct Card {
+    code: String,
+    kind: &'static str,
+    member: String,
+    measurements: String,
+    memo: String,
+    inspection: String,
+    crop: Picture,
+    photo: Option<Picture>,
+}
+
+struct Picture {
+    bytes: Vec<u8>,
+    /// `"png"` or `"jpg"`.
+    extension: &'static str,
+    width: u32,
+    height: u32,
+}
+
+impl ReportData {
+    fn build(drawing: &Drawing, markup: &MarkupFile, opts: &ReportOptions) -> Result<Self> {
+        let markers: Vec<OverlayMarker> = markup.defects.iter().map(marker).collect();
+        let points = markers.iter().flat_map(|m| m.points.iter().copied());
+        // Defects marked outside the linework stay visible on the overview.
+        let extent = match (drawing.world_bbox, Aabb::from_points(points)) {
+            (Some(world), Some(defects)) => Some(world.union(defects)),
+            (world, defects) => world.or(defects),
+        };
+        let extent_side = extent.map_or(0.0, Aabb::max_side);
+
+        let mut cards = Vec::with_capacity(markers.len());
+        for (defect, marker) in markup.defects.iter().zip(&markers) {
+            let crop = Aabb::from_points(marker.points.iter().copied())
+                .map(|bounds| crop_box(bounds, extent_side));
+            cards.push(Card {
+                code: clean(&defect.code),
+                kind: defect.kind.label_ko(),
+                member: clean(&defect.member),
+                measurements: measurements(defect),
+                memo: clean(&defect.memo),
+                inspection: clean(format!("{} {}", defect.inspector, defect.updated_at).trim()),
+                crop: render(drawing, CROP_PX, crop.or(extent), vec![marker.clone()])?,
+                photo: field_photo(drawing, defect)?,
+            });
+        }
+
+        let file = drawing.source_path.file_name().unwrap_or_default();
+        let inspector = opts.inspector.clone().unwrap_or_else(|| {
+            let names = markup.defects.iter().map(|d| d.inspector.as_str());
+            let names: BTreeSet<&str> = names.filter(|n| !n.is_empty()).collect();
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        });
+        let metadata = format!(
+            "도면: {}\n단위: {}\n점검자: {}\n결함: 총 {}건{}",
+            file.to_string_lossy(),
+            markup.unit.short_name(),
+            or_dash(&inspector),
+            markup.defects.len(),
+            kind_counts(&markup.defects),
+        );
+        Ok(Self {
+            title: clean(opts.title.as_deref().unwrap_or(DEFAULT_TITLE)),
+            metadata: clean(&metadata),
+            overview: render(drawing, OVERVIEW_PX, extent, markers)?,
+            cards,
+        })
+    }
+}
+
+impl Card {
+    fn heading(&self, index: usize) -> String {
+        format!("{}. {} {} {}", index + 1, self.code, self.kind, self.member)
+    }
+
+    fn details(&self) -> String {
+        format!(
+            "종류: {}\n부재: {}\n치수: {}\n점검: {}",
+            self.kind,
+            or_dash(&self.member),
+            self.measurements,
+            or_dash(&self.inspection),
+        )
+    }
+
+    fn memo_line(&self) -> String {
+        format!("메모: {}", or_dash(&self.memo))
+    }
+}
+
+impl Picture {
+    fn new(bytes: Vec<u8>) -> Result<Self> {
+        let reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+        let extension = match reader.format() {
+            Some(ImageFormat::Png) => "png",
+            Some(ImageFormat::Jpeg) => "jpg",
+            _ => bail!("not a PNG or JPEG image"),
+        };
+        let (width, height) = reader.into_dimensions()?;
+        Ok(Self {
+            bytes,
+            extension,
+            width,
+            height,
+        })
+    }
+
+    /// Printed size in EMU inside a `(width, height)` box in millimeters.
+    fn fit(&self, max_mm: (f64, f64)) -> (i64, i64) {
+        fit_emu(self.width, self.height, max_mm.0, max_mm.1)
+    }
+}
+
+/// Largest size in EMU (`1 mm = 36,000 EMU`) with the pixel aspect ratio inside the given box.
+pub fn fit_emu(px_w: u32, px_h: u32, max_w_mm: f64, max_h_mm: f64) -> (i64, i64) {
+    let (w, h) = (f64::from(px_w), f64::from(px_h));
+    let scale = (max_w_mm / w).min(max_h_mm / h) * EMU_PER_MM;
+    ((w * scale).round() as i64, (h * scale).round() as i64)
+}
+
+fn marker(defect: &Defect) -> OverlayMarker {
+    OverlayMarker {
+        code: defect.code.clone(),
+        points: defect
+            .points
+            .iter()
+            .map(|p| Point::new(p[0], p[1]))
+            .collect(),
+        closed: defect.geometry == DefectGeometry::Polygon,
+        color: MARKER_COLOR,
+    }
+}
+
+/// Twice the defect's span, and at least 10% of the drawing extent, centered on the defect.
+fn crop_box(bounds: Aabb, extent_side: f64) -> Aabb {
+    let pad = (bounds.max_side() / 2.0).max(extent_side * 0.05);
+    // A lone point on an empty model space has no scale of its own.
+    bounds.expand(if pad > 0.0 { pad } else { 1.0 })
+}
+
+fn render(
+    drawing: &Drawing,
+    (width, height): (u32, u32),
+    bbox: Option<Aabb>,
+    overlays: Vec<OverlayMarker>,
+) -> Result<Picture> {
+    let opts = PngOptions {
+        width,
+        height,
+        theme: RenderTheme::Light,
+        bbox,
+        overlays,
+    };
+    Picture::new(render_drawing_png(drawing, &opts)?)
+}
+
+fn field_photo(drawing: &Drawing, defect: &Defect) -> Result<Option<Picture>> {
+    let Some(photo_path) = &defect.photo_path else {
+        return Ok(None);
+    };
+    let path = resolve_photo_path(&drawing.source_path, photo_path)?;
+    std::fs::read(&path)
+        .map_err(anyhow::Error::from)
+        .and_then(Picture::new)
+        .map(Some)
+        .with_context(|| format!("defect {}: cannot read {}", defect.code, path.display()))
+}
+
+fn measurements(defect: &Defect) -> String {
+    let parts = [
+        defect.width_mm.map(|v| format!("폭 {v} mm")),
+        defect.length_m.map(|v| format!("길이 {v} m")),
+        defect.area_m2.map(|v| format!("면적 {v} m²")),
+        defect.count_ea.map(|v| format!("{v}개소")),
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    or_dash(&parts.join(", ")).to_string()
+}
+
+/// ` (균열 2, 누수 1)`, or nothing without defects.
+fn kind_counts(defects: &[Defect]) -> String {
+    use DefectKind::{C, DL, EF, L, MC, RE, SC, SP};
+    let counts: Vec<String> = [C, MC, SC, SP, DL, L, EF, RE]
+        .into_iter()
+        .map(|kind| (kind, defects.iter().filter(|d| d.kind == kind).count()))
+        .filter(|&(_, n)| n > 0)
+        .map(|(kind, n)| format!("{} {n}", kind.label_ko()))
+        .collect();
+    if counts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", counts.join(", "))
+    }
+}
+
+fn or_dash(text: &str) -> &str {
+    if text.is_empty() { "-" } else { text }
+}
+
+/// Text pasted from other programs holds control characters that XML does not allow.
+fn clean(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace(|c: char| c.is_control() && c != '\n', " ")
 }
 
 /// Write an A4 inspection `.docx` report using `bitefoundry-docx v0.20.3`.
@@ -24,9 +271,243 @@ pub fn write_inspection_docx(
     opts: &ReportOptions,
     dst: &Path,
 ) -> Result<()> {
-    let _ = (drawing, markup, opts, dst);
-    anyhow::bail!("write_inspection_docx not implemented yet")
+    let data = ReportData::build(drawing, markup, opts)?;
+    let mut docx = DocxBuilder::new(&data.title);
+    for line in data.metadata.lines() {
+        docx.paragraph(line, None);
+    }
+    let overview = docx.paragraph("", None);
+    docx.image(overview, &data.overview, OVERVIEW_MM, "전체 외관조사망도");
+
+    docx.paragraph("결함 총괄표", Some(2));
+    let rows = data.cards.iter().map(|card| {
+        [
+            &card.code,
+            card.kind,
+            &card.member,
+            &card.measurements,
+            &card.memo,
+        ]
+        .map(str::to_string)
+        .to_vec()
+    });
+    docx.table(&SUMMARY_HEADER, vec![1200, 1150, 1850, 3004, 3000], rows);
+
+    for (i, card) in data.cards.iter().enumerate() {
+        let heading = docx.paragraph(&card.heading(i), Some(2));
+        if i % 2 == 0 {
+            docx.edits.push(paragraph_props(heading, None, Some(true)));
+        }
+        let no_photo = if card.photo.is_none() { NO_PHOTO } else { "" };
+        let rows = [
+            vec![String::new(), no_photo.to_string()],
+            vec![card.details(), card.memo_line()],
+        ];
+        let table = docx.table(&CARD_HEADER, vec![5102, 5102], rows);
+        let cell = |col: usize| format!("{table}/tr[2]/tc[{col}]/p[1]");
+        docx.image(cell(1), &card.crop, CARD_IMAGE_MM, &card.code);
+        if let Some(photo) = &card.photo {
+            let alt = format!("{} {}", card.code, CARD_HEADER[1]);
+            docx.image(cell(2), photo, CARD_IMAGE_MM, &alt);
+        }
+    }
+
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create directory {}", parent.display()))?;
+    }
+    DocxDocument::create_blank()?
+        .apply_edits_save(dst, &docx.edits, &EditOptions::default())
+        .with_context(|| format!("cannot save {}", dst.display()))?;
+    Ok(())
 }
+
+/// One batch of edits that only ever appends to the body, so every path is known up front.
+struct DocxBuilder {
+    edits: Vec<DocEdit>,
+    paragraphs: usize,
+    tables: usize,
+    last_path: String,
+}
+
+impl DocxBuilder {
+    /// A4 portrait with 15 mm margins; the title takes the blank document's only paragraph.
+    fn new(title: &str) -> Self {
+        const MARGIN_TWIPS: u32 = 850;
+        let title_path = "/body/p[1]".to_string();
+        let page = DocEdit::SetPageSetup {
+            section_index: None,
+            width_twips: Some(11906),
+            height_twips: Some(16838),
+            landscape: Some(false),
+            margin_top_twips: Some(MARGIN_TWIPS as i32),
+            margin_bottom_twips: Some(MARGIN_TWIPS as i32),
+            margin_left_twips: Some(MARGIN_TWIPS),
+            margin_right_twips: Some(MARGIN_TWIPS),
+            margin_header_twips: None,
+            margin_footer_twips: None,
+            margin_gutter_twips: None,
+            different_first_page: None,
+            page_num_start: PropChange::Keep,
+            page_num_fmt: PropChange::Keep,
+        };
+        let title = StyledRunInput {
+            font_size_half_pt: Some(36),
+            ..bold(title)
+        };
+        Self {
+            edits: vec![
+                page,
+                set_paragraph(title_path.clone(), title, ParagraphAlign::Center),
+            ],
+            paragraphs: 1,
+            tables: 0,
+            last_path: title_path,
+        }
+    }
+
+    fn paragraph(&mut self, text: &str, heading_level: Option<u8>) -> String {
+        let run = StyledRunInput {
+            text: text.to_string(),
+            ..StyledRunInput::default()
+        };
+        self.paragraphs += 1;
+        let path = format!("/body/p[{}]", self.paragraphs);
+        let after = std::mem::replace(&mut self.last_path, path.clone());
+        self.edits.push(DocEdit::InsertParagraphAfter {
+            after_path: Some(after),
+            runs: if text.is_empty() { vec![] } else { vec![run] },
+            heading_level,
+            align: None,
+            style_id: None,
+            list: None,
+        });
+        path
+    }
+
+    fn table(
+        &mut self,
+        header: &[&str],
+        col_widths_dxa: Vec<u32>,
+        rows: impl IntoIterator<Item = Vec<String>>,
+    ) -> String {
+        self.tables += 1;
+        let path = format!("/body/tbl[{}]", self.tables);
+        let after = std::mem::replace(&mut self.last_path, path.clone());
+        self.edits.push(DocEdit::InsertTable {
+            after_path: Some(after),
+            rows: 1,
+            cols: header.len(),
+        });
+        self.edits.push(DocEdit::SetTableLayout {
+            table_path: path.clone(),
+            width: None,
+            col_widths_dxa: Some(col_widths_dxa),
+        });
+        for cells in rows {
+            self.edits.push(DocEdit::TableAddRow {
+                table_path: path.clone(),
+                at_row: None,
+                cells,
+            });
+        }
+        // Added rows copy the cell style of the row above, so the header is styled last.
+        self.edits.push(DocEdit::SetTableRowProps {
+            table_path: path.clone(),
+            row: 1,
+            cant_split: None,
+            tbl_header: Some(true),
+            height: None,
+        });
+        for (i, text) in header.iter().enumerate() {
+            let cell = format!("{path}/tr[1]/tc[{}]", i + 1);
+            let paragraph = format!("{cell}/p[1]");
+            self.edits
+                .push(set_paragraph(paragraph, bold(text), ParagraphAlign::Center));
+            self.edits.push(DocEdit::TableStyleCell {
+                cell_path: cell,
+                shading: PropChange::Set("E5E7EB".to_string()),
+                v_align: PropChange::Keep,
+                borders: None,
+                margins: None,
+                text_direction: None,
+                no_wrap: None,
+            });
+        }
+        path
+    }
+
+    fn image(&mut self, path: String, picture: &Picture, max_mm: (f64, f64), alt: &str) {
+        let (width, height) = picture.fit(max_mm);
+        let center = Some(ParagraphAlign::Center);
+        self.edits.push(paragraph_props(path.clone(), center, None));
+        self.edits.push(DocEdit::InsertInlineImage {
+            path,
+            at_char: None,
+            image_bytes: picture.bytes.clone(),
+            extension: picture.extension.to_string(),
+            width_emu: Some(width.unsigned_abs()),
+            height_emu: Some(height.unsigned_abs()),
+            alt_name: Some(alt.to_string()),
+        });
+    }
+}
+
+fn bold(text: &str) -> StyledRunInput {
+    StyledRunInput {
+        text: text.to_string(),
+        bold: true,
+        ..StyledRunInput::default()
+    }
+}
+
+fn set_paragraph(path: String, run: StyledRunInput, align: ParagraphAlign) -> DocEdit {
+    DocEdit::SetParagraph {
+        path,
+        runs: vec![run],
+        align: Some(align),
+        spacing: None,
+        indent: None,
+        page_break_before: None,
+        edit_hyperlinks: false,
+        preserve_base_style: false,
+    }
+}
+
+fn paragraph_props(
+    path: String,
+    align: Option<ParagraphAlign>,
+    page_break_before: Option<bool>,
+) -> DocEdit {
+    DocEdit::SetParagraphProps {
+        path,
+        align,
+        spacing: None,
+        indent: None,
+        page_break_before,
+        keep_next: None,
+        keep_lines: None,
+        widow_control: None,
+        tabs: PropChange::Keep,
+        borders: PropChange::Keep,
+        shading: PropChange::Keep,
+    }
+}
+
+const PAGE_W: f32 = 595.28;
+const PAGE_H: f32 = 841.89;
+const MARGIN: f32 = 42.52;
+const CONTENT_W: f32 = PAGE_W - 2.0 * MARGIN;
+const BOTTOM: f32 = PAGE_H - MARGIN;
+const PAD: f32 = 4.0;
+const BODY_PT: f32 = 9.0;
+const HEADING_PT: f32 = 12.0;
+const TITLE_PT: f32 = 18.0;
+/// Height of a card's heading, header row, and pictures.
+const CARD_TOP_PT: f32 = 230.0;
+/// Line pitch and baseline depth as fractions of the font size.
+const LINE_EM: f32 = 1.45;
+const BASELINE_EM: f32 = 1.08;
 
 /// Write an A4 inspection `.pdf` report using `krilla 0.8` directly from the same report data.
 pub fn write_inspection_pdf(
@@ -35,6 +516,368 @@ pub fn write_inspection_pdf(
     opts: &ReportOptions,
     dst: &Path,
 ) -> Result<()> {
-    let _ = (drawing, markup, opts, dst);
-    anyhow::bail!("write_inspection_pdf not implemented yet")
+    let data = ReportData::build(drawing, markup, opts)?;
+    let mut pdf = PdfLayout::new();
+    pdf.text(&data.title, TITLE_PT);
+    pdf.y += PAD;
+    pdf.text(&data.metadata, BODY_PT);
+    pdf.y += PAD;
+    pdf.images(&[Some(&data.overview)], OVERVIEW_MM)?;
+    pdf.y += 2.0 * PAD;
+    pdf.text("결함 총괄표", HEADING_PT);
+    let widths = [0.12, 0.11, 0.18, 0.3, 0.29].map(|share| share * CONTENT_W);
+    pdf.row(&SUMMARY_HEADER, &widths, true);
+    for card in &data.cards {
+        let memo = first_chars(&card.memo, 60);
+        let cells = [
+            &card.code,
+            card.kind,
+            &card.member,
+            &card.measurements,
+            memo.as_str(),
+        ];
+        pdf.row(&cells, &widths, false);
+    }
+
+    for (i, card) in data.cards.iter().enumerate() {
+        if i % 2 == 0 {
+            pdf.new_page();
+        } else {
+            pdf.y = pdf.y.max(PAGE_H / 2.0);
+            // The heading and pictures stay together after a long memo.
+            pdf.reserve(CARD_TOP_PT);
+        }
+        pdf.text(&card.heading(i), HEADING_PT);
+        pdf.row(&CARD_HEADER, &[CONTENT_W / 2.0; 2], true);
+        pdf.images(&[Some(&card.crop), card.photo.as_ref()], CARD_IMAGE_MM)?;
+        pdf.y += PAD;
+        pdf.text(&card.details(), BODY_PT);
+        pdf.text(&card.memo_line(), BODY_PT);
+    }
+    let bytes = pdf.finish(&data.title)?;
+    write_atomic_config(dst, &bytes).with_context(|| format!("cannot write {}", dst.display()))
+}
+
+/// The start of a memo on one line; the defect card prints all of it.
+fn first_chars(text: &str, max: usize) -> String {
+    let line = text.replace('\n', " ");
+    match line.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+/// Page content collected top to bottom, then drawn once the page breaks are known.
+struct PdfLayout {
+    shaper: TextShaper,
+    pages: Vec<Vec<Op>>,
+    y: f32,
+}
+
+enum Op {
+    Text {
+        line: ShapedLine,
+        x: f32,
+        baseline: f32,
+        size: f32,
+    },
+    Image {
+        image: Image,
+        at: (f32, f32),
+        size: Size,
+    },
+    Cell {
+        area: Rect,
+        shaded: bool,
+    },
+}
+
+impl PdfLayout {
+    fn new() -> Self {
+        Self {
+            shaper: TextShaper::new(),
+            pages: vec![Vec::new()],
+            y: MARGIN,
+        }
+    }
+
+    fn new_page(&mut self) {
+        self.pages.push(Vec::new());
+        self.y = MARGIN;
+    }
+
+    /// Start a new page when `height` does not fit on this one.
+    fn reserve(&mut self, height: f32) {
+        if self.y + height > BOTTOM {
+            self.new_page();
+        }
+    }
+
+    fn push(&mut self, op: Op) {
+        if let Some(page) = self.pages.last_mut() {
+            page.push(op);
+        }
+    }
+
+    /// Full-width wrapped text that continues on the next page when it has to.
+    fn text(&mut self, text: &str, size: f32) {
+        for line in self.shaper.shape(text, size, CONTENT_W) {
+            self.reserve(size * LINE_EM);
+            self.push(Op::Text {
+                line,
+                x: MARGIN,
+                baseline: self.y + size * BASELINE_EM,
+                size,
+            });
+            self.y += size * LINE_EM;
+        }
+    }
+
+    fn row(&mut self, cells: &[&str], widths: &[f32], shaded: bool) {
+        let shaped: Vec<Vec<ShapedLine>> = cells
+            .iter()
+            .zip(widths)
+            .map(|(text, width)| self.shaper.shape(text, BODY_PT, width - 2.0 * PAD))
+            .collect();
+        let pitch = BODY_PT * LINE_EM;
+        let line_count = shaped.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let height = line_count as f32 * pitch + 2.0 * PAD;
+        self.reserve(height);
+        let mut x = MARGIN;
+        for (lines, &width) in shaped.into_iter().zip(widths) {
+            self.cell(x, width, height, shaded);
+            for (i, line) in lines.into_iter().enumerate() {
+                self.push(Op::Text {
+                    line,
+                    x: x + PAD,
+                    baseline: self.y + PAD + i as f32 * pitch + BODY_PT * BASELINE_EM,
+                    size: BODY_PT,
+                });
+            }
+            x += width;
+        }
+        self.y += height;
+    }
+
+    /// Equal-width framed columns, each with a centered picture or `사진 없음`.
+    fn images(&mut self, pictures: &[Option<&Picture>], max_mm: (f64, f64)) -> Result<()> {
+        let to_pt = |emu: i64| emu as f32 / EMU_PER_PT;
+        let height = to_pt((max_mm.1 * EMU_PER_MM) as i64) + 2.0 * PAD;
+        let width = CONTENT_W / pictures.len() as f32;
+        self.reserve(height);
+        for (i, picture) in pictures.iter().enumerate() {
+            let x = MARGIN + i as f32 * width;
+            self.cell(x, width, height, false);
+            if let Some(picture) = picture {
+                let (w, h) = picture.fit(max_mm);
+                let (w, h) = (to_pt(w), to_pt(h));
+                self.push(Op::Image {
+                    image: picture.to_krilla()?,
+                    at: (x + (width - w) / 2.0, self.y + (height - h) / 2.0),
+                    size: Size::from_wh(w, h).context("the picture has no size")?,
+                });
+            } else {
+                for line in self.shaper.shape(NO_PHOTO, BODY_PT, width) {
+                    let text_width = line.width;
+                    self.push(Op::Text {
+                        line,
+                        x: x + (width - text_width) / 2.0,
+                        baseline: self.y + height / 2.0,
+                        size: BODY_PT,
+                    });
+                }
+            }
+        }
+        self.y += height;
+        Ok(())
+    }
+
+    fn cell(&mut self, x: f32, width: f32, height: f32, shaded: bool) {
+        if let Some(area) = Rect::from_xywh(x, self.y, width, height) {
+            self.push(Op::Cell { area, shaded });
+        }
+    }
+
+    fn finish(self, title: &str) -> Result<Vec<u8>> {
+        let mut document = Document::new();
+        document.set_metadata(
+            Metadata::new()
+                .title(title.to_string())
+                .creator("cad".to_string()),
+        );
+        for ops in self.pages {
+            let settings = PageSettings::from_wh(PAGE_W, PAGE_H).context("A4 page size")?;
+            let mut page = document.start_page_with(settings);
+            let mut surface = page.surface();
+            for op in ops {
+                op.draw(&mut surface);
+            }
+            surface.finish();
+            page.finish();
+        }
+        document
+            .finish()
+            .map_err(|e| anyhow!("generating PDF: {e}"))
+    }
+}
+
+impl Op {
+    fn draw(self, s: &mut Surface) {
+        let gray = |v: u8| rgb::Color::new(v, v, v);
+        let fill = |v: u8| Fill {
+            paint: gray(v).into(),
+            ..Fill::default()
+        };
+        match self {
+            Self::Text {
+                line,
+                x,
+                baseline,
+                size,
+            } => {
+                s.set_stroke(None);
+                s.set_fill(Some(fill(0x18)));
+                for run in line.runs {
+                    let start = PdfPoint::from_xy(x + run.x, baseline);
+                    s.draw_glyphs(start, &run.glyphs, run.font, &line.text, size, false);
+                }
+            }
+            Self::Image { image, at, size } => {
+                s.push_transform(&Transform::from_translate(at.0, at.1));
+                s.draw_image(image, size);
+                s.pop();
+            }
+            Self::Cell { area, shaded } => {
+                s.set_fill(shaded.then(|| fill(0xE8)));
+                s.set_stroke(Some(Stroke {
+                    paint: gray(0x9C).into(),
+                    width: 0.5,
+                    ..Stroke::default()
+                }));
+                let mut path = PathBuilder::new();
+                path.push_rect(area);
+                if let Some(path) = path.finish() {
+                    s.draw_path(&path);
+                }
+            }
+        }
+    }
+}
+
+impl Picture {
+    fn to_krilla(&self) -> Result<Image> {
+        let data = self.bytes.clone().into();
+        let image = match self.extension {
+            "png" => Image::from_png(data, true),
+            _ => Image::from_jpeg(data, true),
+        };
+        image.map_err(|e| anyhow!("cannot embed the picture: {e}"))
+    }
+}
+
+/// First installed family wins; missing glyphs use cosmic-text's fallback.
+const PREFERRED_FAMILIES: [&str; 6] = [
+    "Malgun Gothic",
+    "Apple SD Gothic Neo",
+    "Noto Sans CJK KR",
+    "Noto Sans KR",
+    "NanumGothic",
+    "DejaVu Sans",
+];
+
+/// System fonts and the faces already loaded for embedding.
+struct TextShaper {
+    system: FontSystem,
+    family: Family<'static>,
+    faces: HashMap<(fontdb::ID, fontdb::Weight), Option<Font>>,
+}
+
+/// One wrapped line in points, from its left baseline end.
+struct ShapedLine {
+    text: String,
+    width: f32,
+    runs: Vec<GlyphRun>,
+}
+
+struct GlyphRun {
+    font: Font,
+    x: f32,
+    glyphs: Vec<KrillaGlyph>,
+}
+
+impl TextShaper {
+    fn new() -> Self {
+        let system = FontSystem::new();
+        let is_installed = |name: &str| {
+            let mut faces = system.db().faces();
+            faces.any(|face| face.families.iter().any(|(family, _)| family == name))
+        };
+        let family = PREFERRED_FAMILIES
+            .into_iter()
+            .find(|name| is_installed(name))
+            .map_or(Family::SansSerif, Family::Name);
+        Self {
+            system,
+            family,
+            faces: HashMap::new(),
+        }
+    }
+
+    fn shape(&mut self, text: &str, size: f32, width: f32) -> Vec<ShapedLine> {
+        // cosmic-text panics when no font is installed; the report then holds only pictures.
+        if self.system.db().is_empty() {
+            return Vec::new();
+        }
+        let mut buffer = Buffer::new_empty(Metrics::new(size, size * LINE_EM));
+        buffer.set_size(Some(width), None);
+        let attrs = Attrs::new().family(self.family);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.system, false);
+
+        let mut lines = Vec::new();
+        for laid_out in buffer.layout_runs() {
+            let mut runs: Vec<GlyphRun> = Vec::new();
+            for glyph in laid_out.glyphs {
+                let (id, weight) = (glyph.font_id, glyph.font_weight);
+                let face = self
+                    .faces
+                    .entry((id, weight))
+                    .or_insert_with(|| load_face(self.system.db(), id, weight));
+                // A face that cannot be embedded leaves a gap instead of failing the report.
+                let Some(font) = face else { continue };
+                if runs.last().is_none_or(|run| run.font != *font) {
+                    runs.push(GlyphRun {
+                        font: font.clone(),
+                        x: glyph.x,
+                        glyphs: Vec::new(),
+                    });
+                }
+                if let Some(run) = runs.last_mut() {
+                    run.glyphs.push(KrillaGlyph {
+                        glyph_id: GlyphId::new(u32::from(glyph.glyph_id)),
+                        text_range: glyph.start..glyph.end,
+                        x_advance: glyph.w / size,
+                        x_offset: glyph.x_offset,
+                        y_offset: glyph.y_offset,
+                        y_advance: 0.0,
+                        location: None,
+                    });
+                }
+            }
+            lines.push(ShapedLine {
+                text: laid_out.text.to_string(),
+                width: laid_out.line_w,
+                runs,
+            });
+        }
+        lines
+    }
+}
+
+/// Load a face for embedding, at the shaped weight when it is a variable font.
+fn load_face(db: &fontdb::Database, id: fontdb::ID, weight: fontdb::Weight) -> Option<Font> {
+    let variation = [(Tag::new(b"wght"), f32::from(weight.0))];
+    db.with_face_data(id, |data, index| {
+        Font::new_variable(data.to_vec().into(), index, &variation)
+    })?
 }

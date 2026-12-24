@@ -4,12 +4,25 @@
 //!
 //! Implemented by Wave 3A Worker 7 (`M4-Markup-Report`).
 
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{Cursor, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use bitefoundry_runtime::{
+    PathScope, check_unlinked, hex_encode, sanitize_filename, write_atomic_no_follow,
+};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::Unit;
+
+/// Longest side of a stored field photo, in pixels.
+const PHOTO_MAX_PX: u32 = 1600;
+const PHOTO_JPEG_QUALITY: u8 = 85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DefectKind {
@@ -139,45 +152,162 @@ pub fn photos_dir_for(drawing_path: &Path) -> PathBuf {
     drawing_path.with_file_name(format!("{stem}.cad-photos"))
 }
 
+/// Read the sidecar of `drawing_path`, or an empty one with `etag: None` when there is none yet.
 pub fn load_markup(drawing_path: &Path, default_unit: Unit) -> Result<LoadedMarkup> {
+    let sidecar = sidecar_path_for(drawing_path);
+    let Some(bytes) = read_sidecar(&sidecar)? else {
+        let name = drawing_path.file_name().unwrap_or_default();
+        return Ok(LoadedMarkup {
+            file: MarkupFile {
+                schema_version: 1,
+                drawing_file: name.to_string_lossy().into_owned(),
+                unit: default_unit,
+                defects: Vec::new(),
+            },
+            etag: None,
+        });
+    };
+    let file: MarkupFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("cannot parse {}", sidecar.display()))?;
+    check_photo_paths(drawing_path, &file.defects)?;
     Ok(LoadedMarkup {
-        file: MarkupFile {
-            schema_version: 1,
-            drawing_file: drawing_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("drawing")
-                .to_string(),
-            unit: default_unit,
-            defects: Vec::new(),
-        },
-        etag: None,
+        file,
+        etag: Some(sha256_hex(&bytes)),
     })
 }
 
+/// Replace the sidecar if `condition` holds for the file on disk, returning its new ETag.
 pub fn save_markup(
     drawing_path: &Path,
     markup: &MarkupFile,
     condition: SaveCondition,
 ) -> std::result::Result<String, SaveError> {
-    let _ = (drawing_path, markup, condition);
-    Err(SaveError::Other("save_markup not implemented yet".into()))
+    let other = |e: anyhow::Error| SaveError::Other(format!("{e:#}"));
+    check_photo_paths(drawing_path, &markup.defects).map_err(other)?;
+    let sidecar = sidecar_path_for(drawing_path);
+    let _lock = lock_sidecar(&sidecar).map_err(other)?;
+    let actual = read_sidecar(&sidecar)
+        .map_err(other)?
+        .map(|bytes| sha256_hex(&bytes));
+    let expected = match condition {
+        SaveCondition::IfNoneMatch => None,
+        SaveCondition::IfMatch(etag) => Some(etag),
+    };
+    if actual != expected {
+        return Err(SaveError::Conflict { expected, actual });
+    }
+    write_sidecar(&sidecar, markup).map_err(other)
 }
 
+/// Add one defect to the latest sidecar on disk, returning its new ETag.
 pub fn append_defect(drawing_path: &Path, default_unit: Unit, defect: Defect) -> Result<String> {
-    let _ = (drawing_path, default_unit, defect);
-    anyhow::bail!("append_defect not implemented yet")
+    check_photo_paths(drawing_path, std::slice::from_ref(&defect))?;
+    let sidecar = sidecar_path_for(drawing_path);
+    let _lock = lock_sidecar(&sidecar)?;
+    let mut markup = load_markup(drawing_path, default_unit)?.file;
+    markup.defects.push(defect);
+    write_sidecar(&sidecar, &markup)
 }
 
 /// Resize an uploaded field photo to max 1600 px long side JPEG (q=85) and save under
 /// `<drawing_stem>.cad-photos/`, returning the validated relative `photo_path`.
+///
+/// The name holds a hash of the content, so a replacement never overwrites the photo the sidecar
+/// still refers to.
 pub fn store_field_photo(drawing_path: &Path, defect_id: &str, raw_bytes: &[u8]) -> Result<String> {
-    let _ = (drawing_path, defect_id, raw_bytes);
-    anyhow::bail!("store_field_photo not implemented yet")
+    let mut decoder = ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()?
+        .into_decoder()
+        .context("cannot read the photo")?;
+    // Phones store portrait shots sideways plus an EXIF flag, which re-encoding drops.
+    let orientation = decoder.orientation()?;
+    let mut photo = DynamicImage::from_decoder(decoder).context("cannot decode the photo")?;
+    photo.apply_orientation(orientation);
+    if photo.width().max(photo.height()) > PHOTO_MAX_PX {
+        photo = photo.resize(PHOTO_MAX_PX, PHOTO_MAX_PX, FilterType::Lanczos3);
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, PHOTO_JPEG_QUALITY).encode_image(&photo.to_rgb8())?;
+
+    let id = sanitize_filename(defect_id, "photo");
+    let name = format!("{id}_{}.jpg", &sha256_hex(&jpeg)[..8]);
+    let dir = photos_dir_for(drawing_path);
+    let dir_name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let relative = format!("{dir_name}/{name}");
+    resolve_photo_path(drawing_path, &relative)?;
+    let path = dir.join(name);
+    write_atomic_no_follow(&path, &jpeg)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(relative)
 }
 
 /// Resolve and confine a relative `photo_path` strictly inside `<drawing_stem>.cad-photos/`.
+/// The photo itself does not have to exist.
 pub fn resolve_photo_path(drawing_path: &Path, photo_path: &str) -> Result<PathBuf> {
-    let _ = (drawing_path, photo_path);
-    anyhow::bail!("resolve_photo_path not implemented yet")
+    let photos_dir = photos_dir_for(drawing_path);
+    let raw = Path::new(photo_path);
+    let is_inside = raw
+        .strip_prefix(photos_dir.file_name().unwrap_or_default())
+        .is_ok_and(|rest| {
+            rest.file_name().is_some()
+                && rest.components().all(|c| matches!(c, Component::Normal(_)))
+        });
+    if !is_inside {
+        bail!(
+            "photo path '{photo_path}' is outside {}",
+            photos_dir.display()
+        );
+    }
+    let folder = drawing_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let context = || format!("photo path '{photo_path}' is not allowed");
+    check_unlinked(&folder.join(raw), Some(folder)).with_context(context)?;
+    PathScope::new(folder, true)
+        .and_then(|scope| scope.resolve(raw, true))
+        .with_context(context)
+}
+
+fn check_photo_paths(drawing_path: &Path, defects: &[Defect]) -> Result<()> {
+    for defect in defects {
+        if let Some(photo) = &defect.photo_path {
+            resolve_photo_path(drawing_path, photo)
+                .with_context(|| format!("defect {}", defect.code))?;
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(Sha256::digest(bytes))
+}
+
+fn read_sidecar(sidecar: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(sidecar) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", sidecar.display())),
+    }
+}
+
+/// Write the sidecar and return its ETag; the caller holds the lock.
+fn write_sidecar(sidecar: &Path, markup: &MarkupFile) -> Result<String> {
+    let bytes = serde_json::to_vec_pretty(markup)?;
+    write_atomic_no_follow(sidecar, &bytes)
+        .with_context(|| format!("cannot write {}", sidecar.display()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Exclusive cross-process lock, held until the returned file is dropped. It is a separate file
+/// because every save replaces the sidecar itself.
+fn lock_sidecar(sidecar: &Path) -> Result<File> {
+    let path = lock_path_for(sidecar);
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.lock().map(|()| file));
+    lock.with_context(|| format!("cannot lock {}", path.display()))
 }
