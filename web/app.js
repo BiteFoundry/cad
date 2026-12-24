@@ -658,6 +658,7 @@ function defectList() {
   const item = (d) => el("li", {}, el("button", {
     textContent: `${d.code} ${KINDS[d.kind]} ${d.member}`,
     onclick: () => {
+      cancelFlight();
       [cam.x, cam.y] = d.points[0];
       cameraChanged();
       selectDefect(d.id);
@@ -865,6 +866,11 @@ async function start() {
   ].filter(Boolean).join(" · ");
 
   const byName = new Map([...(info.diff_layers ?? []), ...info.layers].map((l) => [l.name, l]));
+  for (const l of info.takeoff.layers) {
+    if (!byName.has(l.layer)) {
+      byName.set(l.layer, { name: l.layer, color: "#999999", visible: true });
+    }
+  }
   layers = [...byName.values()].map((l) => ({ ...l, on: l.visible }));
   layers.sort((a, b) => a.name.localeCompare(b.name, "ko", { numeric: true }));
   renderLayers();

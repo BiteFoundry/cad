@@ -392,21 +392,21 @@ impl FlatBvh {
 
 /// `INSERT`/`MINSERT` placement: `world(p) = frame([col*dc, row*dr] + S * (p - base))` with
 /// `frame = parent * ocs * translate(origin) * R(rotation)`.
-struct InsertGrid {
-    block_idx: u32,
+pub(crate) struct InsertGrid {
+    pub(crate) block_idx: u32,
     /// `S * (p - base)`: block coordinates to the array cell at `(0, 0)`.
     scale: Affine2d,
     /// Pre-rotation array coordinates to the parent's (or world) coordinates.
     frame: Affine2d,
-    cols: u16,
-    rows: u16,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
     col_spacing: f64,
     row_spacing: f64,
 }
 
 impl InsertGrid {
     /// `None` for leaf entities.
-    fn new(kind: &EntityKind, blocks: &[BlockDef], parent: Affine2d) -> Option<Self> {
+    pub(crate) fn new(kind: &EntityKind, blocks: &[BlockDef], parent: Affine2d) -> Option<Self> {
         let EntityKind::Insert {
             block_idx,
             origin,
@@ -436,7 +436,7 @@ impl InsertGrid {
         })
     }
 
-    fn cell_xform(&self, col: u16, row: u16) -> Affine2d {
+    pub(crate) fn cell_xform(&self, col: u16, row: u16) -> Affine2d {
         let mut cell = self.scale;
         cell.tx += f64::from(col) * self.col_spacing;
         cell.ty += f64::from(row) * self.row_spacing;

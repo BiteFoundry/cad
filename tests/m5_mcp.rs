@@ -237,6 +237,8 @@ async fn diff_and_takeoff_fit_the_response_cap() {
     let clusters = diff["clusters"].as_array().unwrap();
     assert!(!clusters.is_empty() && clusters.len() <= 20);
     assert!(diff["cluster_count"].as_u64().unwrap() >= clusters.len() as u64);
+    assert!(diff["total_text_changes"].is_u64());
+    assert!(diff["text_changes"].is_array());
     assert!(!diff["by_layer"].as_array().unwrap().is_empty());
     assert!(diff["takeoff"]["delta_length"].is_f64());
 

@@ -124,10 +124,10 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
             return;
         }
         let kind = &leaf.entity.kind;
-        let keys = outline_keys(kind, leaf.xform, joint);
-        if matches!(kind, EntityKind::Hatch { .. }) {
+        let (keys, hatch_outlines) = outline_keys(kind, leaf.xform, joint);
+        if !hatch_outlines.is_empty() {
             let layer = hatched.entry(leaf.style.layer.clone()).or_default();
-            layer.extend(keys.iter().cloned());
+            layer.extend(hatch_outlines);
         }
         leaves.push((leaf, keys));
     });
@@ -184,38 +184,64 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
 /// Grid of [`OutlineKey`] in drawing units.
 const GRID: f64 = 1e-6;
 
-/// World outline on the [`GRID`]: whether it is closed, then `[x, y, bulge]` per vertex. The same
-/// curve has the same key whatever its direction, start vertex, or entity type.
-type OutlineKey = (bool, Vec<[i64; 3]>);
+/// Canonical world outline on the [`GRID`]. Full circles and full ellipses stay analytic so
+/// non-uniform scaling never splits them into mismatched chords or merges them with polygons.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum OutlineKey {
+    /// `[cx, cy, major_a, minor_b, angle_q]` with `major_a >= minor_b` and `angle_q` in `[0, pi)`.
+    FullEllipse([i64; 5]),
+    /// Open or closed curve: `(closed, [[x, y, bulge], ...])`.
+    Path(bool, Vec<[i64; 3]>),
+}
 
-/// One key per hatch loop, sorted, or the single key of a curve. Empty for `Text`.
-fn outline_keys(kind: &EntityKind, xform: Affine2d, joint: f64) -> Vec<OutlineKey> {
-    let key = |verts: &[(Point, f64)], closed| outline_key(diff::Path::new(verts, closed, xform));
+/// Returns `(dedupe_keys, hatch_boundary_keys)`. For `Hatch`, `dedupe_keys` uses the loops
+/// selected by `HatchStyle` (so `Normal` and `Ignore` hatches do not collapse), while
+/// `hatch_boundary_keys` keeps every loop so matching outline polylines do not double-count area.
+fn outline_keys(
+    kind: &EntityKind,
+    xform: Affine2d,
+    joint: f64,
+) -> (Vec<OutlineKey>, Vec<OutlineKey>) {
     match kind {
-        EntityKind::Line { a, b } => vec![key(&[(*a, 0.0), (*b, 0.0)], false)],
-        EntityKind::Polyline { verts, closed } => vec![key(verts, *closed)],
+        EntityKind::Line { a, b } => (
+            vec![path_key(&[(*a, 0.0), (*b, 0.0)], false, xform)],
+            Vec::new(),
+        ),
+        EntityKind::Polyline { verts, closed } => {
+            (vec![path_key(verts, *closed, xform)], Vec::new())
+        }
         EntityKind::Spline {
             sampled, closed, ..
         } => {
             let verts: Vec<_> = sampled.iter().map(|&p| (p, 0.0)).collect();
-            vec![key(&verts, *closed)]
+            (vec![path_key(&verts, *closed, xform)], Vec::new())
         }
-        EntityKind::Circle { center, radius } => {
-            let edge = HatchEdge::Arc {
-                center: *center,
-                radius: *radius,
-                start_rad: 0.0,
-                end_rad: TAU,
-                ccw: true,
-            };
-            vec![key(&diff::edge_path(&edge), true)]
-        }
+        EntityKind::Circle { center, radius } => (
+            vec![full_ellipse_key(
+                *center,
+                Point::new(*radius, 0.0),
+                Point::new(0.0, *radius),
+                xform,
+            )],
+            Vec::new(),
+        ),
         EntityKind::Arc {
             center,
             radius,
             start_rad,
             end_rad,
         } => {
+            if (*end_rad - *start_rad).abs() >= TAU - 1e-6 {
+                return (
+                    vec![full_ellipse_key(
+                        *center,
+                        Point::new(*radius, 0.0),
+                        Point::new(0.0, *radius),
+                        xform,
+                    )],
+                    Vec::new(),
+                );
+            }
             let edge = HatchEdge::Arc {
                 center: *center,
                 radius: *radius,
@@ -223,7 +249,10 @@ fn outline_keys(kind: &EntityKind, xform: Affine2d, joint: f64) -> Vec<OutlineKe
                 end_rad: *end_rad,
                 ccw: true,
             };
-            vec![key(&diff::edge_path(&edge), false)]
+            (
+                vec![path_key(&diff::edge_path(&edge), false, xform)],
+                Vec::new(),
+            )
         }
         EntityKind::Ellipse {
             center,
@@ -232,6 +261,14 @@ fn outline_keys(kind: &EntityKind, xform: Affine2d, joint: f64) -> Vec<OutlineKe
             start_param,
             end_param,
         } => {
+            let sweep = (*end_param - *start_param).abs();
+            if sweep < 1e-9 || sweep >= TAU - 1e-6 {
+                let minor = Point::new(-major_axis.y * *ratio, major_axis.x * *ratio);
+                return (
+                    vec![full_ellipse_key(*center, *major_axis, minor, xform)],
+                    Vec::new(),
+                );
+            }
             let verts = diff::edge_path(&HatchEdge::EllipseArc {
                 center: *center,
                 major_axis: *major_axis,
@@ -240,34 +277,91 @@ fn outline_keys(kind: &EntityKind, xform: Affine2d, joint: f64) -> Vec<OutlineKe
                 end_param: *end_param,
                 ccw: true,
             });
-            let is_full = verts[0].0.dist(verts[verts.len() - 1].0) <= GRID;
-            vec![key(&verts, is_full)]
+            (vec![path_key(&verts, false, xform)], Vec::new())
         }
-        EntityKind::Hatch { loops, .. } => {
-            let mut keys: Vec<_> = loops
+        EntityKind::Hatch { style, loops, .. } => {
+            let all: Vec<_> = loops
                 .iter()
-                .map(|l| key(&diff::hatch_boundary(l, joint, xform), true))
+                .map(|l| hatch_loop_key(l, joint, xform))
                 .collect();
-            keys.sort_unstable();
-            keys
+            let selected = geom::select_hatch_loops(*style, loops);
+            let mut dedupe: Vec<_> = selected.into_iter().map(|i| all[i].clone()).collect();
+            dedupe.sort_unstable();
+            (dedupe, all)
         }
-        EntityKind::Text { .. } | EntityKind::Insert { .. } => Vec::new(),
+        EntityKind::Text { .. } | EntityKind::Insert { .. } => (Vec::new(), Vec::new()),
     }
 }
 
-fn outline_key(path: diff::Path) -> OutlineKey {
+fn hatch_loop_key(loop_: &crate::model::HatchLoop, joint: f64, xform: Affine2d) -> OutlineKey {
+    if loop_.polyline.is_none()
+        && let [
+            HatchEdge::EllipseArc {
+                center,
+                major_axis,
+                ratio,
+                start_param,
+                end_param,
+                ..
+            },
+        ] = loop_.edges.as_ref()
+    {
+        let sweep = (*end_param - *start_param).abs();
+        if sweep < 1e-9 || sweep >= TAU - 1e-6 {
+            let minor = Point::new(-major_axis.y * *ratio, major_axis.x * *ratio);
+            return full_ellipse_key(*center, *major_axis, minor, xform);
+        }
+    }
+    let local = diff::hatch_boundary(loop_, joint, xform);
+    path_key(&local, true, xform)
+}
+
+fn full_ellipse_key(center: Point, local_u: Point, local_v: Point, xform: Affine2d) -> OutlineKey {
+    let linear =
+        |p: Point| Point::new(xform.a * p.x + xform.b * p.y, xform.c * p.x + xform.d * p.y);
+    let c = xform.apply(center);
+    let (u, v) = (linear(local_u), linear(local_v));
+    let mxx = u.x * u.x + v.x * v.x;
+    let mxy = u.x * u.y + v.x * v.y;
+    let myy = u.y * u.y + v.y * v.y;
+    let trace = mxx + myy;
+    let delta = mxx - myy;
+    let disc = delta.hypot(2.0 * mxy);
+    let a = ((trace + disc) * 0.5).max(0.0).sqrt();
+    let b = ((trace - disc) * 0.5).max(0.0).sqrt();
+    let theta = if (a - b).abs() <= GRID {
+        0.0
+    } else {
+        let mut t = 0.5 * (2.0 * mxy).atan2(delta);
+        if t < 0.0 {
+            t += PI;
+        }
+        if (PI - t).abs() <= 1e-6 { 0.0 } else { t }
+    };
+    OutlineKey::FullEllipse([
+        (c.x / GRID).round() as i64,
+        (c.y / GRID).round() as i64,
+        (a / GRID).round() as i64,
+        (b / GRID).round() as i64,
+        (theta / 1e-6).round() as i64,
+    ])
+}
+
+fn path_key(local_verts: &[(Point, f64)], closed: bool, xform: Affine2d) -> OutlineKey {
+    if closed {
+        let mut local = local_verts.to_vec();
+        while local.len() > 1 && local[0].0.dist(local[local.len() - 1].0) <= GRID {
+            local.pop();
+        }
+        if let Some((c, r)) = full_circle(&local) {
+            return full_ellipse_key(c, Point::new(r, 0.0), Point::new(0.0, r), xform);
+        }
+    }
+    let path = diff::Path::new(local_verts, closed, xform);
     let (mut verts, closed) = (path.verts, path.closed);
     if closed {
-        // Some closed curves end at their start point again.
         while verts.len() > 1 && verts[0].0.dist(verts[verts.len() - 1].0) <= GRID {
             verts.pop();
-        }
-        if let Some((c, r)) = full_circle(&verts) {
-            // A circle may be split into arcs anywhere.
-            verts = vec![
-                (Point::new(c.x + r, c.y), 1.0),
-                (Point::new(c.x - r, c.y), 1.0),
-            ];
         }
     } else if let Some(last) = verts.last_mut() {
         last.1 = 0.0;
@@ -283,7 +377,7 @@ fn outline_key(path: diff::Path) -> OutlineKey {
         rotations.min().unwrap_or_default().to_vec()
     };
     let reversed = geom::reverse_polyline(&verts, closed);
-    (closed, least_ring(&verts).min(least_ring(&reversed)))
+    OutlineKey::Path(closed, least_ring(&verts).min(least_ring(&reversed)))
 }
 
 /// Center and radius when the arcs of a closed path make up one circle.

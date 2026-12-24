@@ -635,6 +635,42 @@ fn a_moved_text_is_not_paired_with_another() {
     );
 }
 
+#[test]
+fn edited_text_inside_regular_block_pairs_through_its_insert() {
+    let block_doc = |text_handle, x, content| {
+        let mut d = Drawing::empty(PathBuf::from("block.dxf"), Unit::Millimeters, false);
+        d.blocks.push(BlockDef {
+            name: "TITLE_BLOCK".into(),
+            entities: vec![text_at(text_handle, content, x, 0.0)],
+            ..BlockDef::default()
+        });
+        d.entities.push(entity(
+            0x50,
+            "TITLE",
+            EntityKind::Insert {
+                block_idx: 0,
+                origin: Point::new(1000.0, 500.0),
+                sx: 1.0,
+                sy: 1.0,
+                rotation: 0.0,
+                ocs: Affine2d::IDENTITY,
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+            },
+        ));
+        index_drawing(&mut d);
+        d
+    };
+    let old = block_doc(0x100, 0.0, "A-101");
+    let new = block_doc(0x200, 100.0, "A-102");
+    assert_eq!(
+        changes(&diff(&old, &new)),
+        [("TXT", Some("A-101"), Some("A-102"), 1100.0, 500.0)]
+    );
+}
+
 // ── Clusters ────────────────────────────────────────────────────────────────
 
 #[test]

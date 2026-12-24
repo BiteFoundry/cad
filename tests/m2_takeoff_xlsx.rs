@@ -454,6 +454,118 @@ fn hatch_outlines_on_its_layer_add_length_but_no_area() {
 }
 
 #[test]
+fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
+    use std::f64::consts::PI;
+
+    let hatch_loop = |edges: Vec<HatchEdge>| HatchLoop {
+        is_external: false,
+        is_outermost: false,
+        polyline: None,
+        edges: edges.into(),
+        closed: true,
+    };
+    let edge = |(ax, ay), (bx, by)| HatchEdge::Line {
+        a: Point::new(ax, ay),
+        b: Point::new(bx, by),
+    };
+    let arc = |start_rad, end_rad| HatchEdge::Arc {
+        center: Point::new(50.0, 50.0),
+        radius: 10.0,
+        start_rad,
+        end_rad,
+        ccw: true,
+    };
+    let outer = hatch_loop(vec![
+        edge((0.0, 0.0), (100.0, 0.0)),
+        edge((100.0, 0.0), (100.0, 100.0)),
+        edge((100.0, 100.0), (0.0, 100.0)),
+        edge((0.0, 100.0), (0.0, 0.0)),
+    ]);
+    let island = hatch_loop(vec![arc(0.3, 2.0), arc(2.0, 0.3)]);
+    let hatch = EntityKind::Hatch {
+        style: HatchStyle::Normal,
+        loops: [outer.clone(), island.clone()].into(),
+        solid: true,
+        pattern: SmolStr::new("SOLID"),
+        acadrust_area: None,
+    };
+    let square = poly(
+        &[
+            (0.0, 0.0, 0.0),
+            (100.0, 0.0, 0.0),
+            (100.0, 100.0, 0.0),
+            (0.0, 100.0, 0.0),
+        ],
+        true,
+    );
+    let circle = EntityKind::Circle {
+        center: Point::new(50.0, 50.0),
+        radius: 10.0,
+    };
+    // B1: non-uniform sx=2, sy=1 turns the circular island into a world ellipse.
+    let stretched = entity(
+        1,
+        "A",
+        EntityKind::Insert {
+            block_idx: 0,
+            origin: Point::ZERO,
+            sx: 2.0,
+            sy: 1.0,
+            rotation: 0.0,
+            ocs: Affine2d::IDENTITY,
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+        },
+    );
+    let r = synthetic(
+        vec![(
+            "SLAB",
+            vec![
+                entity(10, "0", square),
+                entity(11, "0", hatch),
+                entity(12, "0", circle),
+            ],
+        )],
+        vec![stretched],
+    );
+    let a = layer(&r, "A");
+    assert_close(a.closed_polyline_area, 0.0, 1e-6);
+    assert_close(a.total_area, 2.0 * (10_000.0 - 100.0 * PI), 1e-3);
+
+    // B2: identical loops with Normal (area 96) vs Ignore (area 100) must not collapse.
+    let sq = |a: f64, b: f64| {
+        hatch_loop(vec![
+            edge((a, a), (b, a)),
+            edge((b, a), (b, b)),
+            edge((b, b), (a, b)),
+            edge((a, b), (a, a)),
+        ])
+    };
+    let loops: Box<[_]> = [sq(0.0, 10.0), sq(4.0, 6.0)].into();
+    let h_normal = EntityKind::Hatch {
+        style: HatchStyle::Normal,
+        loops: loops.clone(),
+        solid: true,
+        pattern: SmolStr::new("SOLID"),
+        acadrust_area: None,
+    };
+    let h_ignore = EntityKind::Hatch {
+        style: HatchStyle::Ignore,
+        loops,
+        solid: true,
+        pattern: SmolStr::new("SOLID"),
+        acadrust_area: None,
+    };
+    let r2 = synthetic(
+        vec![],
+        vec![entity(20, "H", h_normal), entity(21, "H", h_ignore)],
+    );
+    assert_close(layer(&r2, "H").hatch_area, 196.0, 1e-6);
+}
+
+#[test]
 fn dimension_and_table_graphics_are_left_out() {
     let arrow = || entity(20, "DIM", poly(&D_SHAPE, true));
     let r = synthetic(

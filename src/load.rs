@@ -18,11 +18,11 @@ use anyhow::{Result, anyhow, bail};
 use smol_str::SmolStr;
 
 use crate::model::{
-    AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchLoop,
-    HatchStyle, LayerDef, LayoutSpace, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType,
-    Rgba, TextAlign, Unit,
+    AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchEdge,
+    HatchLoop, HatchStyle, LayerDef, LayoutSpace, LineTypeSpec, LineWeightSpec, RawStyle,
+    ResolvedLineType, Rgba, TextAlign, Unit,
 };
-use crate::spatial::{Affine2d, Point};
+use crate::spatial::{Affine2d, InsertGrid, Point, resolve_effective_style};
 
 /// AutoCAD's `LWDEFAULT`, used by layers whose lineweight is "Default".
 const DEFAULT_LINEWEIGHT_MM: f32 = 0.25;
@@ -77,18 +77,23 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
         doc: &doc,
         block_index: &drawing.block_index,
         skipped: BTreeMap::new(),
-        attrs: Vec::new(),
     };
+    let mut block_attrs: Vec<Vec<RawAttr>> = Vec::with_capacity(records.len());
     drawing.blocks = records
         .iter()
-        .map(|b| BlockDef {
-            name: SmolStr::new(&b.name),
-            base_point: xy(b.base_point),
-            entities: translator.entities(doc.entities_in_block(&b.name), None),
-            ..BlockDef::default()
+        .map(|b| {
+            let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
+            block_attrs.push(attrs);
+            BlockDef {
+                name: SmolStr::new(&b.name),
+                base_point: xy(b.base_point),
+                entities,
+                ..BlockDef::default()
+            }
         })
         .collect();
-    drawing.entities = translator.entities(doc.model_space_entities(), Some("Model"));
+    let (entities, model_attrs) = translator.entities(doc.model_space_entities());
+    drawing.entities = entities;
     // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
     drawing.skipped_types = std::mem::take(&mut translator.skipped);
     let layout_names: BTreeMap<_, _> = doc
@@ -99,6 +104,7 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
             _ => None,
         })
         .collect();
+    let mut layout_attrs: Vec<Vec<RawAttr>> = Vec::new();
     drawing.layouts = doc
         .block_records
         .iter()
@@ -106,11 +112,39 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
         .map(|b| {
             let name = layout_names.get(&b.layout).cloned();
             let name = name.unwrap_or_else(|| SmolStr::new(&b.name));
-            let entities = translator.entities(doc.entities_in_block(&b.name), Some(&name));
+            let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
+            layout_attrs.push(attrs);
             LayoutSpace { name, entities }
         })
         .collect();
-    drawing.attrs = translator.attrs;
+
+    let mut attrs = Vec::new();
+    let mut ancestors = Vec::new();
+    collect_attrs(
+        &drawing,
+        &block_attrs,
+        "Model",
+        &drawing.entities,
+        &model_attrs,
+        Affine2d::IDENTITY,
+        None,
+        &mut ancestors,
+        &mut attrs,
+    );
+    for (layout, direct) in drawing.layouts.iter().zip(&layout_attrs) {
+        collect_attrs(
+            &drawing,
+            &block_attrs,
+            &layout.name,
+            &layout.entities,
+            direct,
+            Affine2d::IDENTITY,
+            None,
+            &mut ancestors,
+            &mut attrs,
+        );
+    }
+    drawing.attrs = attrs;
     Ok(drawing)
 }
 
@@ -164,21 +198,82 @@ fn resolve_linetype(name: &str) -> ResolvedLineType {
 
 // ── Entities ────────────────────────────────────────────────────────────────
 
+struct RawAttr {
+    block_name: SmolStr,
+    style: RawStyle,
+    handle: u64,
+    pos: Point,
+    values: Vec<(SmolStr, SmolStr)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_attrs(
+    drawing: &Drawing,
+    block_attrs: &[Vec<RawAttr>],
+    layout: &str,
+    entities: &[CadEntity],
+    direct: &[RawAttr],
+    xform: Affine2d,
+    parent: Option<&EffectiveStyle>,
+    ancestors: &mut Vec<u32>,
+    out: &mut Vec<AttrInstance>,
+) {
+    for raw in direct {
+        out.push(AttrInstance {
+            layout: SmolStr::new(layout),
+            block_name: raw.block_name.clone(),
+            layer: resolve_effective_style(drawing, &raw.style, parent).layer,
+            handle: raw.handle,
+            pos: xform.apply(raw.pos),
+            values: raw.values.clone(),
+        });
+    }
+    for entity in entities {
+        if !entity.visible {
+            continue;
+        }
+        let Some(grid) = InsertGrid::new(&entity.kind, &drawing.blocks, xform) else {
+            continue;
+        };
+        if ancestors.contains(&grid.block_idx) {
+            continue;
+        }
+        let style = resolve_effective_style(drawing, &entity.style, parent);
+        ancestors.push(grid.block_idx);
+        let block = &drawing.blocks[grid.block_idx as usize];
+        let nested = &block_attrs[grid.block_idx as usize];
+        for row in 0..grid.rows {
+            for col in 0..grid.cols {
+                collect_attrs(
+                    drawing,
+                    block_attrs,
+                    layout,
+                    &block.entities,
+                    nested,
+                    grid.cell_xform(col, row),
+                    Some(&style),
+                    ancestors,
+                    out,
+                );
+            }
+        }
+        ancestors.pop();
+    }
+}
+
 struct Translator<'a> {
     doc: &'a CadDocument,
     block_index: &'a BTreeMap<SmolStr, u32>,
     skipped: BTreeMap<SmolStr, usize>,
-    attrs: Vec<AttrInstance>,
 }
 
 impl Translator<'_> {
-    /// `current_space` names the layout being translated; `None` inside block definitions.
     fn entities<'e>(
         &mut self,
         source: impl Iterator<Item = &'e EntityType>,
-        current_space: Option<&str>,
-    ) -> Vec<CadEntity> {
+    ) -> (Vec<CadEntity>, Vec<RawAttr>) {
         let mut out = Vec::new();
+        let mut attrs = Vec::new();
         for e in source {
             match self.kind(e) {
                 Some(kind) => out.push(CadEntity {
@@ -197,15 +292,12 @@ impl Translator<'_> {
                 visible: !a.common.invisible && !a.flags.invisible,
                 kind: attribute_kind(a),
             }));
-            if let Some(space) = current_space
-                && !i.attributes.is_empty()
-            {
-                self.attrs.push(AttrInstance {
-                    layout: SmolStr::new(space),
+            if !i.attributes.is_empty() {
+                attrs.push(RawAttr {
                     block_name: SmolStr::new(&i.block_name),
-                    layer: self.style(&i.common).layer,
+                    style: self.style(&i.common),
                     handle: i.common.handle.value(),
-                    pos: xy(i.insert_point),
+                    pos: ocs(i.normal, i.insert_point.z).apply(xy(i.insert_point)),
                     values: i
                         .attributes
                         .iter()
@@ -214,7 +306,7 @@ impl Translator<'_> {
                 });
             }
         }
-        out
+        (out, attrs)
     }
 
     /// `ByLayer` / `ByBlock` stay symbolic; `spatial::resolve_effective_style` inherits them.
@@ -333,7 +425,7 @@ impl Translator<'_> {
             EntityType::Insert(i) => self.insert_kind(i)?,
             // The anonymous `*D` block holds the drawn dimension in its owner's coordinates.
             EntityType::Dimension(d) => self
-                .block_at(&d.base().block_name, Point::ZERO, 0.0, Affine2d::IDENTITY)
+                .non_empty_block_at(&d.base().block_name, Point::ZERO, 0.0, Affine2d::IDENTITY)
                 .or_else(|| self.dimension_text(d.base()))?,
             EntityType::Table(t) => {
                 let dir = t.horizontal_direction;
@@ -384,6 +476,18 @@ impl Translator<'_> {
         self.block_index.get(block.name.as_str()).copied()
     }
 
+    fn non_empty_block_at(
+        &self,
+        name: &str,
+        origin: Point,
+        rotation: f64,
+        ocs: Affine2d,
+    ) -> Option<EntityKind> {
+        let block = self.doc.block_records.get(name)?;
+        self.doc.entities_in_block(&block.name).next()?;
+        self.block_at(&block.name, origin, rotation, ocs)
+    }
+
     /// A single unscaled placement of the block `name`.
     fn block_at(
         &self,
@@ -406,7 +510,7 @@ impl Translator<'_> {
         })
     }
 
-    /// Text of a dimension saved without its `*D` block.
+    /// Text of a dimension saved without a populated `*D` block.
     fn dimension_text(&self, d: &DimensionBase) -> Option<EntityKind> {
         let measured = if d.is_angular() {
             format!("{:.2}°", d.actual_measurement.to_degrees())
@@ -414,7 +518,6 @@ impl Translator<'_> {
             format!("{:.2}", d.actual_measurement)
         };
         let content = match d.text.as_str() {
-            "" | "<>" if d.actual_measurement == 0.0 => return None,
             "" => measured,
             // `<>` stands for the measured value.
             text => parse_mtext(&text.replace("<>", &measured), true).to_plain_text(),

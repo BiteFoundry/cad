@@ -552,7 +552,7 @@ fn diff(call: &Call) -> McpResult<Value> {
         "by_layer": by_layer,
         "cluster_count": cluster_count,
         "clusters": report.clusters,
-        "text_change_count": text_change_count,
+        "total_text_changes": text_change_count,
         "text_changes": report.text_changes,
         "takeoff": {
             "out_unit": delta.out_unit.short_name(),

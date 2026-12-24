@@ -402,15 +402,14 @@ fn cli_attrs_grep_and_diff_changes_end_to_end() {
     let wb = XlsxWorkbook::open(&xlsx).unwrap();
     assert_eq!(wb.sheet_names(), ["MyBlock", "my_block_v2"]);
 
-    // 2. `cad grep --json` returns structured matches.
+    // 2. `cad grep --json` returns a top-level JSON array of matches.
     let out = Command::new(bin)
         .args(["grep", AC1032, "MULTILEADER", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["files_scanned"], 1);
-    assert_eq!(json["matches"].as_array().unwrap().len(), 15);
+    assert_eq!(json.as_array().unwrap().len(), 15);
 
     // 3. `cad diff --xlsx` prints `old -> new` text changes and writes the 5th `Changes` sheet.
     let dxf = |note: &str| {
@@ -450,4 +449,72 @@ fn cli_attrs_grep_and_diff_changes_end_to_end() {
     );
     let changes = wb.read_sheet("Changes").unwrap();
     assert_eq!(changes.max_row, 2);
+}
+
+#[test]
+fn nested_block_attributes_are_extracted_with_world_coords_and_effective_layer() {
+    let dir = work_dir("nested_attrs");
+    let path = dir.join("nested.dxf");
+    let body = "0 SECTION\n2 TABLES\n0 TABLE\n2 BLOCK_RECORD\n5 1\n70 5
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 BLOCK_RECORD\n5 30\n2 TAG\n340 0
+        0 BLOCK_RECORD\n5 31\n2 FRAME\n340 0
+        0 BLOCK_RECORD\n5 32\n2 UNUSED\n340 0
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 TAG\n70 2\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 FRAME\n70 0\n10 0\n20 0
+        0 INSERT\n5 40\n8 0\n66 1\n2 TAG\n10 10\n20 20
+        0 ATTRIB\n5 41\n8 0\n10 10\n20 20\n40 2\n1 P-01\n2 EQ_NO\n70 0
+        0 SEQEND\n5 42\n8 0
+        0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 UNUSED\n70 0\n10 0\n20 0
+        0 INSERT\n5 50\n8 0\n66 1\n2 TAG\n10 99\n20 99
+        0 ATTRIB\n5 51\n8 0\n10 99\n20 99\n40 2\n1 GHOST\n2 EQ_NO\n70 0
+        0 SEQEND\n5 52\n8 0
+        0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 INSERT\n5 60\n8 EQUIP\n2 FRAME\n10 100\n20 200
+        0 INSERT\n5 61\n67 1\n8 SHEET\n2 FRAME\n10 300\n20 400
+        0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 A1\n330 1B
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC\n0 EOF";
+    let mut dxf = String::new();
+    for line in body.lines() {
+        let (code, value) = line.trim().split_once(' ').unwrap();
+        dxf.push_str(&format!("{code}\n{value}\n"));
+    }
+    fs::write(&path, dxf).unwrap();
+
+    let report = extract_attrs(&path, None).unwrap();
+    assert_eq!(report.sheets.len(), 1);
+    let tag = &report.sheets[0];
+    assert_eq!(tag.block_name, "TAG");
+    assert_eq!(tag.rows.len(), 2);
+    let summary: Vec<_> = tag
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r.layout.as_str(),
+                r.layer.as_str(),
+                r.x,
+                r.y,
+                r.values["EQ_NO"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("A1", "SHEET", 310.0, 420.0, "P-01"),
+            ("Model", "EQUIP", 110.0, 220.0, "P-01"),
+        ]
+    );
 }

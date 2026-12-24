@@ -496,14 +496,21 @@ fn attributes_follow_their_own_justification_and_visibility() {
 
 #[test]
 fn dimensions_without_a_block_fall_back_to_their_text() {
-    let d = load_entities(
+    let d = load_dxf(
         "dimension",
-        "0 DIMENSION\n8 0\n10 0\n20 5\n11 50\n21 5\n70 32\n42 100\n100 AcDbAlignedDimension
+        "0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *D1\n70 1\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 DIMENSION\n8 0\n10 0\n20 5\n11 50\n21 5\n70 32\n42 100\n100 AcDbAlignedDimension
         13 0\n23 0\n14 100\n24 0\n100 AcDbRotatedDimension
         0 DIMENSION\n8 0\n10 0\n20 5\n11 50\n21 9\n70 32\n1 <> TYP\n42 100\n100 AcDbAlignedDimension
-        13 0\n23 0\n14 100\n24 0\n100 AcDbRotatedDimension",
+        13 0\n23 0\n14 100\n24 0\n100 AcDbRotatedDimension
+        0 DIMENSION\n8 0\n2 *D1\n10 0\n20 5\n11 50\n21 13\n70 32\n42 0\n100 AcDbAlignedDimension
+        13 0\n23 0\n14 0\n24 0\n100 AcDbRotatedDimension
+        0 ENDSEC\n0 EOF",
     );
-    assert_eq!(texts(&d), ["100.00", "100.00 TYP"]);
+    assert_eq!(texts(&d), ["100.00", "100.00 TYP", "0.00"]);
     assert_eq!(numbers(&d.entities[0].kind)[..2], [50.0, 5.0]);
 }
 

@@ -662,7 +662,7 @@ fn run_grep(path: &Path, query: &str, json: bool, input_unit: Option<Unit>) -> R
         eprintln!("{}", err.error);
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(&report.matches)?);
     } else {
         for m in &report.matches {
             println!("{}", format_match(m));
