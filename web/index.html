@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="cad-token" content="__CAD_TOKEN__">
+<title>cad</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/styles.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="toolbar">
+  <div class="title"><strong id="file-name">…</strong><span id="file-meta"></span></div>
+  <div class="group" id="tools" role="toolbar" aria-label="도구">
+    <button data-tool="select" aria-pressed="true">선택</button>
+    <button data-tool="pan">이동</button>
+    <button data-tool="measure">거리</button>
+    <button data-tool="line">선 결함</button>
+    <button data-tool="polygon">면 결함</button>
+    <button data-tool="point">점 결함</button>
+    <select id="kind" aria-label="결함 종류"></select>
+    <button id="finish" class="primary" hidden>그리기 완료</button>
+  </div>
+  <div class="group"><button id="fit">전체 보기</button></div>
+  <div class="group" id="diff-group" hidden>
+    <button id="diff-toggle" aria-pressed="true">변경 비교</button>
+    <button id="cluster-prev" aria-label="이전 변경 구역">◀</button>
+    <span id="cluster-label"></span>
+    <button id="cluster-next" aria-label="다음 변경 구역">▶</button>
+    <span id="diff-counts"></span>
+  </div>
+  <div class="group end">
+    <button id="save" class="primary" disabled>저장</button>
+    <button data-export="docx">DOCX</button>
+    <button data-export="pdf">PDF</button>
+  </div>
+</header>
+<div id="conflict" class="banner" hidden>
+  <span>다른 곳에서 결함 기록이 변경되어 저장하지 못했습니다. 다시 불러오면 여기서 저장하지 않은 수정은 사라집니다.</span>
+  <button id="reload">다시 불러오기</button>
+</div>
+<main>
+  <aside class="panel" aria-label="레이어">
+    <h2>레이어 <span class="actions"><button id="layers-on">모두 켜기</button><button id="layers-off">모두 끄기</button></span></h2>
+    <ul id="layers"></ul>
+    <h2>물량</h2>
+    <div id="takeoff"></div>
+  </aside>
+  <section id="stage" aria-label="도면">
+    <canvas id="canvas"></canvas>
+    <svg id="overlay" aria-hidden="true"></svg>
+    <output id="coords"></output>
+    <output id="toast" role="status" hidden></output>
+  </section>
+  <aside class="panel" id="inspector" aria-label="속성"></aside>
+</main>
+</body>
+</html>
