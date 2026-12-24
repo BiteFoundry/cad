@@ -316,6 +316,7 @@ impl EntityKind {
 pub struct CadEntity {
     pub handle: u64,
     pub style: RawStyle,
+    pub visible: bool,
     pub kind: EntityKind,
 }
 

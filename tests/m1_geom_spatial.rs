@@ -40,6 +40,7 @@ fn entity(handle: u64, layer: &str, kind: EntityKind) -> CadEntity {
             layer: layer.into(),
             ..RawStyle::default()
         },
+        visible: true,
         kind,
     }
 }
@@ -731,6 +732,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
     let seg = |handle, style: RawStyle| CadEntity {
         handle,
         style,
+        visible: true,
         kind: EntityKind::Line {
             a: Point::ZERO,
             b: pt(1.0, 1.0),
@@ -757,6 +759,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                 vec![CadEntity {
                     handle: 4,
                     style: by_block.clone(),
+                    visible: true,
                     kind: insert(0, Point::ZERO),
                 }],
             ),
@@ -770,6 +773,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                     lineweight: LineWeightSpec::Mm(0.7),
                     linetype: LineTypeSpec::Resolved(ResolvedLineType::Hidden),
                 },
+                visible: true,
                 kind: insert(1, Point::ZERO),
             },
             seg(6, by_block),
@@ -791,7 +795,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
             style("WALL", red, 0.7, ResolvedLineType::Hidden, true),
             style("WALL", green, 0.5, ResolvedLineType::Center, true),
             style("PIPE", Rgba::BLACK, 0.5, ResolvedLineType::Center, false),
-            style("0", Rgba::WHITE, 0.18, ResolvedLineType::Solid, true),
+            style("0", Rgba::WHITE, 0.25, ResolvedLineType::Solid, true),
         ]
     );
     // Hiding the outer INSERT's layer hides everything below it.

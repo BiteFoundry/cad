@@ -622,7 +622,7 @@ pub fn resolve_effective_style(
     raw: &RawStyle,
     parent: Option<&EffectiveStyle>,
 ) -> EffectiveStyle {
-    const DEFAULT_LINEWEIGHT_MM: f32 = 0.18;
+    const DEFAULT_LINEWEIGHT_MM: f32 = 0.25;
     let layer = match parent {
         Some(p) if raw.layer == "0" => &p.layer,
         _ => &raw.layer,
@@ -707,7 +707,7 @@ impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
         }
         for i in hits {
             let (entity, bbox) = (&entities[i as usize], bboxes[i as usize]);
-            if bbox.is_empty() || self.is_culled(xform.apply_aabb(bbox)) {
+            if !entity.visible || bbox.is_empty() || self.is_culled(xform.apply_aabb(bbox)) {
                 continue;
             }
             if let Some(grid) = InsertGrid::new(&entity.kind, &self.drawing.blocks, xform) {
@@ -805,6 +805,68 @@ pub fn walk_all_leaves<'a>(drawing: &'a Drawing, on_leaf: &mut impl FnMut(Visite
         on_leaf,
     }
     .walk_model_space();
+}
+
+/// Traverse every visible `INSERT` / `MINSERT` placement (including nested and empty blocks,
+/// skipping cyclic block references), calling `on_insert(block_name, &effective_style, placements)`
+/// where `placements = cols * rows * parent_multiplier`.
+pub fn walk_all_inserts(
+    drawing: &Drawing,
+    on_insert: &mut impl FnMut(&str, &EffectiveStyle, usize),
+) {
+    fn visit_list(
+        drawing: &Drawing,
+        entities: &[CadEntity],
+        parent: Option<&EffectiveStyle>,
+        multiplier: usize,
+        ancestors: &mut Vec<u32>,
+        on_insert: &mut impl FnMut(&str, &EffectiveStyle, usize),
+    ) {
+        for entity in entities {
+            if !entity.visible {
+                continue;
+            }
+            if let EntityKind::Insert {
+                block_idx,
+                cols,
+                rows,
+                ..
+            } = entity.kind
+            {
+                let Some(block) = drawing.blocks.get(block_idx as usize) else {
+                    continue;
+                };
+                if ancestors.contains(&block_idx) {
+                    continue;
+                }
+                let style = resolve_effective_style(drawing, &entity.style, parent);
+                let count = usize::from(cols.max(1))
+                    .saturating_mul(usize::from(rows.max(1)))
+                    .saturating_mul(multiplier);
+                on_insert(block.name.as_str(), &style, count);
+                ancestors.push(block_idx);
+                visit_list(
+                    drawing,
+                    &block.entities,
+                    Some(&style),
+                    count,
+                    ancestors,
+                    on_insert,
+                );
+                ancestors.pop();
+            }
+        }
+    }
+
+    let mut ancestors = Vec::new();
+    visit_list(
+        drawing,
+        &drawing.entities,
+        None,
+        1,
+        &mut ancestors,
+        on_insert,
+    );
 }
 
 /// Find the nearest visible leaf entity within `tol` world units of `query` matching `layer_filter`.

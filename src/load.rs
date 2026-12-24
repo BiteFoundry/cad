@@ -158,6 +158,7 @@ impl Translator<'_> {
                 Some(kind) => out.push(CadEntity {
                     handle: e.common().handle.value(),
                     style: self.style(e.common()),
+                    visible: !e.common().invisible,
                     kind,
                 }),
                 None => *self.skipped.entry(e.entity_type().into()).or_insert(0) += 1,
