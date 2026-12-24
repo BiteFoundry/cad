@@ -580,13 +580,16 @@ function renderTools() {
   const tool = tab?.tool ?? "select";
   stage.dataset.tool = tool;
   $("finish").hidden = !draft.length;
+  $("finish").disabled = !canEditMarkup(tab);
   $("kind").hidden = !DEFECT_TOOLS.includes(tool);
+  $("kind").disabled = !canEditMarkup(tab);
   if (tab) $("kind").value = tab.defectKind;
   for (const button of $("tools").querySelectorAll("[data-tool]")) {
     button.setAttribute("aria-pressed", button.dataset.tool === tool);
     button.disabled = !tab || (DEFECT_TOOLS.includes(button.dataset.tool) && !canEditMarkup(tab));
   }
   $("fit").disabled = !tab;
+  $("reload").disabled = !tab || Boolean(tab.markupLoading || tab.locked);
 }
 
 document.addEventListener("keydown", (e) => {
@@ -629,10 +632,11 @@ const unsaved = (tab) => tab.edits !== tab.savedEdits;
 const unsettled = (tab) => unsaved(tab) || tab.pendingPhotos > 0;
 const canEditMarkup = (tab) => Boolean(tab && tab.markupReady && !tab.markupBlocked && !tab.locked);
 
-function syncMarkupLock(tab) {
-  if (DEFECT_TOOLS.includes(tab.tool) && !canEditMarkup(tab)) tab.tool = "select";
+function syncMarkupLock(tab, clearDraft = false) {
+  if (clearDraft && DEFECT_TOOLS.includes(tab.tool) && !canEditMarkup(tab)) tab.tool = "select";
   if (tab.id !== activeTabId) return;
-  if (!canEditMarkup(tab)) draft = [];
+  if (clearDraft && !canEditMarkup(tab)) draft = [];
+  renderTabs();
   renderTools();
   updateSaveButton(tab);
   renderDiffBar(tab);
@@ -642,7 +646,7 @@ function syncMarkupLock(tab) {
 
 function blockMarkup(tab, message) {
   tab.markupBlocked = message;
-  syncMarkupLock(tab);
+  syncMarkupLock(tab, true);
   toast(message);
 }
 
@@ -657,7 +661,6 @@ function selectDefect(id) {
 }
 
 function edited(tab, defect) {
-  if (!canEditMarkup(tab)) return;
   if (defect) defect.updated_at = new Date().toISOString();
   tab.edits += 1;
   updateSaveButton(tab);
@@ -718,27 +721,37 @@ function deleteSelected() {
 }
 
 async function loadMarkup(tab) {
-  if (!tab || tab.locked) return;
+  if (!tab || tab.locked || tab.markupLoading) return;
+  const seq = ++tab.markupSeq;
+  tab.markupLoading = true;
   tab.markupReady = false;
   tab.markupBlocked = null;
-  syncMarkupLock(tab);
+  syncMarkupLock(tab, true);
   try {
-    tab.markup = await apiJson(`/api/markup?${tabQuery(tab)}`);
-    tab.markupReady = true;
-  } catch (e) {
-    // The defects beside this drawing are those of another drawing with the same name.
-    if (e.status !== 409) throw e;
-    tab.markupBlocked = e.message;
+    try {
+      const loaded = await apiJson(`/api/markup?${tabQuery(tab)}`);
+      if (seq !== tab.markupSeq) return;
+      tab.markup = loaded;
+      tab.markupReady = true;
+    } catch (e) {
+      if (seq !== tab.markupSeq) return;
+      // The defects beside this drawing are those of another drawing with the same name.
+      if (e.status !== 409) throw e;
+      tab.markupBlocked = e.message;
+    }
+    tab.savedEdits = tab.edits;
+    tab.conflict = false;
+    if (!selectedDefect(tab)) tab.selectedId = null;
+  } finally {
+    if (seq === tab.markupSeq) tab.markupLoading = false;
+    updateSaveButton(tab);
+    if (tab.id === activeTabId) {
+      $("conflict").hidden = !tab.conflict;
+      renderTools();
+      renderInspector();
+      requestPaint();
+    }
   }
-  tab.savedEdits = tab.edits;
-  tab.conflict = false;
-  if (!selectedDefect(tab)) tab.selectedId = null;
-  updateSaveButton(tab);
-  if (tab.id !== activeTabId) return;
-  $("conflict").hidden = true;
-  renderTools();
-  renderInspector();
-  requestPaint();
 }
 
 /** Resolves to whether the defects of `tab` are now on disk. */
@@ -1110,6 +1123,8 @@ function createTabState(id, info) {
     markup: { etag: null, file: { defects: [] } },
     /** Whether the defects on disk were read, and if not because they are another drawing's, why. */
     markupReady: false,
+    markupLoading: false,
+    markupSeq: 0,
     markupBlocked: null,
     locked: false,
     conflict: false,
@@ -1125,10 +1140,14 @@ function createTabState(id, info) {
   };
 }
 
+const closingTabs = new Set();
+
 /** Bring a tab of the workspace to the front, reading its drawing the first time. */
 async function openTab(id) {
+  if (closingTabs.has(id)) return;
   if (!tabsMap.has(id)) {
     const info = await apiJson(`/api/info?tab=${encodeURIComponent(id)}`);
+    if (closingTabs.has(id) || !workspace.tabs.some((tab) => tab.id === id)) return;
     // A second click on the tab may have made it meanwhile.
     if (!tabsMap.has(id)) {
       const tab = createTabState(id, info);
@@ -1136,6 +1155,7 @@ async function openTab(id) {
       run(() => loadMarkup(tab));
     }
   }
+  if (closingTabs.has(id) || !tabsMap.has(id)) return;
   if (id !== activeTabId) activateTab(id);
 }
 
@@ -1209,13 +1229,14 @@ function renderActiveTab() {
 function renderTabs() {
   $("tabs").replaceChildren(...workspace.tabs.map(({ id, file, old_file, diff_mode }) => {
     const state = tabsMap.get(id);
+    const busy = closingTabs.has(id) || Boolean(state?.locked);
     const classes = ["tab", id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
     return el("div", { id: `tab-${id}`, className: classes.filter(Boolean).join(" ") },
-      el("button", { className: "tab-open", title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
+      el("button", { className: "tab-open", disabled: busy, title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
         el("span", { className: "dirty", title: "저장하지 않은 결함 기록" }),
         el("span", { className: "name", textContent: file }),
         ...(diff_mode ? [el("span", { className: "tag", textContent: "비교" })] : [])),
-      el("button", { className: "tab-close", ariaLabel: `${file} 닫기`, textContent: "×", onclick: () => run(() => closeTab(id)) }));
+      el("button", { className: "tab-close", disabled: busy, ariaLabel: `${file} 닫기`, textContent: "×", onclick: () => run(() => closeTab(id)) }));
   }));
 }
 
@@ -1231,23 +1252,30 @@ function applyWorkspace(next) {
 
 async function closeTab(id) {
   const tab = tabsMap.get(id);
-  if (tab?.locked) return;
+  if (closingTabs.has(id) || tab?.locked) return;
   if (tab && unsettled(tab) && !confirm(UNSAVED)) return;
+  closingTabs.add(id);
   if (tab) {
     tab.locked = true;
-    syncMarkupLock(tab);
+    syncMarkupLock(tab, false);
+  } else {
+    renderTabs();
   }
   const at = workspace.tabs.findIndex((t) => t.id === id);
   let closed;
   try {
     closed = await apiJson(`/api/tabs/${encodeURIComponent(id)}`, { method: "DELETE" });
   } catch (e) {
+    closingTabs.delete(id);
     if (tab) {
       tab.locked = false;
-      syncMarkupLock(tab);
+      syncMarkupLock(tab, false);
+    } else {
+      renderTabs();
     }
     throw e;
   }
+  closingTabs.delete(id);
   applyWorkspace(closed.workspace);
   if (id !== activeTabId) return;
   activateTab(null);
@@ -1257,16 +1285,16 @@ async function closeTab(id) {
 
 /** Compare the two drawings of a Diff tab the other way round. The server gives that a new tab. */
 async function swapTab(tab) {
-  if (!tab || tab.locked) return;
+  if (!tab || tab.locked || closingTabs.has(tab.id)) return;
   if (unsettled(tab) && !confirm(UNSAVED)) return;
   tab.locked = true;
-  syncMarkupLock(tab);
+  syncMarkupLock(tab, false);
   let swapped;
   try {
     swapped = await apiJson(`/api/tabs/${encodeURIComponent(tab.id)}/swap`, { method: "POST" });
   } catch (e) {
     tab.locked = false;
-    syncMarkupLock(tab);
+    syncMarkupLock(tab, false);
     throw e;
   }
   const inFront = tab.id === activeTabId;
