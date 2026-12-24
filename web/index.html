@@ -43,6 +43,10 @@
     <span id="file-meta"></span>
     <button id="save" class="primary" hidden>저장</button>
     <button id="export" class="ghost" popovertarget="export-menu">내보내기</button>
+    <button class="icon-btn" data-toggle-theme aria-label="테마 전환" title="라이트 / 다크 전환">
+      <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
+      <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
+    </button>
     <button id="toggle-inspector" class="icon-btn" aria-pressed="false" aria-label="속성 패널 (Ctrl+1)" title="속성 패널 (Ctrl+1)">
       <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg>
     </button>
@@ -139,6 +143,10 @@
       </div>
     </div>
     <div id="empty-state">
+      <button class="icon-btn empty-theme-btn" data-toggle-theme aria-label="테마 전환" title="라이트 / 다크 전환">
+        <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
+        <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
+      </button>
       <h1>DWG · DXF 도면을 놓으세요</h1>
       <p>1개 뷰어 · 2개 변경 비교 · 폴더 속성 및 검색</p>
       <div class="empty-actions">

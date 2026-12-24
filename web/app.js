@@ -42,8 +42,9 @@ let workspace = { tabs: [], folder: null };
 const tabsMap = new Map();
 let activeTabId = null;
 const cur = () => tabsMap.get(activeTabId) ?? null;
-/** Camera and stage size the canvas was drawn for. */
+/** Camera and stage size the canvas was drawn for, and the last decoded viewport for instant theme redraw. */
 let frame = null;
+let lastCadv = null;
 let ruler = [];
 let draft = [];
 let hover = null;
@@ -248,6 +249,7 @@ async function refresh(tab) {
     const res = await api(`/api/viewport?${params}`, { signal: controller.signal });
     const cadv = parseCadv(await res.arrayBuffer());
     if (request !== controller || tab.id !== activeTabId) return;
+    lastCadv = cadv;
     draw(cadv, next, dpr);
     frame = next;
     placeCanvas();
@@ -329,9 +331,14 @@ function draw(cadv, view, dpr) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
-/** Black linework is lifted off the dark background, as in RenderTheme::Dark. */
+/** Lift dark linework on dark obsidian, and ink bright linework on light vellum (as in src/render.rs). */
 function cssColor({ r, g, b, a }) {
-  if (Math.max(r, g, b) < 64) [r, g, b] = [0xd1, 0xd5, 0xdb];
+  if (document.documentElement.dataset.theme === "light") {
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (luminance >= 200) [r, g, b] = [0x18, 0x18, 0x1b];
+  } else if (Math.max(r, g, b) < 64) {
+    [r, g, b] = [0xd1, 0xd5, 0xdb];
+  }
   return `rgb(${r} ${g} ${b} / ${a / 255})`;
 }
 
@@ -1191,6 +1198,7 @@ function activateTab(id, fitInitial = false) {
   ruler = [];
   hover = null;
   frame = null;
+  lastCadv = null;
   lastMidClick = null;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1603,6 +1611,35 @@ function toggleSidebar() {
   $("toggle-sidebar").setAttribute("aria-pressed", !hidden);
 }
 
+function setTheme(next) {
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem("cad-theme", next);
+  } catch {
+    // Private browsing or blocked storage.
+  }
+  const label = next === "light" ? "다크 모드로 전환" : "라이트 모드로 전환";
+  for (const btn of document.querySelectorAll("[data-toggle-theme]")) {
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+  if (lastCadv && frame && cur()) {
+    draw(lastCadv, frame, window.devicePixelRatio);
+    requestPaint();
+  }
+}
+
+function toggleTheme() {
+  setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+}
+
+try {
+  const saved = localStorage.getItem("cad-theme");
+  if (saved === "light" || saved === "dark") setTheme(saved);
+} catch {
+  // Default dark.
+}
+
 /** AutoCAD aliases. `tab` marks those that need a drawing in front. */
 const COMMANDS = [
   { alias: "ZE", label: "전체 보기", tab: true, run: () => fitTo(cur(), cur().info.world_bbox) },
@@ -1616,6 +1653,7 @@ const COMMANDS = [
   { alias: "OPEN", label: "도면 열기", run: () => pickFiles("file") },
   { alias: "FOLDER", label: "폴더 열기", run: () => pickFiles("folder") },
   { alias: "INSPECTOR", label: "속성 패널 켜기 / 끄기", tab: true, run: toggleInspector },
+  { alias: "THEME", label: "라이트 / 다크 테마 전환", run: toggleTheme },
   { alias: "EXPORT", label: "내보내기", anyData: true, run: () => $("export-menu").showPopover() },
 ];
 let chosen = 0;
@@ -1761,6 +1799,10 @@ $("cmd-input").addEventListener("keydown", (e) => {
 });
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-toggle-theme]")) {
+    toggleTheme();
+    return;
+  }
   const kind = e.target.closest("[data-open]")?.dataset.open;
   if (kind) pickFiles(kind);
 });
