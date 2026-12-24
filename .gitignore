@@ -8,3 +8,6 @@
 *.svg
 /web/node_modules
 /web/dist
+/.gemini/
+/.impeccable/config.local.json
+/.impeccable/hook.cache.json
