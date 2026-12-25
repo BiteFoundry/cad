@@ -957,6 +957,7 @@ summary:hover { color: var(--text); }
   gap: 6px;
 }
 .empty-links { display: inline-flex; align-items: center; gap: 14px; }
+.empty-legal { margin: 8px 0 0; font-size: 11px; color: var(--muted); opacity: 0.85; line-height: 1.45; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .quiet-link { color: var(--secondary); text-underline-offset: 2px; }
 .quiet-link:hover { color: var(--text); }
 .inline-btn { padding: 0; border: 0; border-radius: 0; text-decoration: underline; }

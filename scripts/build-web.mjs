@@ -28,6 +28,7 @@ const COPIES = [
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),
   ["fixtures/open/contoso-cc0/Ground.dwg", "samples/Ground.dwg"],
+  ["THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"],
 ];
 
 const root = resolve(fileURLToPath(import.meta.url), "../..");

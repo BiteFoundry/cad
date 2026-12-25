@@ -60,6 +60,7 @@ const I18N_JS: &str = include_str!("../web/i18n.js");
 const TRANSPORT_JS: &str = include_str!("../web/transport.js");
 const MARKUP_STORE_JS: &str = include_str!("../web/markup-store.js");
 const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
+const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
 const PUBLIC_SANS_LATIN: &[u8] = include_bytes!("../web/fonts/public-sans-latin.woff2");
 const PUBLIC_SANS_LATIN_EXT: &[u8] = include_bytes!("../web/fonts/public-sans-latin-ext.woff2");
 const TOKEN_SLOT: &str = "__CAD_TOKEN__";
@@ -197,6 +198,10 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
             asset("text/javascript; charset=utf-8", MARKUP_STORE_JS),
         )
         .route("/favicon.svg", asset("image/svg+xml", FAVICON_SVG))
+        .route(
+            "/THIRD_PARTY_NOTICES.txt",
+            asset("text/plain; charset=utf-8", THIRD_PARTY_NOTICES),
+        )
         .route(
             "/fonts/public-sans-latin.woff2",
             get(|| async {

@@ -54,4 +54,6 @@ cargo machete
 
 ## License
 
-MIT. Open-licensed test drawings under `fixtures/open/` are documented in [fixtures/THIRD_PARTY_FIXTURES.md](fixtures/THIRD_PARTY_FIXTURES.md).
+[MIT](LICENSE). Third-party dependency notices (including `acadrust` under MPL-2.0 and `occt-import-js` under LGPL-2.1) are documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), and open-licensed test drawings under `fixtures/open/` are documented in [fixtures/THIRD_PARTY_FIXTURES.md](fixtures/THIRD_PARTY_FIXTURES.md).
+
+AutoCAD and DWG are trademarks of Autodesk, Inc. This project is not affiliated with Autodesk.
