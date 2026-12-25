@@ -689,6 +689,20 @@ body.is-blank .empty-corner { display: inline-flex; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+/* The spaces of a drawing with Paper Space layouts: a strip that scrolls on its own, never the page. */
+.layout-tabs {
+  display: inline-flex;
+  gap: 2px;
+  max-width: 48%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-right: 8px;
+  border-right: 1px solid var(--rule);
+}
+.layout-tabs button { flex: none; padding: 1px 8px; border-radius: 4px; color: var(--muted); }
+.layout-tabs button[aria-pressed="true"] { background: var(--accent-tint); color: var(--text); }
+/* Inside the button, where the strip does not clip it. */
+.layout-tabs button:focus-visible { outline-offset: -2px; }
 #coords { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #iso-pill { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--text); }
 #iso-pill b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
@@ -697,6 +711,7 @@ body.is-blank .empty-corner { display: inline-flex; }
 #rot-pill { flex: none; color: var(--text); }
 @media (max-width: 560px) {
   #grid-pill { display: none; }
+  .layout-tabs { max-width: 55%; }
 }
 #folder-badge { overflow: hidden; text-overflow: ellipsis; }
 .status-right { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }

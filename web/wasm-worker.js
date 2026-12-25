@@ -94,12 +94,12 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "GET /api/viewport") {
     const view = new Float64Array(["min_x", "min_y", "max_x", "max_y"].map(number));
     const [mode, layers] = [query.get("mode"), query.get("layers")];
-    const cadv = engine.viewport_cadv(tab, view, number("px_w"), number("px_h"), mode, layers);
+    const cadv = engine.viewport_cadv(tab, view, number("px_w"), number("px_h"), mode, layers, query.get("layout"));
     return binary(cadv, "application/octet-stream");
   }
   if (at === "GET /api/pick") {
     const [mode, layers] = [query.get("mode"), query.get("layers")];
-    return json(engine.pick_json(tab, number("x"), number("y"), number("tol"), mode, layers));
+    return json(engine.pick_json(tab, number("x"), number("y"), number("tol"), mode, layers, query.get("layout")));
   }
   if (at === "GET /api/attrs") return json(engine.attrs_json(query.get("scope"), tab));
   if (at === "GET /api/grep") return json(engine.grep_json(query.get("q") ?? "", query.get("scope"), tab));
@@ -125,7 +125,7 @@ async function answer({ method, path, headers, body, parts }) {
     const kind = query.get("kind") ?? "";
     if (FONT_KINDS.has(kind)) await ensureFont();
     const utc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-    const bytes = engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"));
+    const bytes = engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"));
     const { extension, content_type: type } = JSON.parse(WasmEngine.export_file_type(kind));
     return binary(bytes, type, { "Content-Disposition": `attachment; filename="cad-export.${extension}"` });
   }

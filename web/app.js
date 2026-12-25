@@ -187,7 +187,10 @@ function run(action) {
 
 /** The visibility filter sent with both /api/viewport and /api/pick. */
 function visibilityParams(tab, values) {
-  const params = new URLSearchParams({ ...values, mode: tab.mode, tab: tab.id });
+  // A layout is always seen as drawn: the diff is of Model Space.
+  const paper = tab.layout !== "Model";
+  const params = new URLSearchParams({ ...values, mode: paper ? "normal" : tab.mode, tab: tab.id });
+  if (paper) params.set("layout", tab.layout);
   if (tab.layers.some((l) => l.on !== l.visible)) {
     params.set("layers", tab.layers.filter((l) => l.on).map((l) => l.name).join(","));
   }
@@ -503,14 +506,16 @@ function paintOverlay() {
     nodes.push(svg("polygon", { points: path([[x0, y1], [x1, y1], [x1, y0], [x0, y0]]), class: name }));
   };
 
-  if (tab.mode === "diff" && tab.cluster >= 0) rect(tab.info.clusters[tab.cluster], "cluster");
+  // Defects and the zones of a diff are of Model Space.
+  const inModel = tab.layout === "Model";
+  if (inModel && tab.mode === "diff" && tab.cluster >= 0) rect(tab.info.clusters[tab.cluster], "cluster");
   if (tab.picked) rect(tab.picked.bbox, "pick");
   if (tab.searchHit) {
     const [x, y] = toScreen(tab.searchHit);
     nodes.push(svg("rect", { x: x - 14, y: y - 14, width: 28, height: 28, class: "search-hit" }));
   }
 
-  for (const defect of tab.markup.file.defects) {
+  for (const defect of inModel ? tab.markup.file.defects : []) {
     const isSelected = defect.id === tab.selectedId;
     const group = svg("g", { class: isSelected ? "is-selected" : "", "data-kind": defect.kind });
     const [x, y] = toScreen(defect.points[0]);
@@ -759,7 +764,7 @@ function endPointer(e) {
     lastMidClick = { x, y, at };
     if (last && at - last.at <= MID_DOUBLE_MS && Math.hypot(x - last.x, y - last.y) <= MID_DOUBLE_PX) {
       lastMidClick = null;
-      fitTo(tab, tab.info.world_bbox);
+      fitTo(tab, spaceBbox(tab));
     }
   }
 }
@@ -857,7 +862,7 @@ function setTool(next) {
   }
   const tab = cur();
   if (!tab) return;
-  if (DEFECT_TOOLS.includes(next) && !canEditMarkup(tab)) return;
+  if (DEFECT_TOOLS.includes(next) && !canDrawMarkup(tab)) return;
   tab.pickSeq += 1;
   tab.tool = next;
   draft = [];
@@ -883,14 +888,14 @@ function renderTools() {
   if (model) $("view-3d").value = "";
   $("defect-bar").hidden = !tab || !inDefect;
   $("defect-toggle").setAttribute("aria-pressed", inDefect);
-  $("defect-toggle").disabled = !canEditMarkup(tab);
+  $("defect-toggle").disabled = !canDrawMarkup(tab);
   $("finish").hidden = !draft.length;
-  $("finish").disabled = !canEditMarkup(tab);
-  $("kind").disabled = !canEditMarkup(tab);
+  $("finish").disabled = !canDrawMarkup(tab);
+  $("kind").disabled = !canDrawMarkup(tab);
   if (tab) $("kind").value = tab.defectKind;
   for (const button of $("tools").querySelectorAll("[data-tool]")) {
     button.setAttribute("aria-pressed", button.dataset.tool === tool);
-    button.disabled = (!tab && !model) || (DEFECT_TOOLS.includes(button.dataset.tool) && !canEditMarkup(tab));
+    button.disabled = (!tab && !model) || (DEFECT_TOOLS.includes(button.dataset.tool) && !canDrawMarkup(tab));
   }
   $("fit").disabled = !tab;
   $("tool-hint").hidden = !tab || tool !== "measure";
@@ -920,7 +925,7 @@ function toggleEdges() {
 /** Zoom to all of the drawing or the model in front. */
 function fitView() {
   if (cur3d()) viewer3d.fit();
-  else fitTo(cur(), cur().info.world_bbox);
+  else fitTo(cur(), spaceBbox(cur()));
 }
 
 document.addEventListener("keydown", (e) => {
@@ -1010,6 +1015,8 @@ const unsaved = (tab) => tab.edits !== tab.savedEdits;
 /** Whether closing `tab` now loses defects, or a photo on its way to the server. */
 const unsettled = (tab) => unsaved(tab) || tab.pendingPhotos > 0;
 const canEditMarkup = (tab) => Boolean(tab && tab.markupReady && !tab.markupBlocked && !tab.locked);
+/** Defects are drawn in Model Space only: their points are its coordinates, not a sheet's. */
+const canDrawMarkup = (tab) => canEditMarkup(tab) && tab.layout === "Model";
 
 function syncMarkupLock(tab, clearDraft = false) {
   if (clearDraft && DEFECT_TOOLS.includes(tab.tool) && !canEditMarkup(tab)) tab.tool = "select";
@@ -1366,9 +1373,12 @@ async function exportFile(kind) {
     // Reports are made from the saved file.
     if (unsaved(tab) && !(await save(tab))) return;
   }
-  const res = await api(`/api/export?kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}`, { method: "POST" });
+  // The drawing PDF is of the space in front.
+  const layout = kind === "drawing_pdf" && tab.layout !== "Model" ? tab.layout : null;
+  const query = `kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}${layout ? `&layout=${encodeURIComponent(layout)}` : ""}`;
+  const res = await api(`/api/export?${query}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
-  download(await res.blob(), `${stem}${EXPORTS[kind]}`);
+  download(await res.blob(), layout ? `${stem}-${layout.replace(/[<>:"/\\|?*]+/g, "_")}.pdf` : `${stem}${EXPORTS[kind]}`);
   track("app", `export:${kind}`);
 }
 
@@ -1563,6 +1573,7 @@ function defectList(tab) {
   }
   const item = (d) => el("li", {}, el("button", {
     onclick: () => {
+      setLayout(tab, "Model");
       flight += 1;
       [tab.cam.x, tab.cam.y] = d.points[0];
       cameraChanged();
@@ -1771,17 +1782,17 @@ function jumpItem(meta, value, onclick) {
     chevronIcon()));
 }
 
-/** A box around `(x, y)` that shows what is there. */
-function nearBox({ world_bbox: world, unit_to_m: toM }, x, y) {
+/** A box around `(x, y)` that shows what is there, in a space of the extent `world`. */
+function nearBox(world, toM, x, y, isPaper = false) {
   const extent = Math.max(world.max_x - world.min_x, world.max_y - world.min_y);
-  // At least 250 mm to each side.
-  const half = Math.max(extent * 0.035, 0.25 / toM);
+  // At least 250 mm to each side, and of a sheet more of it but at least 100 mm: a title block is read whole.
+  const half = isPaper ? Math.max(extent * 0.15, 0.1 / toM) : Math.max(extent * 0.035, 0.25 / toM);
   return { min_x: x - half, min_y: y - half, max_x: x + half, max_y: y + half };
 }
 
 /** A box that shows all of the changed text `c`, or what is around its point when it has no extent. */
 function textChangeBox(info, { bbox, x, y }) {
-  if (!bbox) return nearBox(info, x, y);
+  if (!bbox) return nearBox(info.world_bbox, info.unit_to_m, x, y);
   const pad = Math.max(bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y, 0.5 / info.unit_to_m) * 0.5;
   return { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad };
 }
@@ -1797,7 +1808,10 @@ function renderCompare(tab) {
   $("change-list").replaceChildren(...changes.map((c) => jumpItem([
     el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
     el("span", { className: "layer", textContent: c.layer }),
-  ], value(c), () => flyTo(tab, textChangeBox(tab.info, c)))));
+  ], value(c), () => {
+    setLayout(tab, "Model");
+    flyTo(tab, textChangeBox(tab.info, c));
+  })));
   $("zone-count").textContent = t("zoneCountUnit", { n: num(clusters.length, 0) });
   $("zone-list").replaceChildren(...clusters.map((c, i) =>
     jumpItem([t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
@@ -1813,13 +1827,14 @@ function renderDiffBar(tab) {
     .map((status) => el("span", { className: status, textContent: `${diffLabel(status)} ${num(summary[status])}` }));
   if (!counts.length) counts.push(el("span", { className: "none", textContent: t("noChanges") }));
   $("diff-counts").replaceChildren(...counts);
-  $("diff-toggle").setAttribute("aria-pressed", tab.mode === "diff");
+  $("diff-toggle").setAttribute("aria-pressed", tab.layout === "Model" && tab.mode === "diff");
   $("cluster-label").textContent = `${tab.cluster < 0 ? "–" : tab.cluster + 1} / ${clusters.length}`;
   $("cluster-prev").disabled = $("cluster-next").disabled = clusters.length === 0;
   $("swap").disabled = Boolean(tab.locked);
 }
 
 function showCluster(tab, index) {
+  setLayout(tab, "Model");
   tab.cluster = index;
   renderDiffBar(tab);
   fitTo(tab, tab.info.clusters[index], 1.4);
@@ -1836,18 +1851,22 @@ function stepCluster(step) {
 /** The state of a tab when it is first shown. Rendering it later changes none of this. */
 function createTabState(id, info) {
   const byName = new Map([...(info.diff_layers ?? []), ...info.layers].map((l) => [l.name, l]));
-  for (const l of info.takeoff.layers) {
-    if (!byName.has(l.layer)) {
-      byName.set(l.layer, { name: l.layer, color: "#999999", visible: true });
-    }
+  // Layers that no table declares: those of the takeoff, and those only a layout draws on.
+  const undeclared = [...info.takeoff.layers.map((l) => l.layer), ...(info.layouts ?? []).flatMap((l) => l.layers ?? [])];
+  for (const name of undeclared) {
+    if (!byName.has(name)) byName.set(name, { name, color: "#999999", visible: true });
   }
   const layers = [...byName.values()].map((l) => ({ ...l, on: l.visible }));
   layers.sort((a, b) => a.name.localeCompare(b.name, locale(), { numeric: true }));
+  /** The space shown: "Model" or a Paper Space layout, the first one when Model Space holds nothing. */
+  const layout = !info.world_bbox && info.layouts?.length ? info.layouts[0].name : "Model";
   /** World point at the stage center and CSS pixels per drawing unit. */
-  const cam = fitCam(info.world_bbox);
+  const cam = fitCam(spaceBbox({ info, layout }));
   return {
-    id, info, layers, cam,
+    id, info, layers, cam, layout,
     fitScale: cam.scale,
+    /** The camera and fit scale of each space that was left, by its name. */
+    cams: new Map(),
     /** The only layer shown and the visibility to go back to, after a click on its takeoff row. */
     isolated: null,
     mode: info.diff_mode ? "diff" : "normal",
@@ -1897,7 +1916,6 @@ async function openTab(id) {
       fresh = true;
       // Kept for what has to follow the first read of the defects.
       tab.markupPromise = loadMarkup(tab).catch((e) => toast(e.message));
-      if (info.paper_space_only) toast(t("paperSpaceOnly"));
     }
   }
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
@@ -1956,11 +1974,75 @@ function activateTab(id, fitInitial = false) {
   const tab = cur();
   if (!tab) return;
   if (fitInitial) {
-    Object.assign(tab.cam, fitCam(tab.info.world_bbox));
+    Object.assign(tab.cam, fitCam(spaceBbox(tab)));
     tab.fitScale = tab.cam.scale;
   }
   requestPaint();
   refresh(tab);
+}
+
+/** The extent of the space `name` of `tab`: Model Space, or a Paper Space layout. */
+function spaceBbox(tab, name = tab.layout) {
+  return name === "Model" ? tab.info.world_bbox : tab.info.layouts?.find((l) => l.name === name)?.bbox ?? null;
+}
+
+/**
+ * Show another space of the tab in front, with the camera it was left with or, for a jump, on `focusBox`.
+ * What the last space left on the stage goes first, and so does a defect tool: see canDrawMarkup.
+ */
+function setLayout(tab, nextLayout, focusBox = null) {
+  if (nextLayout === tab.layout) return;
+  tab.cams.set(tab.layout, { cam: { ...tab.cam }, fitScale: tab.fitScale });
+  flight += 1;
+  request?.abort();
+  clearTimeout(settleTimer);
+  frame = null;
+  lastCadv = null;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  draft = [];
+  ruler = newRuler();
+  snap = null;
+  tab.picked = null;
+  tab.selectedId = null;
+  tab.searchHit = null;
+  tab.pickSeq += 1;
+  if (DEFECT_TOOLS.includes(tab.tool)) tab.tool = "select";
+  tab.layout = nextLayout;
+  const cached = tab.cams.get(nextLayout);
+  const home = cached?.cam ?? fitCam(spaceBbox(tab));
+  tab.fitScale = cached?.fitScale ?? home.scale;
+  // A jump keeps the turn of the space it goes to, never that of the one it leaves.
+  Object.assign(tab.cam, focusBox ? fitCam(focusBox, 1.08, home.rot) : home);
+  renderLayoutTabs(tab);
+  renderTools();
+  renderDiffBar(tab);
+  renderInspector();
+  requestPaint();
+  refresh(tab);
+}
+
+/** The spaces of the drawing in front as tabs: Model Space when it holds anything, then each layout. */
+function renderLayoutTabs(tab) {
+  const layouts = tab?.info.layouts ?? [];
+  const spaces = layouts.length ? [...(tab.info.world_bbox ? ["Model"] : []), ...layouts.map((l) => l.name)] : [];
+  $("layout-tabs").hidden = !spaces.length;
+  $("layout-tabs").replaceChildren(...spaces.map((name) => {
+    const button = el("button", {
+      textContent: name === "Model" ? t("layoutModel") : name,
+      onclick: () => setLayout(tab, name),
+    });
+    button.setAttribute("aria-pressed", String(name === tab.layout));
+    return button;
+  }));
+}
+
+/** Show the layout after the one in front, or the first one from Model Space. */
+function nextLayout() {
+  const tab = cur();
+  const names = tab.info.layouts.map((l) => l.name);
+  setLayout(tab, names[(names.indexOf(tab.layout) + 1) % names.length]);
 }
 
 /** The unit of what is in front. A drawing has it as a choice, and is read again in the unit chosen. */
@@ -2049,6 +2131,7 @@ function renderActiveTab() {
   renderTabs();
   renderSide();
   renderTools();
+  renderLayoutTabs(tab);
   renderDiffBar(tab);
   renderLayers(tab);
   renderTakeoff(tab);
@@ -2534,7 +2617,7 @@ async function openFolderFile(file) {
   await openTab(opened.tab_id);
 }
 
-/** Go to an attribute or search row: its drawing, and its place when that is in Model Space. */
+/** Go to an attribute or search row: its drawing, the space it is in, and its place there. */
 async function jumpTo(scope, originTabId, row) {
   if (scope !== scopeOf(wantedScope)) return;
   if (scope === "folder") {
@@ -2544,14 +2627,18 @@ async function jumpTo(scope, originTabId, row) {
   }
   const tab = cur();
   if (!tab) return;
-  if (row.layout === "Model") {
-    tab.searchHit = [row.x, row.y];
-    flyTo(tab, nearBox(tab.info, row.x, row.y));
-  } else {
+  const target = row.layout || "Model";
+  if (!(target === "Model" ? tab.info.world_bbox !== null : tab.info.layouts.some((l) => l.name === target))) {
     tab.searchHit = null;
     requestPaint();
-    toast(t("layoutOnlyToast", { layout: row.layout }));
+    return;
   }
+  const box = nearBox(spaceBbox(tab, target), tab.info.unit_to_m, row.x, row.y, target !== "Model");
+  // Into another space at once: nothing of the one in front leads there.
+  if (target !== tab.layout) setLayout(tab, target, box);
+  else flyTo(tab, box);
+  tab.searchHit = [row.x, row.y];
+  requestPaint();
 }
 
 // ── Command palette & panels ────────────────────────────────────────────────
@@ -2710,6 +2797,8 @@ const COMMANDS = [
   { alias: "RIGHT", labelKey: "cmdRIGHT", mode: "3d", run: () => viewer3d.setViewPreset("right") },
   { alias: "ROTATE", labelKey: "cmdROTATE", mode: "2d", run: () => rotateBy(QUARTER_TURN) },
   { alias: "ROT0", labelKey: "cmdROT0", mode: "2d", run: () => rotateBy(-cur().cam.rot) },
+  { alias: "MODEL", labelKey: "cmdMODEL", mode: "model", run: () => setLayout(cur(), "Model") },
+  { alias: "LAYOUT", labelKey: "cmdLAYOUT", mode: "layout", run: nextLayout },
   { alias: "LAYISO", labelKey: "cmdLAYISO", mode: "2d", run: isolatePicked },
   { alias: "LAYON", labelKey: "cmdLAYON", mode: "doc", run: () => setAllLayers(true) },
   { alias: "LAYOFF", labelKey: "cmdLAYOFF", mode: "doc", run: () => setAllLayers(false) },
@@ -2724,7 +2813,10 @@ const COMMANDS = [
   { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", mode: "any", wasmOnly: true, run: openFeedback },
   { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
 ];
-const COMMAND_READY = { any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc, not3d: () => !cur3d() };
+const COMMAND_READY = {
+  any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc, not3d: () => !cur3d(),
+  model: () => Boolean(cur()?.info.world_bbox), layout: () => Boolean(cur()?.info.layouts?.length),
+};
 let chosen = 0;
 
 function isolatePicked() {
@@ -2790,7 +2882,7 @@ $("tools").addEventListener("click", (e) => {
 });
 $("defect-toggle").addEventListener("click", () => {
   const tab = cur();
-  if (!canEditMarkup(tab)) return;
+  if (!canDrawMarkup(tab)) return;
   setTool(DEFECT_TOOLS.includes(tab.tool) ? "select" : "line");
 });
 $("toggle-sidebar").addEventListener("click", toggleSidebar);
@@ -2816,6 +2908,12 @@ $("layer-filter").addEventListener("input", () => renderLayers(cur()));
 $("iso-clear").addEventListener("click", () => toggleIsolation(cur().isolated.name));
 $("diff-toggle").addEventListener("click", () => {
   const tab = cur();
+  if (tab.layout !== "Model") {
+    // From a layout the button leads to the diff, which is of Model Space.
+    tab.mode = "diff";
+    setLayout(tab, "Model");
+    return;
+  }
   tab.mode = tab.mode === "diff" ? "normal" : "diff";
   renderDiffBar(tab);
   visibilityChanged(tab);
