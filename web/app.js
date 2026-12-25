@@ -7,7 +7,7 @@ import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, lintMessage, lint
 import { deleteStoredMarkup, loadStoredMarkup, saveStoredMarkup } from "./markup-store.js";
 import { parseStl } from "./stl.js";
 import { createTransport } from "./transport.js";
-import { createViewer3d } from "./viewer3d.js";
+import { animateCamera3d, createViewer3d, resolveCamera3d } from "./viewer3d.js";
 
 /** Must match OVERSCAN in src/serve.rs. */
 const OVERSCAN = 1.3;
@@ -19,6 +19,7 @@ const PICK_TOL_PX = 6;
 const SNAP_PX = 10;
 const SNAP_END_BIAS_PX = 2;
 const QUARTER_TURN = Math.PI / 2;
+const RAD = Math.PI / 180;
 /** Capital height per em and descender depth in text heights, as in src/render.rs. */
 const CAP_HEIGHT_EM = 0.72;
 const DESCENDER = 0.35;
@@ -47,6 +48,8 @@ const MAX_ROWS = 500;
 const AGENT_LOG_MAX = 20;
 const AGENT_FOCUS_MS = 3000;
 const AGENT_PULSE_MS = 10000;
+/** How long the agent's 3D camera takes to turn to where it was sent. */
+const AGENT_ORBIT_MS = 450;
 const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff";
 
 const $ = (id) => document.getElementById(id);
@@ -398,17 +401,8 @@ async function refresh(tab) {
   const [width, height] = rotatedWorldSize(stage.clientWidth, stage.clientHeight, tab.cam.rot);
   const next = { ...tab.cam, width, height };
   const dpr = window.devicePixelRatio;
-  const [halfW, halfH] = [next.width / 2 / next.scale, next.height / 2 / next.scale];
-  const params = visibilityParams(tab, {
-    min_x: next.x - halfW,
-    min_y: next.y - halfH,
-    max_x: next.x + halfW,
-    max_y: next.y + halfH,
-    px_w: Math.ceil(next.width * OVERSCAN * dpr),
-    px_h: Math.ceil(next.height * OVERSCAN * dpr),
-  });
   try {
-    const res = await api(`/api/viewport?${params}`, { signal: controller.signal });
+    const res = await api(`/api/viewport?${viewportParams(tab, next, dpr)}`, { signal: controller.signal });
     const cadv = parseCadv(await res.arrayBuffer());
     if (request !== controller || tab.id !== activeTabId) return;
     lastCadv = cadv;
@@ -424,15 +418,28 @@ async function refresh(tab) {
   }
 }
 
-function draw(cadv, view, dpr) {
+/** The query of /api/viewport for `view`: a camera and the size of its upright bitmap, which is drawn with overscan. */
+function viewportParams(tab, view, dpr) {
+  const [halfW, halfH] = [view.width / 2 / view.scale, view.height / 2 / view.scale];
+  return visibilityParams(tab, {
+    min_x: view.x - halfW,
+    min_y: view.y - halfH,
+    max_x: view.x + halfW,
+    max_y: view.y + halfH,
+    px_w: Math.ceil(view.width * OVERSCAN * dpr),
+    px_h: Math.ceil(view.height * OVERSCAN * dpr),
+  });
+}
+
+/** Draw a viewport upright on `target`: the canvas of the stage, or one that is turned onto another canvas afterwards. */
+function draw(cadv, view, dpr, target = canvas, diffFilter = cur().mode === "diff" ? cur().diffStatuses : null) {
   const width = Math.ceil(view.width * OVERSCAN * dpr);
   const height = Math.ceil(view.height * OVERSCAN * dpr);
-  canvas.width = width;
-  canvas.height = height;
-  canvas.style.width = `${width / dpr}px`;
-  canvas.style.height = `${height / dpr}px`;
-  const ctx = canvas.getContext("2d");
-  const tab = cur();
+  target.width = width;
+  target.height = height;
+  target.style.width = `${width / dpr}px`;
+  target.style.height = `${height / dpr}px`;
+  const ctx = target.getContext("2d");
   // Payload coordinates start at the lower left corner of the view without its overscan.
   drawCadv(ctx, cadv, {
     width,
@@ -448,7 +455,7 @@ function draw(cadv, view, dpr) {
     descender: DESCENDER,
     linePitch: LINE_PITCH,
     // The status chips of the diff bar hide changes of what was fetched already.
-    diffFilter: tab.mode === "diff" ? tab.diffStatuses : null,
+    diffFilter,
   });
 }
 
@@ -2180,6 +2187,7 @@ function setLayout(tab, nextLayout, focusBox = null) {
   renderInspector();
   requestPaint();
   refresh(tab);
+  pushAgentState();
 }
 
 /** The spaces of the drawing in front as tabs: Model Space plus each Paper Space layout. */
@@ -2322,6 +2330,7 @@ function renderTabs() {
       el("button", { className: "tab-close", disabled: busy, ariaLabel: t("tabCloseAria", { file }), textContent: "×", onclick: () => run(() => closeTab(id)) }));
   }));
   $("tabs").querySelector(".tab.is-active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  pushAgentState();
 }
 
 /** Take what the server has open now, dropping the state of tabs it no longer has. */
@@ -3071,26 +3080,89 @@ function renderAgentBtn() {
 function renderAgentLog() {
   $("agent-empty").hidden = agentLog.length > 0;
   $("agent-log").replaceChildren(...agentLog.toReversed().map((event) => {
-    const li = jumpItem([[event.tool, event.file].filter(Boolean).join(" · ")], event.summary, () => run(() => showAgentEvent(event)));
+    const file = event.file ?? event.model_file;
+    const li = jumpItem([[event.tool, file].filter(Boolean).join(" · ")], event.summary, () => run(() => showAgentEvent(event)));
     // What the agent did to a whole folder has no place to go to.
-    li.firstChild.disabled = !event.file;
+    li.firstChild.disabled = !file && !event.camera_3d;
     return li;
   }));
 }
 
-/** Go to where an agent event points: its drawing, opened when it is not, then its space and its box there. */
+/** How the agent is watched: not at all ("off"), in a floating view of its own ("pip"), or by the stage, which follows it ("pov"). */
+let agentViewMode = "pip";
+/** The event the Agent View shows, the 3D camera it reached for it, and what stops that camera on its way. */
+let agentEvent = null;
+let agentOrbit = null;
+let stopAgentOrbit = () => {};
+/** Views are shown one after another, and of those that wait only the newest. */
+let agentShowing = Promise.resolve();
+/** The frame an MCP client is sent, and the agent's 2D viewport before it is turned onto the PiP. */
+const captureCanvas = Object.assign(document.createElement("canvas"), { width: 1024, height: 640 });
+const agentBitmap = document.createElement("canvas");
+
+/** The 3D tab an agent event speaks of: the one of the file it names, and without a name the one in front, else the last opened. */
+function agentTab3d(event) {
+  const models = [...tabs3d.values()];
+  return (event.model_file ? models.find((model) => model.file === event.model_file) : cur3d() ?? models.at(-1)) ?? null;
+}
+
+/** Draw the frame a 3D agent event asks for on `captureCanvas`. False when this window has no model for it. */
+function snapAgent(event) {
+  const model = agentTab3d(event);
+  return Boolean(model) && viewer3d.renderSnapshot(model, resolveCamera3d(model, event.camera_3d, captureCanvas.width / captureCanvas.height), captureCanvas);
+}
+
+/** The tab of the drawing an agent event names, which the server opens when it is not. */
+async function agentTabId(event) {
+  if (workspace.tabs.some((tab) => tab.id === event.tab_id)) return event.tab_id;
+  const opened = await apiJson("/api/agent-open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file: event.file }),
+  });
+  applyWorkspace(opened.workspace);
+  return opened.tab_id;
+}
+
+/** The state of an open drawing. One that was never in front is read for the asker, and stays behind. */
+const drawingState = async (id) => tabsMap.get(id) ?? createTabState(id, await apiJson(`/api/info?tab=${encodeURIComponent(id)}`));
+
+/** What to show of `bbox`, where the agent looked in a space of the extent `world`: some room around it, or around a point. */
+function agentBox(tab, bbox, layout, world) {
+  const pad = Math.max(bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y) * 0.2;
+  return pad > 0
+    ? { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad }
+    : nearBox(world, tab.info.unit_to_m, bbox.min_x, bbox.min_y, layout !== "Model");
+}
+
+/** Turn the agent's camera on `model` from `from` to `to`, giving `show` each camera on the way. */
+function orbitAgent(model, from, to, show) {
+  stopAgentOrbit();
+  stopAgentOrbit = animateCamera3d(from, to, AGENT_ORBIT_MS, (cam) => {
+    // Its tab may have been closed on the way.
+    if (!tabs3d.has(model.id)) return;
+    agentOrbit = { model, cam };
+    $("agent-pip-hud").textContent = `3D · Az ${((Math.round(cam.azimuth) % 360) + 360) % 360}° El ${Math.round(cam.elevation)}°`;
+    show(cam);
+  });
+}
+
+/** Go to where an agent event points: its drawing or model, opened when it is not, then its space and its box, or its camera, there. */
 async function showAgentEvent(event) {
-  if (!event.file) return;
-  let id = event.tab_id;
-  if (!workspace.tabs.some((tab) => tab.id === id)) {
-    const opened = await apiJson("/api/agent-open", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ file: event.file }),
+  if (event.camera_3d) {
+    const model = agentTab3d(event);
+    if (!model) return;
+    await openTab(model.id);
+    if (cur3d() !== model) return;
+    const { clientWidth, clientHeight } = $("stage3d");
+    orbitAgent(model, { ...model.cam3d }, resolveCamera3d(model, event.camera_3d, clientWidth / clientHeight || 1), ({ target, distance, azimuth, elevation }) => {
+      Object.assign(model.cam3d, { target, distance, azimuth, elevation });
+      viewer3d.redraw();
     });
-    applyWorkspace(opened.workspace);
-    id = opened.tab_id;
+    return;
   }
+  if (!event.file) return;
+  const id = await agentTabId(event);
   await openTab(id);
   const tab = cur();
   if (tab?.id !== id) return;
@@ -3099,19 +3171,121 @@ async function showAgentEvent(event) {
   // A space this drawing does not have is not answered with another one.
   if (!world) return;
   const bbox = event.bbox ?? world;
-  const pad = Math.max(bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y) * 0.2;
-  const box = pad > 0
-    ? { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad }
-    : nearBox(world, tab.info.unit_to_m, bbox.min_x, bbox.min_y, layout !== "Model");
+  const box = agentBox(tab, bbox, layout, world);
   tab.agentFocus = { box: bbox, layout, expiresAt: performance.now() + AGENT_FOCUS_MS };
-  if (layout !== tab.layout) setLayout(tab, layout, box);
-  else flyTo(tab, box);
+  const jumped = layout !== tab.layout;
+  if (jumped) setLayout(tab, layout, box);
+  // The agent turns the view clockwise in degrees. Without a turn of its own the view stays as it is turned.
+  const rot = event.rotation == null ? tab.cam.rot : normalizeRot(event.rotation * RAD);
+  if (!jumped || rot !== tab.cam.rot) {
+    tab.cam.rot = rot;
+    flyTo(tab, box);
+  }
   // The paint after its time takes the mark away.
   setTimeout(requestPaint, AGENT_FOCUS_MS + 50);
 }
 
-/** Take in what the agent just did: the log and the status bar always, its defects, and the place of its last step when followed. */
+/** The agent's own view of a drawing on the PiP: fetched upright beside the viewport of the stage, then turned as the agent turned it. */
+async function pipAgent2d(event) {
+  const tab = await drawingState(await agentTabId(event));
+  const layout = event.layout || "Model";
+  const world = spaceBbox(tab, layout);
+  if (!world) return;
+  $("agent-pip").hidden = false;
+  const pip = $("agent-pip-canvas");
+  const [w, h, dpr] = [pip.clientWidth, pip.clientHeight, window.devicePixelRatio || 1];
+  const rot = normalizeRot((event.rotation ?? 0) * RAD);
+  const cam = fitCameraBox(agentBox(tab, event.bbox ?? world, layout, world), w, h, 1.08, rot);
+  const [width, height] = rotatedWorldSize(w, h, rot);
+  const view = { ...cam, width, height };
+  const res = await api(`/api/viewport?${viewportParams({ ...tab, layout }, view, dpr)}`, { slot: "agent-pip" });
+  draw(parseCadv(await res.arrayBuffer()), view, dpr, agentBitmap, tab.mode === "diff" ? tab.diffStatuses : null);
+  [pip.width, pip.height] = [Math.round(w * dpr), Math.round(h * dpr)];
+  const ctx = pip.getContext("2d");
+  ctx.translate(pip.width / 2, pip.height / 2);
+  ctx.rotate(rot);
+  ctx.drawImage(agentBitmap, -agentBitmap.width / 2, -agentBitmap.height / 2);
+  if (event.bbox) {
+    // Where the agent looked, as the stage marks it: see .agent-focus.
+    const [k, b] = [cam.scale * dpr, event.bbox];
+    ctx.strokeStyle = getComputedStyle(pip).color;
+    ctx.lineWidth = 2 * dpr;
+    ctx.setLineDash([7 * dpr, 4 * dpr]);
+    ctx.strokeRect((b.min_x - cam.x) * k, (cam.y - b.max_y) * k, (b.max_x - b.min_x) * k, (b.max_y - b.min_y) * k);
+  }
+  $("agent-pip-hud").textContent = `2D · ${Math.round(rot / RAD)}°`;
+}
+
+/** The agent's own view of a model on the PiP, turning to its camera from where it last was. */
+function pipAgent3d(event) {
+  const model = agentTab3d(event);
+  if (!model) return;
+  $("agent-pip").hidden = false;
+  const pip = $("agent-pip-canvas");
+  const dpr = window.devicePixelRatio || 1;
+  [pip.width, pip.height] = [Math.round(pip.clientWidth * dpr), Math.round(pip.clientHeight * dpr)];
+  const from = agentOrbit?.model === model ? agentOrbit.cam : null;
+  orbitAgent(model, from, resolveCamera3d(model, event.camera_3d, pip.width / pip.height), (cam) => viewer3d.renderSnapshot(model, cam, pip));
+}
+
+/** Show where an agent event points as the Agent View is set: on the PiP, in POV on the stage itself, or not at all. */
+function showAgentView(event) {
+  agentEvent = event;
+  agentShowing = agentShowing.then(async () => {
+    // What the agent did to a whole folder has no place to show.
+    if (event !== agentEvent || agentViewMode === "off" || !(event.file || event.camera_3d)) return;
+    stopAgentOrbit();
+    $("agent-pip-caption").textContent = [event.tool, event.summary].filter(Boolean).join(" · ");
+    if (agentViewMode === "pov") await showAgentEvent(event);
+    else if (event.camera_3d) pipAgent3d(event);
+    else await pipAgent2d(event);
+  }).catch((e) => toast(e.message));
+}
+
+function setAgentViewMode(mode) {
+  agentViewMode = mode;
+  for (const button of $("agent-view-mode").children) button.setAttribute("aria-pressed", String(button.dataset.agentView === mode));
+  $("agent-pov").hidden = mode !== "pov";
+  // The PiP comes back with the first view shown on it.
+  $("agent-pip").hidden = true;
+  stopAgentOrbit();
+  if (agentEvent) showAgentView(agentEvent);
+}
+
+/** What is open in this page, as cad_viewer_state tells an agent: see POST /api/agent-state. */
+function viewerState() {
+  const tabs = allTabs().map(({ id, file, kind }) => {
+    const model = tabs3d.get(id);
+    const tab = tabsMap.get(id);
+    if (model) {
+      const parts = model.parts.map((part) => ({ id: part.id, name: part.name, visible: part.visible !== false, bbox: part.bbox }));
+      return { id, file, kind, format: model.format, unit: model.unit, bbox: model.bbox, parts };
+    }
+    return tab ? { id, file, kind, unit: tab.info.unit, layout: tab.layout, bbox: spaceBbox(tab) ?? undefined } : { id, file, kind };
+  });
+  return { active_tab: showingStart ? null : activeTabId, tabs };
+}
+
+let agentStateTimer;
+/** Tell the server what is open here, once the tabs have settled. The page without a server has no one to tell. */
+function pushAgentState() {
+  if (transport.mode !== "http") return;
+  clearTimeout(agentStateTimer);
+  agentStateTimer = setTimeout(() => {
+    // A server that is gone is told of by watchAgent.
+    api("/api/agent-state", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(viewerState()) }).catch(() => {});
+  }, 150);
+}
+
+/** Take in what the agent just did: the frames it waits for, the log and the status bar always, its defects, and the place of its last step when it is watched. */
 async function heardAgent(events) {
+  // A frame is drawn and sent now, whatever this page shows and however the agent is watched. A window without the model leaves it to one that has it.
+  for (const event of events) {
+    if (!event.capture || !snapAgent(event)) continue;
+    // Another window may have answered first, or the agent has stopped waiting.
+    const send = (png) => api(`/api/agent-capture/${event.seq}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: png }).catch(() => {});
+    captureCanvas.toBlob(send, "image/png");
+  }
   agentLog = [...agentLog, ...events].slice(-AGENT_LOG_MAX);
   renderAgentLog();
   agentTool = events.at(-1).tool;
@@ -3132,15 +3306,13 @@ async function heardAgent(events) {
       await loadMarkup(tab).catch((e) => toast(e.message));
     }
   }
-  // A shape or a measurement under way is not taken from the hand.
+  // A shape or a measurement under way is not taken from the hand. The view is not waited for: the next frame may be asked for meanwhile.
   const drawing = draft.length > 0 || (ruler.points.length > 0 && !ruler.finished);
-  if ($("agent-follow").checked && !drawing) await showAgentEvent(events.at(-1));
+  if (!drawing) showAgentView(events.at(-1));
 }
 
 /** Hear the agent for as long as the server answers. Each answer waits there for the next event: see `since`. */
 async function watchAgent() {
-  $("agent-btn").hidden = false;
-  renderAgentBtn();
   apiJson("/api/agent-info").then(({ read_only }) => {
     agentReadOnly = read_only;
     renderAgentBtn();
@@ -3174,10 +3346,126 @@ function copyAgentConfig(asJson) {
   navigator.clipboard?.writeText(text).then(() => toast(t("agentCopied")), () => {});
 }
 
+// ── Agent of the page ───────────────────────────────────────────────────────
+
+/** agent-byok.js, read when its drawer first opens in the page without a server; what was said; and what stops a turn under way. */
+let byok = null;
+const byokMessages = [];
+let byokStop = null;
+
+function byokSay(kind, text) {
+  const line = el("li", { className: `is-${kind}`, textContent: text });
+  $("byok-log").append(line);
+  line.scrollIntoView({ block: "nearest" });
+}
+
+/** The model and the key of the provider chosen. The key is kept by agent-byok.js, in sessionStorage alone. */
+function syncByokProvider() {
+  const provider = $("byok-provider").value;
+  $("byok-model").value = byok.BYOK_PROVIDERS[provider].defaultModel;
+  $("byok-key").value = byok.loadByokKey(provider) ?? "";
+}
+
+async function openByok() {
+  $("agent-menu").hidePopover();
+  byok ??= await import("./agent-byok.js");
+  if (!$("byok-provider").options.length) {
+    $("byok-provider").replaceChildren(...Object.entries(byok.BYOK_PROVIDERS).map(([value, { label }]) => el("option", { value, textContent: label })));
+    syncByokProvider();
+  }
+  $("byok-drawer").hidden = false;
+  $("byok-prompt").focus();
+}
+
+/** The state of the open drawing `file`, or of the one in front. */
+async function drawingNamed(file) {
+  const id = file ? workspace.tabs.find((tab) => tab.file === file)?.id : cur()?.id;
+  if (!id) throw new Error(file ? `no open drawing named ${file}` : "no drawing is in front: name one with file");
+  return drawingState(id);
+}
+
+/** cad_focus of the page: the event a server would have sent, heard like one, and its frame when one is asked for. */
+async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, note = "" }) {
+  let event;
+  if (camera_3d) {
+    event = { tool: "cad_focus", model_file: file, camera_3d, summary: note };
+    const model = agentTab3d(event);
+    if (!model) throw new Error(file ? `no open 3D model named ${file}` : "no 3D model is open");
+    event.model_file = model.file;
+  } else {
+    if (capture) throw new Error("capture is supported with camera_3d only");
+    const tab = await drawingNamed(file);
+    if (!spaceBbox(tab, layout || "Model")) throw new Error(`no layout named ${layout}`);
+    event = { tool: "cad_focus", file: tab.info.file, tab_id: tab.id, layout, bbox, rotation, summary: note };
+  }
+  const png = capture && snapAgent(event) ? captureCanvas.toDataURL("image/png").split(",")[1] : null;
+  await heardAgent([event]);
+  return { json: { focused: true, file: event.file ?? event.model_file, note }, ...(png && { pngBase64: png }) };
+}
+
+/** What a tool of agent-byok.js answers here, from the drawings and models open in this page: see BYOK_TOOLS. */
+async function byokTool(name, args) {
+  if (name === "cad_viewer_state") return { json: viewerState() };
+  if (name === "cad_focus") return focusByok(args);
+  const tab = await drawingNamed(args.file);
+  // Each of these has a tool of its own, so cad_info leaves them out.
+  const { takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], tables = [], ...info } = tab.info;
+  if (name === "cad_info") return { json: { ...info, tables: tables.length } };
+  if (name === "cad_takeoff") return { json: takeoff };
+  if (name === "cad_lint") return { json: lint };
+  if (name === "cad_diff") return { json: { diff_mode: Boolean(info.diff_mode), clusters, text_changes, diff_layers } };
+  if (name === "cad_grep") return { json: await apiJson(`/api/grep?q=${encodeURIComponent(args.query)}&${scopeQuery("tab", tab)}`) };
+  if (name === "cad_tables") {
+    if (args.table == null) return { json: { tables } };
+    const page = new URLSearchParams({ tab: tab.id, table: args.table });
+    for (const key of ["offset", "limit"]) if (args[key] != null) page.set(key, args[key]);
+    return { json: await apiJson(`/api/table?${page}`) };
+  }
+  throw new Error(`unknown tool: ${name}`);
+}
+
+/** One turn: the prompt goes out with what was said before, and the answer and the tools on its way are listed. */
+async function sendByok() {
+  const [provider, apiKey, text] = [$("byok-provider").value, $("byok-key").value.trim(), $("byok-prompt").value.trim()];
+  if (!apiKey || !text || byokStop) return;
+  byok.saveByokKey(provider, apiKey);
+  byokMessages.push({ role: "user", text });
+  byokSay("user", text);
+  $("byok-prompt").value = "";
+  byokStop = new AbortController();
+  $("byok-send").hidden = true;
+  $("byok-stop").hidden = false;
+  let said = "";
+  try {
+    const answer = await byok.runByokAgent({
+      provider, apiKey, messages: byokMessages, signal: byokStop.signal,
+      model: $("byok-model").value.trim() || undefined,
+      // What a tool cannot do is told to the model, which may ask again.
+      executeTool: (name, args) => byokTool(name, args ?? {}).catch((e) => ({ json: { error: e.message } })),
+      onEvent: (ev) => {
+        if (ev.type === "tool_end") byokSay("tool", `${ev.name} · ${ev.summary}`);
+        else if (ev.type === "text") byokSay("assistant", (said = ev.text));
+        else if (ev.type === "error") byokSay("error", ev.message);
+      },
+    });
+    if (answer.text) byokMessages.push({ role: "assistant", text: answer.text });
+    if (answer.text && answer.text !== said) byokSay("assistant", answer.text);
+  } catch (e) {
+    if (e.name !== "AbortError") byokSay("error", e.message);
+  } finally {
+    byokStop = null;
+    $("byok-send").hidden = false;
+    $("byok-stop").hidden = true;
+  }
+}
+
 // ── Start ───────────────────────────────────────────────────────────────────
 
 async function start() {
   track("pv", "/cad");
+  // Agents are met in either page: the MCP client of a server, or the one that runs in the page itself.
+  $("agent-btn").hidden = false;
+  renderAgentBtn();
   // The engine of the page starts with nothing open, so only a server is asked.
   if (transport.mode === "http") {
     applyWorkspace(await apiJson("/api/workspace"));
@@ -3428,6 +3716,31 @@ $("agent-menu").addEventListener("beforetoggle", (e) => {
 });
 $("agent-copy-claude").addEventListener("click", () => copyAgentConfig(false));
 $("agent-copy-json").addEventListener("click", () => copyAgentConfig(true));
+document.addEventListener("click", (e) => {
+  const mode = e.target.closest("[data-agent-view]")?.dataset.agentView;
+  if (mode) setAgentViewMode(mode);
+  // Copy what a button names, or the command beside it.
+  const copy = e.target.closest("[data-copy]");
+  if (!copy) return;
+  const text = copy.dataset.copy || copy.parentElement.querySelector("code").textContent;
+  // The toast is under the menu.
+  copy.closest("[popover]")?.hidePopover();
+  navigator.clipboard?.writeText(text).then(() => toast(t("copied")), () => {});
+});
+// In POV the first touch of the stage takes the view back: the agent goes on in its PiP.
+for (const type of ["pointerdown", "wheel"]) {
+  for (const area of [stage, $("stage3d")]) {
+    area.addEventListener(type, () => agentViewMode === "pov" && setAgentViewMode("pip"), { capture: true, passive: true });
+  }
+}
+$("byok-open").addEventListener("click", () => run(openByok));
+$("byok-close").addEventListener("click", () => ($("byok-drawer").hidden = true));
+$("byok-provider").addEventListener("change", syncByokProvider);
+$("byok-stop").addEventListener("click", () => byokStop?.abort());
+$("byok-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  run(sendByok);
+});
 
 $("toggle-inspector").addEventListener("click", toggleInspector);
 $("open-palette").addEventListener("click", openPalette);

@@ -103,6 +103,10 @@ async function answer({ method, path, headers, body, parts }) {
   }
   if (at === "GET /api/attrs") return json(engine.attrs_json(query.get("scope"), tab));
   if (at === "GET /api/grep") return json(engine.grep_json(query.get("q") ?? "", query.get("scope"), tab));
+  if (at === "GET /api/table") {
+    const optional = (name) => (query.get(name) != null ? number(name) : undefined);
+    return json(engine.table_json(tab, number("table"), optional("offset"), optional("limit")));
+  }
   if (at === "GET /api/markup") return json(engine.get_markup(tab));
   if (at === "PUT /api/markup") {
     const saved = engine.put_markup(tab, header("if-match"), header("if-none-match"), body);

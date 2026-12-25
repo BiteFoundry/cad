@@ -4,7 +4,7 @@
 const FOV = Math.PI / 4;
 const RAD = Math.PI / 180;
 /** Where the eye stands for each view: azimuth and elevation in degrees. */
-const PRESETS = { iso: [-45, 35.264], top: [-90, 90], front: [-90, 0], right: [0, 0] };
+export const PRESETS = { iso: [-45, 35.264], top: [-90, 90], bottom: [-90, -90], front: [-90, 0], back: [90, 0], right: [0, 0], left: [180, 0] };
 const CREASE_COS = Math.cos(28 * RAD);
 const SNAP_PX = 10;
 const CLICK_PX = 4;
@@ -59,6 +59,61 @@ void main() {
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const unit = (a) => a.map((v) => v / Math.hypot(...a));
+/** Half the diagonal of a bounding box in file coordinates: of a model, or of one of its parts. */
+const radiusOf = ({ bbox: b }) => Math.hypot(b.max_x - b.min_x, b.max_y - b.min_y, b.max_z - b.min_z) / 2 || 1;
+/** How far the eye stands from the middle of `boxed` to see all of it in a view of `aspect`. */
+const fitDistance = (boxed, aspect) => radiusOf(boxed) / Math.sin(Math.atan(Math.tan(FOV / 2) * Math.min(aspect, 1))) * 1.05;
+
+/** The turn in degrees from one azimuth to another the short way round, within [-180, 180). */
+export function shortestAzimuthDelta(fromDeg, toDeg) {
+  return ((toDeg - fromDeg + 540) % 360 + 360) % 360 - 180;
+}
+
+/**
+ * The camera of `tab3d` that `spec` asks for: `{ preset, azimuth, elevation, distance_factor, target, edges, part_id }`,
+ * each optional. A view by name comes first and angles in degrees replace its own; `distance_factor` multiplies the
+ * distance that fits a view of `aspect`; `target` is in file coordinates. `part_id` lights a part and, without a
+ * `target`, is what the camera fits.
+ */
+export function resolveCamera3d(tab3d, spec = {}, aspect = 1) {
+  const [azimuth, elevation] = PRESETS[spec.preset] ?? PRESETS.iso;
+  const part = tab3d.parts.find((p) => p.id === spec.part_id);
+  const { bbox: b } = part ?? tab3d;
+  const target = spec.target ?? [(b.min_x + b.max_x) / 2, (b.min_y + b.max_y) / 2, (b.min_z + b.max_z) / 2];
+  return {
+    target: target.map((v, k) => v - tab3d.origin[k]),
+    distance: fitDistance(part ?? tab3d, aspect) * (spec.distance_factor ?? 1),
+    azimuth: spec.azimuth ?? azimuth,
+    elevation: Math.min(Math.max(spec.elevation ?? elevation, -90), 90),
+    edges: spec.edges ?? tab3d.edges,
+    partId: part?.id ?? null,
+  };
+}
+
+/**
+ * Move a camera from `from` to `to` in `durationMs`, the short way round, giving `onStep` each camera on the way and
+ * `to` last: at once without a `from` or a duration, and for whoever asked for less motion. Returns what stops it.
+ */
+export function animateCamera3d(from, to, durationMs, onStep) {
+  if (!from || durationMs <= 0 || globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    onStep(to);
+    return () => {};
+  }
+  const turn = shortestAzimuthDelta(from.azimuth, to.azimuth);
+  const started = performance.now();
+  const step = (now) => {
+    const t = Math.min(Math.max(now - started, 0) / durationMs, 1);
+    const k = t * t * (3 - 2 * t);
+    const mix = (a, b) => a + (b - a) * k;
+    onStep(t === 1 ? to : {
+      ...to, target: to.target.map((v, i) => mix(from.target[i], v)), distance: mix(from.distance, to.distance),
+      azimuth: from.azimuth + turn * k, elevation: mix(from.elevation, to.elevation),
+    });
+    if (t < 1) id = requestAnimationFrame(step);
+  };
+  let id = requestAnimationFrame(step);
+  return () => cancelAnimationFrame(id);
+}
 
 /**
  * The outline of a part as line segments: the edges with one triangle, and the edges whose two
@@ -157,11 +212,11 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     return { vao, buffers, count: indices ? indices.length : arrays[0].length / 3 };
   }
 
-  const radius = () => Math.hypot(tab.bbox.max_x - tab.bbox.min_x, tab.bbox.max_y - tab.bbox.min_y, tab.bbox.max_z - tab.bbox.min_z) / 2 || 1;
+  const radius = (model = tab) => radiusOf(model);
 
   /** The ground grid under the model, on round file coordinates a 1-2-5 step apart, and the axes of the file's origin. */
-  function ground() {
-    const r = radius();
+  function ground(tab) {
+    const r = radius(tab);
     const power = 10 ** Math.floor(Math.log10(r / 5));
     const step = [1, 2, 5, 10].find((m) => m * power >= r / 5) * power;
     const half = Math.ceil(r * 1.5 / step) * step;
@@ -179,30 +234,30 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     return { lines: vertexArray([new Float32Array([...minor, ...major, ...axes])]), minor: minor.length / 3, major: major.length / 3 };
   }
 
-  function resources() {
+  function resources(tab) {
     if (!gpu.has(tab.id)) {
-      gpu.set(tab.id, { parts: tab.parts.map((part) => ({ part, mesh: vertexArray([part.positions, part.normals], part.indices), edges: null })), ground: ground() });
+      gpu.set(tab.id, { parts: tab.parts.map((part) => ({ part, mesh: vertexArray([part.positions, part.normals], part.indices), edges: null })), ground: ground(tab) });
     }
     return gpu.get(tab.id);
   }
 
-  /** The eye, its axes in model coordinates, and the two matrices. */
-  function camera() {
-    const { target, distance, azimuth, elevation } = tab.cam3d;
+  /** The eye of `cam3d` on `model`, its axes in model coordinates, the two matrices, and what is drawn of the model. */
+  function camera(model = tab, cam3d = model.cam3d, aspect = canvas.clientWidth / canvas.clientHeight || 1) {
+    const { target, distance, azimuth, elevation } = cam3d;
     const back = [Math.cos(elevation * RAD) * Math.cos(azimuth * RAD), Math.cos(elevation * RAD) * Math.sin(azimuth * RAD), Math.sin(elevation * RAD)];
     const eye = target.map((v, k) => v + back[k] * distance);
     // Straight down, Z cannot be "up": Y is, so the top view has no roll.
     const right = unit(cross(Math.abs(elevation) === 90 ? [0, 1, 0] : [0, 0, 1], back));
     const up = cross(back, right);
-    const aspect = canvas.clientWidth / canvas.clientHeight || 1;
     // Near and far hold the sphere around the model, its grid and axes.
-    const reach = radius() * 4;
+    const reach = radius(model) * 4;
     const away = Math.hypot(...eye);
     const near = Math.max(away - reach, distance * 0.02);
     const far = away + reach;
     const f = 1 / Math.tan(FOV / 2);
     return {
       eye, right, up, back, aspect, f, near, far,
+      edges: cam3d.edges ?? model.edges, selected: cam3d.partId ?? model.selectedPartId,
       view: new Float32Array([right[0], up[0], back[0], 0, right[1], up[1], back[1], 0, right[2], up[2], back[2], 0, -dot(right, eye), -dot(up, eye), -dot(back, eye), 1]),
       projection: new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]),
     };
@@ -312,13 +367,11 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     overlay.replaceChildren(...shapes);
   }
 
-  function draw() {
-    frame = 0;
-    if (!tab || !programs || !canvas.clientWidth || !canvas.clientHeight) return;
+  /** Draw `tab` as `cam` sees it into the lower left `w` by `h` pixels of the canvas. */
+  function paint(tab, cam, w, h) {
     const light = document.documentElement.dataset.theme === "light";
-    const cam = camera();
-    const scene = resources();
-    gl.viewport(0, 0, canvas.width, canvas.height);
+    const scene = resources(tab);
+    gl.viewport(0, 0, w, h);
     gl.clearColor(...(light ? [0.984, 0.984, 0.973] : [0.043, 0.059, 0.086]), 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
@@ -333,7 +386,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     gl.polygonOffset(1.0, 1.0);
     for (const { part, mesh } of shown) {
       gl.uniform3fv(surface.color, part.color ?? FALLBACK_COLOR);
-      gl.uniform1f(surface.selected, part.id === tab.selectedPartId ? 1 : 0);
+      gl.uniform1f(surface.selected, part.id === cam.selected ? 1 : 0);
       gl.bindVertexArray(mesh.vao);
       gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
     }
@@ -342,7 +395,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     gl.useProgram(line.id);
     gl.uniformMatrix4fv(line.projection, false, cam.projection);
     gl.uniformMatrix4fv(line.view, false, cam.view);
-    if (tab.edges) {
+    if (cam.edges) {
       gl.uniform4f(line.color, 0.05, 0.05, 0.07, 1);
       for (const item of shown) {
         item.edges ??= vertexArray([creaseEdges(item.part)]);
@@ -367,7 +420,40 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
       gl.disable(gl.BLEND);
     }
     gl.bindVertexArray(null);
+  }
+
+  function draw() {
+    frame = 0;
+    if (!tab || !programs || !canvas.clientWidth || !canvas.clientHeight) return;
+    const cam = camera();
+    paint(tab, cam, canvas.width, canvas.height);
     drawOverlay(cam);
+  }
+
+  /** The context and its programs, made on first use. False without WebGL2 and while the context is lost. */
+  function ready() {
+    gl ??= canvas.getContext("webgl2");
+    if (gl && !programs && !gl.isContextLost()) compile();
+    return Boolean(programs);
+  }
+
+  /**
+   * Draw `tab3d` as `cam3d` sees it onto the 2D canvas `dst`, at its size in pixels: whichever tab is mounted,
+   * and with the stage hidden. False when nothing could be drawn. What the stage showed is drawn again before returning.
+   */
+  function renderSnapshot(tab3d, cam3d, dst) {
+    if (!ready()) return false;
+    const [w, h] = [dst.width, dst.height];
+    const [oldW, oldH] = [canvas.width, canvas.height];
+    // Setting a size clears the canvas, so it grows only when it has to.
+    if (oldW < w || oldH < h) [canvas.width, canvas.height] = [Math.max(oldW, w), Math.max(oldH, h)];
+    paint(tab3d, camera(tab3d, cam3d, w / h), w, h);
+    // WebGL counts rows from the bottom, a 2D canvas from the top.
+    dst.getContext("2d").drawImage(canvas, 0, canvas.height - h, w, h, 0, 0, w, h);
+    if (canvas.width !== oldW || canvas.height !== oldH) [canvas.width, canvas.height] = [oldW, oldH];
+    // Now, not in the next frame: a page in the background has none.
+    draw();
+    return true;
   }
 
   function redraw() {
@@ -382,9 +468,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   }
 
   function fit() {
-    const aspect = canvas.clientWidth / canvas.clientHeight || 1;
-    const half = Math.atan(Math.tan(FOV / 2) * Math.min(aspect, 1));
-    Object.assign(tab.cam3d, { target: [0, 0, 0], distance: radius() / Math.sin(half) * 1.05 });
+    Object.assign(tab.cam3d, { target: [0, 0, 0], distance: fitDistance(tab, canvas.clientWidth / canvas.clientHeight || 1) });
     redraw();
   }
 
@@ -412,12 +496,11 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
 
   /** Show a tab. False, after onContextError, when the browser has no WebGL2. */
   function mount(next) {
-    gl ??= canvas.getContext("webgl2");
+    ready();
     if (!gl) {
       onContextError?.();
       return false;
     }
-    if (!programs && !gl.isContextLost()) compile();
     unmount();
     tab = next;
     tab.tool ??= "orbit";
@@ -549,7 +632,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   });
 
   return {
-    mount, unmount, disposeTab, resize, redraw, fit, setViewPreset, setTool, clearMeasure,
+    mount, unmount, disposeTab, resize, redraw, fit, setViewPreset, setTool, clearMeasure, renderSnapshot,
     setTheme: redraw,
     setGrid(on) {
       grid = on;

@@ -1185,6 +1185,67 @@ body.is-wasm .http-only { display: none !important; }
 .agent-row label { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; cursor: pointer; }
 .agent-row code { flex: 1 0 100%; font: 500 11.5px/1.2 var(--mono); color: var(--secondary); }
 .agent-row .subtle-btn { flex: 1 1 auto; }
+.agent-seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--rule); border-radius: 7px; background: var(--surface); }
+.agent-seg button { padding: 2px 11px; border-radius: 5px; font-size: 11.5px; color: var(--secondary); }
+.agent-seg button[aria-pressed="true"] { background: var(--accent-signal); color: var(--menu-bg); font-weight: 600; }
+#agent-connect { display: flex; flex-direction: column; gap: 5px; }
+#agent-connect .agent-row { margin: 0; flex-wrap: nowrap; }
+#agent-connect code { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; user-select: all; }
+#agent-connect .subtle-btn { flex: none; }
+
+/* Agent View: the agent's own viewport floating on the canvas, the pill of a stage that follows it, and the BYOK drawer. */
+#agent-pip, #byok-drawer {
+  position: absolute;
+  bottom: 12px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--menu-bg);
+  border: 1px solid var(--rule-strong);
+  border-radius: 9px;
+  box-shadow: var(--menu-shadow);
+  color: var(--text);
+  font-size: 12px;
+}
+#agent-pip { right: 12px; width: 320px; height: 200px; }
+#agent-pip header, #byok-drawer header, #byok-form { display: flex; align-items: center; gap: 6px; }
+#agent-pip header { padding: 3px 4px 3px 9px; }
+#agent-pip header b, #byok-drawer header b { font-weight: 600; white-space: nowrap; }
+#agent-pip .agent-dot { background: var(--accent-signal); opacity: 1; }
+#agent-pip-hud { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 500 11px/1.2 var(--mono); color: var(--muted); }
+#agent-pip-canvas { flex: 1; min-height: 0; width: 100%; background: var(--ground); color: var(--accent-signal); }
+#agent-pip-caption { margin: 0; padding: 4px 9px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--secondary); font-size: 11.5px; }
+#agent-pip-caption:empty { display: none; }
+#agent-pov {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 6;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 5px 4px 13px;
+  background: var(--menu-bg);
+  border: 1px solid var(--accent-signal);
+  border-radius: 999px;
+  box-shadow: var(--menu-shadow);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#agent-pov .subtle-btn { padding: 2px 10px; border-radius: 999px; font-weight: 500; }
+#byok-drawer { left: 12px; gap: 7px; width: min(340px, calc(100% - 24px)); max-height: calc(100% - 24px); padding: 9px 10px 10px; }
+#byok-drawer header b, #byok-prompt { flex: 1; min-width: 0; }
+.byok-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
+#byok-key { grid-column: 1 / -1; }
+#byok-log { flex: 1; min-height: 0; margin: 0; padding: 0; overflow-y: auto; list-style: none; display: flex; flex-direction: column; gap: 5px; }
+#byok-log li { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+#byok-log .is-user { font-weight: 600; }
+#byok-log .is-tool { font: 500 11px/1.35 var(--mono); color: var(--muted); }
+#byok-log .is-error { color: var(--danger-text); }
 #agent-menu h2 { margin: 3px 0 0; font-size: 12px; font-weight: 600; }
 #agent-log { padding: 0; }
 #agent-log button:disabled { opacity: 1; }
@@ -1334,6 +1395,7 @@ body.is-wasm .http-only { display: none !important; }
   body.sidebar-hidden.inspector-hidden main,
   body.is-start-only main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); }
   .cmd-hint, #osnap-pill, .local-pill { display: none; }
+  #agent-pip { width: 220px; height: 140px; }
 }
 
 @media (max-width: 560px) {

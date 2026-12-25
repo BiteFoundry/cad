@@ -73,9 +73,9 @@ class WasmTransport {
   #initialized = false;
   #warming = false;
   #lastId = 0;
-  /** Requests wait here in the order they came, but for the one viewport that waits beside them. */
+  /** Requests wait here in the order they came, but for the one viewport of each slot that waits beside them. */
   #queue = [];
-  #pendingViewport = null;
+  #pendingViewport = new Map();
   /** The one request the Worker is answering. */
   #inFlight = null;
 
@@ -93,9 +93,11 @@ class WasmTransport {
       job.onAbort = () => this.#cancel(job);
       options.signal?.addEventListener("abort", job.onAbort, { once: true });
       if (path.startsWith("/api/viewport")) {
-        // Only the newest view is worth drawing.
-        if (this.#pendingViewport) release(this.#pendingViewport).reject(abortError());
-        this.#pendingViewport = job;
+        // Only the newest view of a slot is worth drawing: the stage is "main", and another canvas names its own.
+        job.slot = options.slot ?? "main";
+        const stale = this.#pendingViewport.get(job.slot);
+        if (stale) release(stale).reject(abortError());
+        this.#pendingViewport.set(job.slot, job);
       } else {
         this.#queue.push(job);
       }
@@ -118,9 +120,9 @@ class WasmTransport {
       this.#onWarmup(true);
       return;
     }
-    const job = this.#queue.shift() ?? this.#pendingViewport;
+    const job = this.#queue.shift() ?? this.#pendingViewport.values().next().value;
     if (!job) return;
-    if (job === this.#pendingViewport) this.#pendingViewport = null;
+    if (this.#pendingViewport.get(job.slot) === job) this.#pendingViewport.delete(job.slot);
     this.#inFlight = job;
     this.#send(job);
   }
@@ -148,8 +150,8 @@ class WasmTransport {
     if (job === this.#inFlight) {
       // The Worker still answers it. That answer is dropped before the next request goes.
       job.aborted = true;
-    } else if (job === this.#pendingViewport) {
-      this.#pendingViewport = null;
+    } else if (this.#pendingViewport.get(job.slot) === job) {
+      this.#pendingViewport.delete(job.slot);
     } else {
       this.#queue.splice(this.#queue.indexOf(job), 1);
     }
@@ -187,10 +189,10 @@ class WasmTransport {
     if (this.crashed) return;
     console.error("cad engine:", cause);
     this.#worker?.terminate();
-    const waiting = [this.#inFlight, ...this.#queue, this.#pendingViewport].filter((job) => job && !job.aborted);
+    const waiting = [this.#inFlight, ...this.#queue, ...this.#pendingViewport.values()].filter((job) => job && !job.aborted);
     this.#inFlight = null;
     this.#queue = [];
-    this.#pendingViewport = null;
+    this.#pendingViewport.clear();
     this.#calm();
     if (this.#initialized) {
       // A new engine would count its tabs from t1 again, under the tabs the page still shows.

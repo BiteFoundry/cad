@@ -259,6 +259,31 @@
         <svg id="overlay" aria-hidden="true"></svg>
       </section>
       <section id="stage3d" aria-label="3D model" data-i18n-aria="modelAria" hidden><canvas id="canvas3d"></canvas><svg id="overlay3d" aria-hidden="true"></svg></section>
+      <aside id="agent-pip" hidden aria-label="Agent View" data-i18n-aria="agentViewTitle">
+        <header>
+          <span class="agent-dot"></span><b data-i18n="agentViewTitle">Agent View</b><output id="agent-pip-hud"></output>
+          <button id="agent-pip-pov" class="text-btn" data-agent-view="pov" title="Follow the agent in the main view" data-i18n-title="agentPovTitle">POV</button>
+          <button id="agent-pip-close" class="text-btn" data-agent-view="off" aria-label="Hide Agent View" title="Hide Agent View" data-i18n-aria="agentPipClose" data-i18n-title="agentPipClose">×</button>
+        </header>
+        <canvas id="agent-pip-canvas"></canvas>
+        <p id="agent-pip-caption"></p>
+      </aside>
+      <div id="agent-pov" hidden><span data-i18n="agentPovBanner">Agent POV</span><button class="subtle-btn" data-agent-view="pip" data-i18n="agentBackToPip">Back to PiP</button></div>
+      <aside id="byok-drawer" class="wasm-only" hidden aria-label="AI Agent (BYOK)" data-i18n-aria="byokTitle">
+        <header><b data-i18n="byokTitle">AI Agent (BYOK)</b><button id="byok-close" class="text-btn" aria-label="Close" data-i18n-aria="closeAria">×</button></header>
+        <div class="byok-fields">
+          <select id="byok-provider" aria-label="Provider" data-i18n-aria="byokProvider"></select>
+          <input id="byok-model" type="text" spellcheck="false" autocomplete="off" aria-label="Model" data-i18n-aria="byokModel">
+          <input id="byok-key" type="password" autocomplete="off" placeholder="API key" aria-label="API key" data-i18n-placeholder="byokKey" data-i18n-aria="byokKey">
+        </div>
+        <p class="hint" data-i18n="byokNote">The key stays in this tab until it closes, and goes only to the provider you chose.</p>
+        <ol id="byok-log"></ol>
+        <form id="byok-form">
+          <input id="byok-prompt" type="text" autocomplete="off" placeholder="Ask about the open drawing or model" aria-label="Ask about the open drawing or model" data-i18n-placeholder="byokPrompt" data-i18n-aria="byokPrompt">
+          <button id="byok-send" class="subtle-btn" data-i18n="send">Send</button>
+          <button id="byok-stop" type="button" class="subtle-btn" hidden data-i18n="byokStop">Stop</button>
+        </form>
+      </aside>
       <button id="compass" hidden aria-label="Compass: drag to rotate freely, click to reset 0°" title="Compass: drag to rotate freely, click to reset 0°" data-i18n-aria="compassTitle" data-i18n-title="compassTitle">
         <svg viewBox="0 0 44 44" aria-hidden="true">
           <circle class="compass-ring" cx="22" cy="22" r="18"/>
@@ -349,7 +374,7 @@
     <span class="status-right">
       <span class="local-pill wasm-only" data-i18n="localWasm">Local WASM</span>
       <button id="open-feedback" class="text-btn wasm-only" data-open-feedback data-i18n="feedbackBtn">Feedback</button>
-      <button id="agent-btn" class="text-btn http-only" popovertarget="agent-menu" hidden title="Agent activity and MCP connection" data-i18n-title="agentMenuTitle">
+      <button id="agent-btn" class="text-btn" popovertarget="agent-menu" hidden title="Agent activity and MCP connection" data-i18n-title="agentMenuTitle">
         <span class="agent-dot"></span><span id="agent-label">Agent</span>
       </button>
       <button id="open-palette" class="text-btn">Ctrl+K</button>
@@ -374,17 +399,28 @@
   <button role="menuitem" class="wasm-only" data-action="export_markup_json" data-i18n="expMarkupJson">Save Defect JSON</button>
   <button role="menuitem" class="wasm-only" data-action="import_markup_json" data-i18n="impMarkupJson">Load Defect JSON</button>
 </div>
-<div id="agent-menu" class="http-only" popover aria-label="Agent activity and MCP connection" data-i18n-aria="agentMenuTitle">
+<div id="agent-menu" popover aria-label="Agent activity and MCP connection" data-i18n-aria="agentMenuTitle">
   <div class="agent-row">
-    <label><input id="agent-follow" type="checkbox" checked><span data-i18n="agentFollow">Follow agent</span></label>
+    <span id="agent-view-mode" class="agent-seg" role="group" aria-label="Agent View" data-i18n-aria="agentViewTitle">
+      <button type="button" data-agent-view="off" aria-pressed="false" data-i18n="agentViewOff">Off</button>
+      <button type="button" data-agent-view="pip" aria-pressed="true">PiP</button>
+      <button type="button" data-agent-view="pov" aria-pressed="false">POV</button>
+    </span>
     <span id="agent-mode" class="lint-chip" hidden></span>
   </div>
-  <div class="agent-row">
+  <div class="agent-row http-only">
     <code>Bearer ••••••••</code>
     <button id="agent-copy-claude" class="subtle-btn" data-i18n="agentCopyClaude">Copy Claude Code command</button>
     <button id="agent-copy-json" class="subtle-btn" data-i18n="agentCopyJson">Copy HTTP MCP JSON</button>
   </div>
-  <p class="hint" data-i18n="agentTokenNote">The port and token change each time cad serve starts.</p>
+  <p class="hint http-only" data-i18n="agentTokenNote">The port and token change each time cad serve starts.</p>
+  <div id="agent-connect" class="wasm-only">
+    <p class="hint" data-i18n="agentConnectNote">Let an agent on this computer read your drawings. Open one in a local viewer:</p>
+    <p class="agent-row"><code>npx @bitefoundry/cad serve drawing.dwg --open</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
+    <p class="hint" data-i18n="agentConnectMcp">Or add the MCP server to Claude Code:</p>
+    <p class="agent-row"><code>claude mcp add cad -- npx -y @bitefoundry/cad mcp --root .</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
+  </div>
+  <button id="byok-open" class="subtle-btn wasm-only" data-i18n="byokOpen">Open AI Agent (BYOK)</button>
   <h2 data-i18n="agentRecent">Recent activity</h2>
   <p id="agent-empty" class="hint" data-i18n="agentEmpty">No agent activity yet.</p>
   <ul id="agent-log" class="jump-list"></ul>
