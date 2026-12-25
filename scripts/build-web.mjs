@@ -3,7 +3,8 @@
 // With --serve [port], show what was built at http://127.0.0.1:<port>/cad/ under the headers of
 // bitefoundry.dev/cad/.
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,11 +19,11 @@ const CAD_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".json": "application/json", ".wasm": "application/wasm", ".ttf": "font/ttf", ".txt": "text/plain; charset=utf-8",
-  ".step": "model/step", ".stp": "model/step", ".stl": "model/stl",
+  ".step": "model/step", ".stp": "model/step", ".stl": "model/stl", ".svg": "image/svg+xml",
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),
@@ -40,6 +41,13 @@ function run(command, args, env = process.env) {
   }
 }
 
+/** The glue of wasm-bindgen, asking for `hashedFile` where it asked for cad_wasm_bg.wasm. */
+function rewriteWasmGlue(glueSource, hashedFile) {
+  const parts = glueSource.split("'cad_wasm_bg.wasm'");
+  if (parts.length !== 2) throw new Error(`cad_wasm.js names 'cad_wasm_bg.wasm' ${parts.length - 1} times, not once`);
+  return parts.join(`'${hashedFile}'`);
+}
+
 function build() {
   if (spawnSync("wasm-bindgen", ["--version"], { encoding: "utf8" }).stdout?.trim() !== `wasm-bindgen ${WASM_BINDGEN}`) {
     console.error(`wasm-bindgen ${WASM_BINDGEN} is needed: cargo binstall wasm-bindgen-cli@${WASM_BINDGEN}`);
@@ -50,18 +58,27 @@ function build() {
   const target = process.env.CARGO_TARGET_DIR ?? join(root, "target");
   const built = join(target, "wasm32-unknown-unknown", "wasm-release", "cad_wasm.wasm");
   run("wasm-bindgen", ["--target", "web", "--no-typescript", "--remove-name-section", "--out-dir", join(dist, "pkg"), built]);
-  const wasm = join(dist, "pkg", "cad_wasm_bg.wasm");
+  const pkg = join(dist, "pkg");
+  const wasm = join(pkg, "cad_wasm_bg.wasm");
   if (!spawnSync("wasm-opt", ["--version"]).error) run("wasm-opt", ["-Oz", "-o", wasm, wasm]);
   const bytes = readFileSync(wasm);
+  // The .wasm is named by what it holds, so a browser may keep it for good; the glue asks for it by that name.
+  const hashed = `cad_wasm_bg.${createHash("sha256").update(bytes).digest("hex").slice(0, 8)}.wasm`;
+  const glue = rewriteWasmGlue(readFileSync(join(pkg, "cad_wasm.js"), "utf8"), hashed);
+  for (const name of readdirSync(pkg)) {
+    if (/^cad_wasm_bg.*\.wasm$/.test(name) && name !== "cad_wasm_bg.wasm") rmSync(join(pkg, name));
+  }
+  renameSync(wasm, join(pkg, hashed));
+  writeFileSync(join(pkg, "cad_wasm.js"), glue);
   const size = (label, count) => `${label} ${count.toLocaleString("en-US")} B (${(count / 1024 / 1024).toFixed(2)} MiB)`;
-  console.log(["cad_wasm_bg.wasm:", size("raw", bytes.length), size("gzip", gzipSync(bytes).length), size("brotli", brotliCompressSync(bytes).length)].join(" "));
+  console.log([`${hashed}:`, size("raw", bytes.length), size("gzip", gzipSync(bytes).length), size("brotli", brotliCompressSync(bytes).length)].join(" "));
   for (const [from, to] of COPIES) cpSync(join(root, from), join(dist, to), { recursive: true });
   stageOcctVendor({ cacheDir: join(target, "vendor", `occt-${OCCT_VERSION}`), outDir: join(dist, "vendor", OCCT_VENDOR_DIR) });
   console.log(`built ${dist}`);
 }
 
 function serve(port) {
-  if (!existsSync(join(dist, "pkg", "cad_wasm_bg.wasm"))) {
+  if (!existsSync(join(dist, "pkg", "cad_wasm.js"))) {
     console.error("nothing is built yet: run node scripts/build-web.mjs first");
     process.exit(1);
   }
@@ -78,9 +95,10 @@ function serve(port) {
       res.writeHead(404, { "content-type": "text/plain" }).end("not found");
       return;
     }
-    // The glue and the .wasm keep their names from build to build, so they are asked for again each time.
-    // What is below vendor/ has its version in its path.
-    const cache = name.startsWith("fonts/") || name.startsWith("vendor/") ? "public, max-age=31536000, immutable"
+    // The glue keeps its name from build to build, so it is asked for again each time. The .wasm has
+    // its hash in its name, and what is below vendor/ its version in its path.
+    const forGood = name.startsWith("fonts/") || name.startsWith("vendor/") || /^pkg\/cad_wasm_bg\.[0-9a-f]{8}\.wasm$/.test(name);
+    const cache = forGood ? "public, max-age=31536000, immutable"
       : name.startsWith("samples/") && !name.endsWith(".json") ? "public, max-age=86400" : "public, max-age=0, must-revalidate";
     res.writeHead(200, {
       "content-type": TYPES[extname(file)] ?? "application/octet-stream",

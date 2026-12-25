@@ -72,6 +72,23 @@ export function snapToSegments([x, y], cadv, tolWorld, endPriorityWorld) {
   return { point: [originX + (seg[midAt] + seg[midAt + 2]) / 2, originY + (seg[midAt + 1] + seg[midAt + 3]) / 2], kind: "mid" };
 }
 
+/**
+ * The color [r, g, b] of CAD linework as the page draws it: on the light page a near-white becomes ink
+ * and a bright hue is darkened to a luminance near 120 with its hue kept; on the dark page a near-black
+ * becomes pale gray and a deep hue such as pure blue is lifted 45% toward white.
+ */
+export function adjustCadColor(r, g, b, isLight) {
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const [max, min] = [Math.max(r, g, b), Math.min(r, g, b)];
+  if (isLight) {
+    if (max - min < 32 && lum >= 180) return [0x18, 0x18, 0x1b];
+    // 120 / lum is below 1 here, so no channel leaves 0..255.
+    return lum > 145 ? [r, g, b].map((c) => Math.round((c * 120) / lum)) : [r, g, b];
+  }
+  if (max < 64) return [0xd1, 0xd5, 0xdb];
+  return lum < 55 ? [r, g, b].map((c) => Math.round(c + (255 - c) * 0.45)) : [r, g, b];
+}
+
 function formatQty(value, loc) {
   const abs = Math.abs(value);
   return abs > 0 && abs < 0.001

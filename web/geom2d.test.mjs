@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
+  adjustCadColor, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 
@@ -144,4 +144,44 @@ test("snapToSegments prefers an end that is nearly as near as a middle", () => {
   assert.equal(snapToSegments([3.5, 0], cadv, 10, 2).kind, "mid");
   assert.equal(snapToSegments([3.5, 0], cadv, 10, 0).kind, "mid");
   assert.equal(snapToSegments([2.5, 0], cadv, 10, 0).kind, "mid");
+});
+
+const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+const [YELLOW, GREEN, CYAN, BLUE, RED] = [[255, 255, 0], [0, 255, 0], [0, 255, 255], [0, 0, 255], [220, 38, 38]];
+
+test("adjustCadColor inks white and keeps bright hues apart on the light page", () => {
+  assert.deepEqual(adjustCadColor(255, 255, 255, true), [0x18, 0x18, 0x1b]);
+  // A light gray is ink too; a pale hue is a hue.
+  assert.deepEqual(adjustCadColor(200, 200, 200, true), [0x18, 0x18, 0x1b]);
+  assert.notDeepEqual(adjustCadColor(255, 255, 200, true), [0x18, 0x18, 0x1b]);
+
+  const [yellow, green, cyan] = [YELLOW, GREEN, CYAN].map((c) => adjustCadColor(...c, true));
+  assert.deepEqual([yellow, green, cyan], [[129, 129, 0], [0, 168, 0], [0, 152, 152]]);
+  for (const color of [yellow, green, cyan]) assert.ok(luminance(color) <= 125, `${color} is too bright`);
+  assert.equal(new Set([yellow, green, cyan].map(String)).size, 3);
+});
+
+test("adjustCadColor lifts black and deep blue on the dark page", () => {
+  assert.deepEqual(adjustCadColor(0, 0, 0, false), [0xd1, 0xd5, 0xdb]);
+  assert.deepEqual(adjustCadColor(63, 63, 63, false), [0xd1, 0xd5, 0xdb]);
+  const blue = adjustCadColor(...BLUE, false);
+  assert.deepEqual(blue, [115, 115, 255]);
+  assert.ok(luminance(blue) > 90);
+  // What already reads on its page is drawn as it is.
+  assert.deepEqual(adjustCadColor(...YELLOW, false), YELLOW);
+  assert.deepEqual(adjustCadColor(...BLUE, true), BLUE);
+});
+
+test("adjustCadColor leaves a mid-tone red alone on both pages", () => {
+  assert.deepEqual(adjustCadColor(...RED, true), RED);
+  assert.deepEqual(adjustCadColor(...RED, false), RED);
+});
+
+test("adjustCadColor gives whole channels within 0..255 for every color", () => {
+  const steps = [0, 1, 31, 32, 63, 64, 100, 127, 128, 145, 146, 179, 180, 200, 223, 224, 254, 255];
+  for (const r of steps) for (const g of steps) for (const b of steps) for (const isLight of [true, false]) {
+    const out = adjustCadColor(r, g, b, isLight);
+    assert.equal(out.length, 3);
+    assert.ok(out.every((c) => Number.isInteger(c) && c >= 0 && c <= 255), `${[r, g, b]} gave ${out}`);
+  }
 });
