@@ -651,7 +651,7 @@ function replayLayer() {
   const d = (pts) => (pts.length < 2 ? "" : `M${pts.map((p) => toScreen(p).map((v) => v.toFixed(1)).join(",")).join("L")}`);
   const tip = points(active, part);
   const [px, py] = toScreen(tip.at(-1));
-  const label = `${active.layer} · ${done}/${strokes.length}`;
+  const label = `${active.layer} · ${Math.min(done + 1, strokes.length)}/${strokes.length}`;
   const estW = label.length * 6.8 + 16;
   const lx = Math.min(Math.max(8, px + 12), Math.max(8, stage.clientWidth - estW - 8));
   const ly = Math.min(Math.max(18, py - 12), Math.max(18, stage.clientHeight - 8));
@@ -3217,7 +3217,10 @@ function setToneClasses(node, tone) {
 }
 
 function agentBadgeLabel(event, extra = "") {
-  const prefix = t(isMutationEvent(event) ? "agentBadgeEdited" : "agentBadgeInspect");
+  const tone = eventTone(event);
+  if (tone === "pass") return event.summary || t("stepLintPass");
+  if (tone === "warn") return [t("stepBadgeWarn"), event.summary || extra || event.tool].filter(Boolean).join(" · ");
+  const prefix = t(tone === "edit" ? "agentBadgeEdited" : "agentBadgeInspect");
   return [prefix, extra || event.tool].filter(Boolean).join(" · ");
 }
 

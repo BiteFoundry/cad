@@ -481,7 +481,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     const shown = scene.parts.filter(({ part }, i) => i < visibleLimit && part.visible !== false);
-    const arrivingId = visibleLimit < scene.parts.length ? scene.parts[visibleLimit - 1]?.part.id : null;
+    const arrivingId = Number.isFinite(visibleLimit) ? scene.parts[visibleLimit - 1]?.part.id : null;
 
     // Surfaces sit a little behind their own edges, so the lines drawn after them are not half hidden.
     const { surface, line } = programs;
