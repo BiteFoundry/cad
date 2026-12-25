@@ -11,21 +11,21 @@ use acadrust::entities::mtext_format::parse_mtext;
 use acadrust::entities::{
     AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, DimensionBase, EntityCommon,
     Hatch, HatchStyleType, HooklineDirection, HorizontalAlignment, Insert, Leader, MText, Spline,
-    Text, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment,
+    Text, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment, Viewport,
 };
 use acadrust::objects::ObjectType;
 use acadrust::tables::DimStyle;
-use acadrust::types::{Color, LineWeight, Matrix3, Vector2, Vector3};
+use acadrust::types::{Color, Handle, LineWeight, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfReader, Entity, EntityType};
 use anyhow::{Result, anyhow, bail};
 use smol_str::SmolStr;
 
 use crate::model::{
     AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchEdge,
-    HatchLoop, HatchStyle, LayerDef, LayoutSpace, LineTypeSpec, LineWeightSpec, RawStyle,
-    ResolvedLineType, Rgba, TextAlign, Unit,
+    HatchLoop, HatchStyle, LayerDef, LayoutSpace, LayoutViewport, LineTypeSpec, LineWeightSpec,
+    RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
 };
-use crate::spatial::{Affine2d, InsertGrid, Point, resolve_effective_style};
+use crate::spatial::{Aabb, Affine2d, InsertGrid, Point, resolve_effective_style};
 
 /// AutoCAD's `LWDEFAULT`, used by layers whose lineweight is "Default".
 const DEFAULT_LINEWEIGHT_MM: f32 = 0.25;
@@ -126,27 +126,48 @@ fn translate_document(
     drawing.entities = entities;
     // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
     drawing.skipped_types = std::mem::take(&mut translator.skipped);
-    let layout_names: BTreeMap<_, _> = doc
+    let layout_tabs: BTreeMap<_, _> = doc
         .objects
         .values()
         .filter_map(|o| match o {
-            ObjectType::Layout(l) => Some((l.handle, SmolStr::new(&l.name))),
+            ObjectType::Layout(l) => Some((l.handle, (SmolStr::new(&l.name), l.tab_order))),
             _ => None,
         })
         .collect();
-    let mut layout_attrs: Vec<Vec<RawAttr>> = Vec::new();
-    drawing.layouts = doc
+    let layer_names: BTreeMap<Handle, SmolStr> = doc
+        .layers
+        .iter()
+        .map(|l| (l.handle, SmolStr::new(&l.name)))
+        .collect();
+    // Each layout stays with its attributes while the tabs are put in order.
+    let mut layouts: Vec<(LayoutSpace, Vec<RawAttr>)> = doc
         .block_records
         .iter()
         .filter(|b| b.is_paper_space())
         .map(|b| {
-            let name = layout_names.get(&b.layout).cloned();
-            let name = name.unwrap_or_else(|| SmolStr::new(&b.name));
+            let tab = layout_tabs.get(&b.layout).cloned();
+            let (name, tab_order) = tab.unwrap_or_else(|| (SmolStr::new(&b.name), i16::MAX));
             let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
-            layout_attrs.push(attrs);
-            LayoutSpace { name, entities }
+            let viewports = doc
+                .entities_in_block(&b.name)
+                .filter_map(|e| match e {
+                    EntityType::Viewport(vp) => translator.viewport(vp, &layer_names),
+                    _ => None,
+                })
+                .collect();
+            let layout = LayoutSpace {
+                name,
+                tab_order,
+                entities,
+                viewports,
+                ..LayoutSpace::default()
+            };
+            (layout, attrs)
         })
         .collect();
+    layouts.sort_by_key(|(layout, _)| layout.tab_order);
+    let layout_attrs: Vec<Vec<RawAttr>>;
+    (drawing.layouts, layout_attrs) = layouts.into_iter().unzip();
 
     let mut attrs = Vec::new();
     let mut ancestors = Vec::new();
@@ -392,6 +413,59 @@ impl Translator<'_> {
             }
         }
         (out, attrs)
+    }
+
+    /// A Model Space window of a layout. `None` for the layout's own camera (`id == 1`) and for
+    /// a window without a size. One that is off, or does not look straight down, keeps its frame
+    /// and shows no Model Space.
+    fn viewport(
+        &self,
+        vp: &Viewport,
+        layer_names: &BTreeMap<Handle, SmolStr>,
+    ) -> Option<LayoutViewport> {
+        let is_positive = |v: f64| v.is_finite() && v > 0.0;
+        let is_finite = |p: Point| p.x.is_finite() && p.y.is_finite();
+        let center = xy(vp.center);
+        if vp.id < 2 || !is_positive(vp.width) || !is_positive(vp.height) || !is_finite(center) {
+            return None;
+        }
+        let (half_w, half_h) = (vp.width / 2.0, vp.height / 2.0);
+        let (view_center, target, dir) =
+            (xy(vp.view_center), xy(vp.view_target), vp.view_direction);
+        let is_plan = dir.z > 0.0
+            && dir.x.hypot(dir.y) <= 1e-3 * dir.z
+            && is_positive(vp.view_height)
+            && is_finite(view_center)
+            && is_finite(target)
+            && vp.twist_angle.is_finite();
+        let scale = vp.height / vp.view_height;
+        Some(LayoutViewport {
+            handle: vp.common.handle.value(),
+            style: self.style(&vp.common),
+            visible: !vp.common.invisible,
+            clip_rect: Aabb::new(
+                center.x - half_w,
+                center.y - half_h,
+                center.x + half_w,
+                center.y + half_h,
+            ),
+            // WCS to DCS (about the target, twisted), then DCS to the paper.
+            model_to_paper: Affine2d::from_insert(Point::ZERO, target, 1.0, 1.0, vp.twist_angle)
+                .then(Affine2d::from_insert(
+                    center,
+                    view_center,
+                    scale,
+                    scale,
+                    0.0,
+                )),
+            frozen_layers: vp
+                .frozen_layers
+                .iter()
+                .filter_map(|handle| layer_names.get(handle).cloned())
+                .collect(),
+            // Group 68 is 0 for a viewport that is off; -1 is one that is on and off screen.
+            active: !vp.status.is_off && vp.dxf_status != Some(0) && is_plan,
+        })
     }
 
     /// `ByLayer` / `ByBlock` stay symbolic; `spatial::resolve_effective_style` inherits them.

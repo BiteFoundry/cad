@@ -45,8 +45,8 @@ use crate::report::{ReportLang, ReportOptions};
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
     ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
-    export_tab_bytes, file_name, folder_upload_name, is_cad_name, pick_entity, sanitize_name,
-    viewport_cadv,
+    export_tab_bytes, file_name, folder_upload_name, is_cad_name, pick_entity, resolve_layout,
+    sanitize_name, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -796,7 +796,12 @@ async fn get_viewport(
         params.max_y,
     ))?;
     let (px_w, px_h) = (params.px_w, params.px_h);
-    let pack = move || Ok(viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN));
+    let pack = move || {
+        let layout = resolve_layout(&tab.core.drawing, shown.layout.as_deref());
+        let layout = layout.map_err(ApiError::bad_request)?;
+        let cadv = viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN, layout);
+        Ok(cadv)
+    };
     let bytes = blocking(pack).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
 }
@@ -810,7 +815,11 @@ async fn get_pick(
     let tab = ws.tab(tab.as_deref())?;
     let at = Point::new(params.x, params.y);
     let near = finite_view(Aabb::from_point(at).expand(params.tol))?;
-    let pick = move || Ok(pick_entity(&tab.core, at, params.tol, near, &shown));
+    let pick = move || {
+        let layout = resolve_layout(&tab.core.drawing, shown.layout.as_deref());
+        let layout = layout.map_err(ApiError::bad_request)?;
+        Ok(pick_entity(&tab.core, at, params.tol, near, &shown, layout))
+    };
     let hit = blocking(pick).await?;
     Ok(Json(json!({ "hit": hit })))
 }
@@ -988,6 +997,8 @@ struct ExportParams {
     tab: Option<String>,
     #[serde(default)]
     lang: ReportLang,
+    /// The Paper Space layout a `drawing_pdf` prints; other kinds do not read it.
+    layout: Option<String>,
 }
 
 async fn post_export(
@@ -997,9 +1008,11 @@ async fn post_export(
         scope,
         tab,
         lang,
+        layout,
     }): Query<ExportParams>,
 ) -> Api<Response> {
-    export(&ws, kind, scope, tab.as_deref(), lang, "cad-export").await
+    let layout = layout.filter(|_| kind == ExportKind::DrawingPdf);
+    export(&ws, kind, scope, tab.as_deref(), lang, layout, "cad-export").await
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1031,6 +1044,7 @@ async fn post_report(
         Scope::Tab,
         tab.as_deref(),
         lang,
+        None,
         "inspection-report",
     )
     .await
@@ -1050,6 +1064,7 @@ async fn export(
     scope: Scope,
     tab: Option<&str>,
     lang: ReportLang,
+    layout: Option<String>,
     download: &str,
 ) -> Api<Response> {
     let exported = if kind == ExportKind::AttrsXlsx && scope == Scope::Folder {
@@ -1067,7 +1082,9 @@ async fn export(
                 lang,
                 ..ReportOptions::default()
             };
-            let bytes = export_tab_bytes(kind, &tab.core, &report, markup, photo);
+            let layout = resolve_layout(&tab.core.drawing, layout.as_deref());
+            let layout = layout.map_err(ApiError::bad_request)?;
+            let bytes = export_tab_bytes(kind, &tab.core, layout, &report, markup, photo);
             bytes.map_err(|e| match e {
                 ExportError::BadRequest(message) => ApiError::bad_request(message),
                 ExportError::Conflict(message) => ApiError::conflict(message),

@@ -2,7 +2,7 @@
 //! `crates/cad-wasm`: loading a tab, `/api/info`, viewport packing, picking, exports, and the names
 //! uploads are kept under.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -14,11 +14,16 @@ use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::geom;
 use crate::markup::{MarkupFile, OwnershipError};
-use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef};
-use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes};
-use crate::render::{ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv};
+use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace};
+use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
+use crate::render::{
+    ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
+};
 use crate::report::{ReportOptions, inspection_docx_bytes, inspection_pdf_bytes};
-use crate::spatial::{Aabb, Affine2d, Point, walk_viewport};
+use crate::spatial::{
+    Aabb, Affine2d, Point, VisitedLeaf, intersect_aabb, view_in, walk_layout_leaves,
+    walk_layout_viewport, walk_viewport,
+};
 use crate::takeoff::{
     TakeoffDiff, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff,
     diff_xlsx_bytes_with_lang, takeoff_xlsx_bytes_with_lang,
@@ -39,12 +44,31 @@ pub struct Visibility {
     pub layers: Option<String>,
     #[serde(default)]
     pub mode: Mode,
+    /// A Paper Space layout by name; Model Space when left out, empty, or `Model`.
+    #[serde(default)]
+    pub layout: Option<String>,
 }
 
 impl Visibility {
     pub fn layer_set(&self) -> Option<HashSet<String>> {
         let layers = self.layers.as_ref()?;
         Some(layers.split(',').map(str::to_string).collect())
+    }
+}
+
+/// The Paper Space layout a request names, or `None` for Model Space.
+pub fn resolve_layout<'a>(
+    drawing: &'a Drawing,
+    layout: Option<&str>,
+) -> std::result::Result<Option<&'a LayoutSpace>, String> {
+    match layout {
+        None | Some("") | Some("Model") => Ok(None),
+        Some(name) => {
+            let layout = drawing.layout_by_name(name);
+            layout
+                .map(Some)
+                .ok_or_else(|| format!("unknown layout: {name}"))
+        }
     }
 }
 
@@ -152,6 +176,8 @@ pub fn build_tab_core(drawing: Drawing, old: Option<Drawing>, uploaded: bool) ->
 }
 
 /// `layers` and `diff_layers` are in the `layer_id` order of normal and Diff `CADV` payloads.
+/// `layouts` are the Paper Space layouts that hold something, each with the layers it uses that
+/// the drawing does not declare.
 pub fn info_json(
     drawing: &Drawing,
     takeoff: &TakeoffReport,
@@ -170,6 +196,18 @@ pub fn info_json(
         .iter()
         .map(|(name, def)| layer_row(name, Some(def)));
     let world_bbox = diff.map_or(drawing.world_bbox, |(_, report)| report.world_bbox);
+    let layouts = drawing.layouts.iter().filter(|l| l.has_content());
+    let layouts: Vec<Value> = layouts
+        .map(|layout| {
+            let mut used: BTreeSet<SmolStr> = BTreeSet::new();
+            walk_layout_leaves(drawing, layout, &mut |leaf| {
+                used.insert(leaf.style.layer);
+            });
+            used.extend(layout.viewports.iter().map(|vp| vp.style.layer.clone()));
+            used.retain(|name| !drawing.layers.contains_key(name));
+            json!({ "name": layout.name, "bbox": layout.bbox.map(bbox_json), "layers": used })
+        })
+        .collect();
     let mut info = json!({
         "file": file_name(&drawing.source_path),
         "diff_mode": diff.is_some(),
@@ -178,9 +216,8 @@ pub fn info_json(
         "unit_to_m": drawing.unit.to_meters(),
         "unit_assumed": drawing.unit_assumed,
         "has_attrs": !drawing.attrs.is_empty(),
-        // Layouts are not shown yet, so the page explains the empty Model Space.
-        "paper_space_only": drawing.entities.is_empty()
-            && drawing.layouts.iter().any(|l| !l.entities.is_empty()),
+        "paper_space_only": drawing.entities.is_empty() && !layouts.is_empty(),
+        "layouts": layouts,
         "world_bbox": world_bbox.map(bbox_json),
         "layers": layers.collect::<Vec<_>>(),
         "takeoff": takeoff,
@@ -209,7 +246,8 @@ fn bbox_json(b: Aabb) -> Value {
     json!({ "min_x": b.min_x, "min_y": b.min_y, "max_x": b.max_x, "max_y": b.max_y })
 }
 
-/// The `CADV` payload of what `shown` shows of `tab` inside `view`.
+/// The `CADV` payload of what `shown` shows of `tab` inside `view`: of the Paper Space `layout`
+/// when there is one, which is never drawn as a Diff.
 pub fn viewport_cadv(
     tab: &TabCore,
     view: Aabb,
@@ -217,6 +255,7 @@ pub fn viewport_cadv(
     px_h: u32,
     shown: &Visibility,
     overscan: f64,
+    layout: Option<&LayoutSpace>,
 ) -> Vec<u8> {
     let query = ViewportQuery {
         view,
@@ -225,9 +264,10 @@ pub fn viewport_cadv(
         visible_layers: shown.layer_set(),
         overscan,
     };
-    match tab.diff_for(shown.mode) {
-        Some(report) => pack_diff_viewport_cadv(report, &query),
-        None => pack_drawing_viewport_cadv(&tab.drawing, &query),
+    match (layout, tab.diff_for(shown.mode)) {
+        (Some(layout), _) => pack_layout_viewport_cadv(&tab.drawing, layout, &query),
+        (None, Some(report)) => pack_diff_viewport_cadv(report, &query),
+        (None, None) => pack_drawing_viewport_cadv(&tab.drawing, &query),
     }
 }
 
@@ -241,15 +281,35 @@ struct Hit<'a> {
     status: Option<DiffStatus>,
 }
 
+impl<'a> Hit<'a> {
+    /// A leaf `on_view` places in the picked space, where `bbox` holds what shows of it. The leaf
+    /// keeps its own placement, which its length and area are measured in.
+    fn of_leaf(leaf: VisitedLeaf<'a>, at: Point, on_view: Affine2d, bbox: Aabb) -> Self {
+        Self {
+            distance: geom::point_to_entity_distance(at, &leaf.entity.kind, on_view),
+            handle: leaf.entity.handle,
+            kind: &leaf.entity.kind,
+            xform: leaf.xform,
+            layer: leaf.style.layer,
+            bbox,
+            status: None,
+        }
+    }
+}
+
 /// Nearest leaf within `tol` that `/api/viewport` shows for the same `shown`; equally near ones
 /// resolve to the one drawn last. `spatial::pick_nearest` always skips layers that are off in the
 /// file, but the viewport shows those once the user switches them on.
+///
+/// In a Paper Space `layout`, `at` and `tol` are on the paper: Model Space is picked through the
+/// viewports `at` is inside, with its Model Space length and area, below the layout's own entities.
 pub fn pick_entity(
     tab: &TabCore,
     at: Point,
     tol: f64,
     near: Aabb,
     shown: &Visibility,
+    layout: Option<&LayoutSpace>,
 ) -> Option<Value> {
     let layers = shown.layer_set();
     let is_shown = |style: &EffectiveStyle| match &layers {
@@ -257,7 +317,30 @@ pub fn pick_entity(
         None => style.visible,
     };
     let mut hits: Vec<Hit> = Vec::new();
-    if let Some(report) = tab.diff_for(shown.mode) {
+    if let Some(layout) = layout {
+        for vp in layout.viewports.iter().filter(|vp| vp.active) {
+            let (r, to_paper) = (vp.clip_rect, vp.model_to_paper);
+            let is_inside = r.min_x < at.x && at.x < r.max_x && r.min_y < at.y && at.y < r.max_y;
+            let Some(model_near) = view_in(to_paper, near).filter(|_| is_inside) else {
+                continue;
+            };
+            walk_viewport(&tab.drawing, model_near, 0.0, &mut |leaf| {
+                let on_paper = leaf.xform.then(to_paper);
+                let bbox = geom::entity_bbox(&leaf.entity.kind, on_paper);
+                let bbox = bbox.and_then(|bbox| intersect_aabb(bbox, r));
+                let is_seen = is_shown(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer);
+                if let Some(bbox) = bbox.filter(|_| is_seen) {
+                    hits.push(Hit::of_leaf(leaf, at, on_paper, bbox));
+                }
+            });
+        }
+        walk_layout_viewport(&tab.drawing, layout, near, 0.0, &mut |leaf| {
+            if is_shown(&leaf.style) {
+                let (on_paper, bbox) = (leaf.xform, leaf.world_bbox);
+                hits.push(Hit::of_leaf(leaf, at, on_paper, bbox));
+            }
+        });
+    } else if let Some(report) = tab.diff_for(shown.mode) {
         for item in &report.items {
             let is_old_drawn = matches!(item.status, DiffStatus::Removed | DiffStatus::Modified);
             let old = item.old.as_ref().filter(|_| is_old_drawn);
@@ -278,15 +361,8 @@ pub fn pick_entity(
     } else {
         walk_viewport(&tab.drawing, near, 0.0, &mut |leaf| {
             if is_shown(&leaf.style) {
-                hits.push(Hit {
-                    distance: geom::point_to_entity_distance(at, &leaf.entity.kind, leaf.xform),
-                    handle: leaf.entity.handle,
-                    kind: &leaf.entity.kind,
-                    xform: leaf.xform,
-                    layer: leaf.style.layer,
-                    bbox: leaf.world_bbox,
-                    status: None,
-                });
+                let (on_model, bbox) = (leaf.xform, leaf.world_bbox);
+                hits.push(Hit::of_leaf(leaf, at, on_model, bbox));
             }
         });
     }
@@ -320,13 +396,15 @@ pub fn pick_entity(
     Some(json)
 }
 
-/// The bytes of the export `kind` of `tab`, labelled in `report_opts.lang`. `load_markup` gives the tab's markup and is called for
-/// the two inspection reports only; a markup that belongs to another drawing is a
-/// [`ExportError::Conflict`]. `read_photo` gives the bytes of a defect's `photo_path`, and a photo
-/// it cannot give fails the report.
+/// The bytes of the export `kind` of `tab`, labelled in `report_opts.lang`; the drawing PDF, and
+/// no other kind, is of the Paper Space `layout` when there is one. `load_markup` gives the tab's
+/// markup and is called for the two inspection reports only; a markup that belongs to another
+/// drawing is a [`ExportError::Conflict`]. `read_photo` gives the bytes of a defect's
+/// `photo_path`, and a photo it cannot give fails the report.
 pub fn export_tab_bytes<LM, RP>(
     kind: ExportKind,
     tab: &TabCore,
+    layout: Option<&LayoutSpace>,
     report_opts: &ReportOptions,
     load_markup: LM,
     read_photo: RP,
@@ -364,7 +442,10 @@ where
         ExportKind::AttrsXlsx => {
             attrs_xlsx_bytes(&attrs_from_drawing(&tab.file_name, &tab.drawing))
         }
-        ExportKind::DrawingPdf => drawing_pdf_bytes(&tab.drawing, &pdf),
+        ExportKind::DrawingPdf => match layout {
+            Some(layout) => layout_pdf_bytes(&tab.drawing, layout, &pdf),
+            None => drawing_pdf_bytes(&tab.drawing, &pdf),
+        },
         ExportKind::ReportDocx => {
             inspection_docx_bytes(&tab.drawing, &markup()?, report_opts, read_photo)
         }

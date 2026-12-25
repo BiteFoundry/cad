@@ -501,7 +501,7 @@ fn visible_steps(
 
 /// World `view` in the source coordinates of `xform`, padded by its rounding error.
 /// `None` when `xform` is degenerate and cannot be used for culling.
-fn view_in(xform: Affine2d, view: Aabb) -> Option<Aabb> {
+pub(crate) fn view_in(xform: Affine2d, view: Aabb) -> Option<Aabb> {
     let inv = xform.inverse()?;
     let magnitude = [
         view.min_x, view.min_y, view.max_x, view.max_y, xform.tx, xform.ty,
@@ -512,8 +512,19 @@ fn view_in(xform: Affine2d, view: Aabb) -> Option<Aabb> {
     Some(inv.apply_aabb(view).expand(pad))
 }
 
-/// Build bottom-up block bounding boxes, per-block `FlatBvh`, Model Space `FlatBvh`,
-/// and circular-block cycle diagnostics (`drawing.skipped_cycles`).
+/// What `a` and `b` share, or `None` when they are apart.
+pub(crate) fn intersect_aabb(a: Aabb, b: Aabb) -> Option<Aabb> {
+    let shared = Aabb::new(
+        a.min_x.max(b.min_x),
+        a.min_y.max(b.min_y),
+        a.max_x.min(b.max_x),
+        a.max_y.min(b.max_y),
+    );
+    (!shared.is_empty()).then_some(shared)
+}
+
+/// Build bottom-up block bounding boxes, per-block `FlatBvh`, the `FlatBvh` of Model Space and of
+/// each layout, and circular-block cycle diagnostics (`drawing.skipped_cycles`).
 ///
 /// Entities without geometry (empty polylines, cyclic or empty `INSERT`s) get [`Aabb::EMPTY`].
 pub fn index_drawing(drawing: &mut Drawing) {
@@ -533,6 +544,14 @@ pub fn index_drawing(drawing: &mut Drawing) {
     drawing.entity_bboxes = root_bboxes(&drawing.entities, &drawing.blocks);
     drawing.world_bbox = union_all(&drawing.entity_bboxes);
     drawing.bvh = FlatBvh::build(&drawing.entity_bboxes);
+    for layout in &mut drawing.layouts {
+        layout.entity_bboxes = root_bboxes(&layout.entities, &drawing.blocks);
+        layout.bvh = FlatBvh::build(&layout.entity_bboxes);
+        let frames = layout.viewports.iter().map(|vp| vp.clip_rect);
+        layout.bbox = frames.fold(union_all(&layout.entity_bboxes), |bbox, frame| {
+            Some(bbox.map_or(frame, |b| b.union(frame)))
+        });
+    }
 }
 
 /// Bounds of Model Space or layout entities over already indexed `blocks`.
@@ -830,6 +849,31 @@ pub fn walk_layout_leaves<'a>(
         &layout.entities,
         &root_bboxes(&layout.entities, &drawing.blocks),
         &FlatBvh::default(),
+        Affine2d::IDENTITY,
+        None,
+    );
+}
+
+/// [`walk_viewport`] for the entities of a Paper Space `layout`, in the layout's own coordinates.
+pub fn walk_layout_viewport<'a>(
+    drawing: &'a Drawing,
+    layout: &'a LayoutSpace,
+    view: Aabb,
+    min_extent: f64,
+    on_leaf: &mut impl FnMut(VisitedLeaf<'a>),
+) {
+    Walker {
+        drawing,
+        view: Some(view),
+        min_extent,
+        ancestors: Vec::new(),
+        path: Vec::new(),
+        on_leaf,
+    }
+    .walk(
+        &layout.entities,
+        &layout.entity_bboxes,
+        &layout.bvh,
         Affine2d::IDENTITY,
         None,
     );

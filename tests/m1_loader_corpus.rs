@@ -10,7 +10,8 @@ use cad::model::{
     CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchStyle, LineTypeSpec, LineWeightSpec,
     ResolvedLineType, Rgba, Unit,
 };
-use cad::spatial::{Affine2d, Point, index_drawing, walk_layout_leaves};
+use cad::spatial::{Aabb, Affine2d, Point, index_drawing, walk_layout_leaves};
+use serde_json::json;
 
 /// `(fixture, model-space entities loaded, block definitions)`.
 const CORPUS: [(&str, usize, usize); 19] = [
@@ -478,6 +479,205 @@ fn paper_space_layouts_keep_their_texts_and_attributes() {
             row("A-101", 110.0, 210.0, "FRAME"),
         ]
     );
+}
+
+/// A DXF with the `LAYER` table rows `layers` and one Paper Space layout, `Sheet`, holding `paper`.
+fn load_sheet(name: &str, layers: &str, paper: &str) -> Drawing {
+    let body = format!(
+        "0 SECTION\n2 TABLES
+        0 TABLE\n2 LAYER\n5 2\n70 2\n{layers}\n0 ENDTAB
+        0 TABLE\n2 BLOCK_RECORD\n5 1\n70 2
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES\n{paper}\n0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Sheet\n71 1\n330 1B
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC\n0 EOF"
+    );
+    load_dxf(name, &body)
+}
+
+/// A 40 x 20 viewport at the paper point `(50, 40)` that shows Model Space around `(5, 6)` at 2:1.
+fn viewport_dxf(handle: u32, id: i16, more: &str) -> String {
+    format!(
+        "0 VIEWPORT\n5 {handle:X}\n67 1\n8 VP\n10 50\n20 40\n40 40\n41 20\n69 {id}
+        12 5\n22 6\n45 10\n{more}\n"
+    )
+}
+
+#[test]
+fn layout_viewports_are_the_windows_that_show_model_space() {
+    let layers = "0 LAYER\n5 50\n2 WALL\n70 0\n62 7\n6 CONTINUOUS
+        0 LAYER\n5 51\n2 HIDDEN\n70 0\n62 7\n6 CONTINUOUS";
+    let paper = [
+        // The layout's own camera is no window.
+        viewport_dxf(0x60, 1, "68 1"),
+        viewport_dxf(0x61, 2, "68 2"),
+        // Group 68 is -1 for a viewport that is on and off screen, and 0 for one that is off.
+        viewport_dxf(0x62, 3, "68 -1"),
+        viewport_dxf(0x63, 4, "68 0"),
+        viewport_dxf(0x64, 5, "68 5\n90 131072"),
+        // An isometric view keeps its frame and shows nothing.
+        viewport_dxf(0x65, 6, "68 6\n16 1\n26 1\n36 1"),
+        viewport_dxf(0x66, 7, "68 7\n17 10\n27 0\n37 0\n51 90\n331 51\n331 FFFF"),
+        viewport_dxf(0x67, 8, "68 8\n41 0"),
+    ];
+    let mut d = load_sheet("viewports", layers, &paper.concat());
+    index_drawing(&mut d);
+    let [sheet] = &d.layouts[..] else {
+        panic!("{} layouts", d.layouts.len());
+    };
+    assert_eq!((sheet.name.as_str(), sheet.tab_order), ("Sheet", 1));
+    let seen: Vec<(u64, bool)> = sheet
+        .viewports
+        .iter()
+        .map(|vp| (vp.handle, vp.active))
+        .collect();
+    let expected = [
+        (0x61, true),
+        (0x62, true),
+        (0x63, false),
+        (0x64, false),
+        (0x65, false),
+        (0x66, true),
+    ];
+    assert_eq!(seen, expected);
+    let frame = Aabb::new(30.0, 30.0, 70.0, 50.0);
+    assert!(sheet.viewports.iter().all(|vp| vp.clip_rect == frame));
+    assert_eq!((sheet.bbox, sheet.has_content()), (Some(frame), true));
+
+    let plain = &sheet.viewports[0];
+    assert_eq!((plain.style.layer.as_str(), plain.visible), ("VP", true));
+    assert!(plain.frozen_layers.is_empty());
+    let on_paper = |x, y| plain.model_to_paper.apply(Point::new(x, y));
+    assert_eq!(on_paper(5.0, 6.0), Point::new(50.0, 40.0));
+    assert_eq!(on_paper(6.0, 8.0), Point::new(52.0, 44.0));
+
+    // Twisted 90 degrees about the target (10, 0): (11, 0) is at (0, 1) on the display, which is
+    // 5 left of and 5 below the view center, drawn at twice the size.
+    let twisted = &sheet.viewports[5];
+    let at = twisted.model_to_paper.apply(Point::new(11.0, 0.0));
+    assert_close(&[at.x, at.y], &[40.0, 30.0], 1e-9);
+    assert_eq!(twisted.frozen_layers, ["HIDDEN"]);
+    assert!(twisted.is_layer_frozen("HIDDEN") && !twisted.is_layer_frozen("WALL"));
+
+    // A layout with its camera alone holds nothing.
+    let mut camera = load_sheet("camera", "", &viewport_dxf(0x60, 1, "68 1"));
+    index_drawing(&mut camera);
+    assert!(camera.layouts[0].viewports.is_empty() && !camera.layouts[0].has_content());
+    let info = cad::workspace::build_tab_core(camera, None, true).info;
+    assert_eq!(
+        (&info["layouts"], &info["paper_space_only"]),
+        (&json!([]), &json!(false))
+    );
+}
+
+#[test]
+fn layouts_follow_their_tab_order_with_their_own_attributes() {
+    let title = |handle: u32, sheet_no: &str| {
+        format!(
+            "0 INSERT\n5 {handle:X}\n67 1\n8 FRAME\n66 1\n2 TITLE\n10 100\n20 200
+            0 ATTRIB\n5 {:X}\n67 1\n8 FRAME\n10 110\n20 210\n40 3\n1 {sheet_no}\n2 SHEET_NO\n70 0
+            0 SEQEND\n5 {:X}\n67 1\n8 FRAME",
+            handle + 1,
+            handle + 2
+        )
+    };
+    // The block record of the second tab comes first, as in `sample_AC1032`.
+    let body = format!(
+        "0 SECTION\n2 TABLES\n0 TABLE\n2 BLOCK_RECORD\n5 1\n70 4
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 BLOCK_RECORD\n5 1C\n2 *Paper_Space0\n340 1D
+        0 BLOCK_RECORD\n5 30\n2 TITLE\n340 0
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space0\n70 0\n10 0\n20 0\n{first}\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 TITLE\n70 2\n10 0\n20 0
+        0 TEXT\n5 31\n8 0\n10 1\n20 2\n40 3\n1 DRAWN BY
+        0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES\n{second}\n0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Second\n71 2\n330 1B
+        0 LAYOUT\n5 1D\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 First\n71 1\n330 1C
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC\n0 EOF",
+        first = title(0x50, "A-101"),
+        second = title(0x40, "A-102"),
+    );
+    let d = load_dxf("tabs", &body);
+    let tabs: Vec<_> = d
+        .layouts
+        .iter()
+        .map(|l| (l.name.as_str(), l.tab_order, l.entities[0].handle))
+        .collect();
+    assert_eq!(tabs, [("First", 1, 0x50), ("Second", 2, 0x40)]);
+    let attrs: Vec<_> = d
+        .attrs
+        .iter()
+        .map(|a| (a.layout.as_str(), a.handle, a.values[0].1.as_str()))
+        .collect();
+    assert_eq!(attrs, [("First", 0x50, "A-101"), ("Second", 0x40, "A-102")]);
+
+    for rel in ["sample_AC1032_ascii.dxf", "sample_AC1032.dwg"] {
+        let d = load(&format!("open/acadsharp-mit/{rel}"));
+        let tabs: Vec<_> = d
+            .layouts
+            .iter()
+            .map(|l| (l.name.as_str(), l.tab_order))
+            .collect();
+        assert_eq!(
+            tabs,
+            [("Layout1", 1), ("Layout2", 2), ("MyLayout", 3)],
+            "{rel}"
+        );
+        // Each has its camera, which is left out, and one window onto Model Space.
+        let windows = d.layouts.iter().map(|l| &l.viewports[..]);
+        assert!(
+            windows.clone().all(|vps| vps.len() == 1 && vps[0].active),
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn info_lists_the_layouts_that_hold_something() {
+    let info = |rel: &str| {
+        let mut d = load(rel);
+        index_drawing(&mut d);
+        cad::workspace::build_tab_core(d, None, false).info
+    };
+    // The title block is on a layer the drawing does not declare.
+    let sheet = info("local/demo-sheets/A-101_1F.dxf");
+    let bbox = json!({ "min_x": 710.0, "min_y": 18.25, "max_x": 810.0, "max_y": 45.0 });
+    let layouts = json!([{ "name": "A1-101", "bbox": bbox, "layers": ["A-TITLE"] }]);
+    assert_eq!(sheet["layouts"], layouts);
+    assert_eq!(sheet["paper_space_only"], false);
+
+    let windows = info("open/acadsharp-mit/sample_AC1032_ascii.dxf");
+    let names: Vec<_> = windows["layouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["name"].as_str().unwrap(), l["layers"].clone()))
+        .collect();
+    let none = json!([]);
+    let expected = ["Layout1", "Layout2", "MyLayout"].map(|name| (name, none.clone()));
+    assert_eq!(names, expected);
+
+    // The empty layout a Model Space drawing carries is no tab.
+    for rel in ["local/demo-office-rev2.dxf", "local/sample-bridge-pier.dxf"] {
+        assert_eq!(info(rel)["layouts"], none, "{rel}");
+    }
 }
 
 #[test]

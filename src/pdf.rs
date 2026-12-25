@@ -22,10 +22,12 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
 use crate::diff::{DiffCluster, DiffLeaf, DiffReport, DiffStatus};
 use crate::geom;
-use crate::model::{Drawing, EffectiveStyle, EntityKind, ResolvedLineType, Rgba, Unit};
+use crate::model::{
+    Drawing, EffectiveStyle, EntityKind, LayoutSpace, ResolvedLineType, Rgba, Unit,
+};
 use crate::render::paper_ink;
 use crate::report::ReportLang;
-use crate::spatial::{self, Aabb, Affine2d, Point};
+use crate::spatial::{self, Aabb, Affine2d, Point, VisitedLeaf};
 
 const PT_PER_MM: f64 = 72.0 / 25.4;
 const MIN_STROKE_PT: f64 = 0.25;
@@ -185,32 +187,16 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
             return;
         }
         bbox = bbox.union(leaf.world_bbox);
-        // Pattern hatches print as a tint so the linework and text under them stay legible.
-        let is_pattern = matches!(leaf.entity.kind, EntityKind::Hatch { solid: false, .. });
-        shapes.push(Shape {
-            kind: &leaf.entity.kind,
-            xform: leaf.xform,
-            pen: Pen::new(&leaf.style, paper_ink(leaf.style.rgba), 1.0),
-            fill_opacity: if is_pattern { 0.25 } else { 1.0 },
-        });
+        shapes.push(leaf_shape(&leaf, leaf.xform));
     });
     let file = file_name(&drawing.source_path);
     let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
-    let assumed = if drawing.unit_assumed {
-        t(" (assumed)", " (가정)")
-    } else {
-        ""
-    };
     Sheet {
         title: opts.title.clone().unwrap_or_else(|| file.clone()),
         fields: vec![
             Field::new(t("FILE", "파일"), file, 3.0),
             Field::new(t("VERSION", "버전"), drawing.version.to_string(), 1.0),
-            Field::new(
-                t("UNIT", "단위"),
-                format!("{}{assumed}", drawing.unit.short_name()),
-                1.0,
-            ),
+            unit_field(drawing, opts.lang),
             Field::new(
                 t("ENTITIES", "객체 수"),
                 drawing.entities.len().to_string(),
@@ -221,7 +207,88 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
         legend: Vec::new(),
         unit: drawing.unit,
         bbox,
-        passes: vec![shapes],
+        passes: vec![Pass { clip: None, shapes }],
+        frames: Vec::new(),
+        callouts: Vec::new(),
+    }
+}
+
+/// A leaf placed by `xform`, in the ink it prints with.
+fn leaf_shape<'a>(leaf: &VisitedLeaf<'a>, xform: Affine2d) -> Shape<'a> {
+    // Pattern hatches print as a tint so the linework and text under them stay legible.
+    let is_pattern = matches!(leaf.entity.kind, EntityKind::Hatch { solid: false, .. });
+    Shape {
+        kind: &leaf.entity.kind,
+        xform,
+        pen: Pen::new(&leaf.style, paper_ink(leaf.style.rgba), 1.0),
+        fill_opacity: if is_pattern { 0.25 } else { 1.0 },
+    }
+}
+
+fn unit_field(drawing: &Drawing, lang: ReportLang) -> Field {
+    let assumed = if drawing.unit_assumed {
+        lang.pick(" (assumed)", " (가정)")
+    } else {
+        ""
+    };
+    let unit = format!("{}{assumed}", drawing.unit.short_name());
+    Field::new(lang.pick("UNIT", "단위"), unit, 1.0)
+}
+
+/// Export a Paper Space `layout` of an indexed [`Drawing`] as the bytes of a vector PDF: Model
+/// Space through each active viewport, clipped to its frame, under the layout's own entities.
+pub fn layout_pdf_bytes(
+    drawing: &Drawing,
+    layout: &LayoutSpace,
+    opts: &PdfOptions,
+) -> Result<Vec<u8>> {
+    layout_sheet(drawing, layout, opts).into_bytes(opts.fit)
+}
+
+fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOptions) -> Sheet<'a> {
+    let mut passes = Vec::new();
+    let mut frames = Vec::new();
+    for vp in &layout.viewports {
+        let model_view = spatial::view_in(vp.model_to_paper, vp.clip_rect);
+        if let Some(model_view) = model_view.filter(|_| vp.active) {
+            let mut shapes = Vec::new();
+            spatial::walk_viewport(drawing, model_view, 0.0, &mut |leaf| {
+                if leaf.style.visible && !vp.is_layer_frozen(&leaf.style.layer) {
+                    shapes.push(leaf_shape(&leaf, leaf.xform.then(vp.model_to_paper)));
+                }
+            });
+            let clip = Some(vp.clip_rect);
+            passes.push(Pass { clip, shapes });
+        }
+        let style = spatial::resolve_effective_style(drawing, &vp.style, None);
+        if vp.visible && style.visible {
+            let pen = Pen::new(&style, paper_ink(style.rgba), 1.0);
+            frames.push((vp.clip_rect, pen));
+        }
+    }
+    let mut shapes = Vec::new();
+    spatial::walk_layout_leaves(drawing, layout, &mut |leaf| {
+        if leaf.style.visible {
+            shapes.push(leaf_shape(&leaf, leaf.xform));
+        }
+    });
+    passes.push(Pass { clip: None, shapes });
+    let file = file_name(&drawing.source_path);
+    let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
+    Sheet {
+        title: opts.title.clone().unwrap_or_else(|| file.clone()),
+        fields: vec![
+            Field::new(t("FILE", "파일"), file, 3.0),
+            Field::new(t("LAYOUT", "배치"), layout.name.to_string(), 2.0),
+            unit_field(drawing, opts.lang),
+        ],
+        scale_caption: t("SCALE", "축척"),
+        legend: Vec::new(),
+        unit: drawing.unit,
+        // The sheet is the layout; what Model Space holds outside a viewport does not widen it.
+        bbox: layout.bbox.unwrap_or(Aabb::EMPTY),
+        passes,
+        frames,
         callouts: Vec::new(),
     }
 }
@@ -242,7 +309,7 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
     let mut bbox = Aabb::EMPTY;
     let mut pass = |status: DiffStatus, use_old: bool, rgba: Rgba, width_factor: f64| {
         let leaves = report.items.iter().filter(|i| i.status == status);
-        leaves
+        let shapes = leaves
             .filter_map(|i| {
                 if use_old {
                     i.old.as_ref()
@@ -260,7 +327,8 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
                     fill_opacity: 0.25,
                 }
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        Pass { clip: None, shapes }
     };
     // Bottom to top: changes always sit on the unchanged background.
     let passes = vec![
@@ -322,6 +390,7 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
         unit: report.unit,
         bbox,
         passes,
+        frames: Vec::new(),
         callouts,
     }
 }
@@ -445,6 +514,12 @@ impl Field {
     }
 }
 
+/// Shapes drawn together, inside the rectangle `clip` when there is one.
+struct Pass<'a> {
+    clip: Option<Aabb>,
+    shapes: Vec<Shape<'a>>,
+}
+
 /// Everything on one page, in drawing units except for the title block.
 struct Sheet<'a> {
     title: String,
@@ -455,7 +530,9 @@ struct Sheet<'a> {
     unit: Unit,
     bbox: Aabb,
     /// Bottom to top.
-    passes: Vec<Vec<Shape<'a>>>,
+    passes: Vec<Pass<'a>>,
+    /// Viewport frames of a layout, stroked over the passes.
+    frames: Vec<(Aabb, Pen)>,
     callouts: Vec<&'a DiffCluster>,
 }
 
@@ -502,8 +579,20 @@ impl Sheet<'_> {
         let mut surface = page.surface();
         let mut text = TextEngine::new();
         if let Some(to_page) = to_page {
-            for shapes in &self.passes {
-                draw_shapes(&mut surface, &mut text, shapes, to_page);
+            for pass in &self.passes {
+                // Fills, strokes, and text alike stop at the clip rectangle.
+                match pass.clip.map(|clip| rect_path(to_page.apply_aabb(clip))) {
+                    None => draw_shapes(&mut surface, &mut text, &pass.shapes, to_page),
+                    Some(Some(clip)) => {
+                        surface.push_clip_path(&clip, &FillRule::NonZero);
+                        draw_shapes(&mut surface, &mut text, &pass.shapes, to_page);
+                        surface.pop();
+                    }
+                    Some(None) => {}
+                }
+            }
+            for (frame, pen) in &self.frames {
+                stroke_rect(&mut surface, to_page.apply_aabb(*frame), pen.stroke());
             }
             for cluster in &self.callouts {
                 draw_callout(&mut surface, &mut text, cluster, to_page, k);
@@ -636,14 +725,22 @@ fn stroke_line(s: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64) {
     stroke_points(s, &pts, false, hairline(RULE, 0.5));
 }
 
-fn stroke_rect(s: &mut Surface, r: Aabb, stroke: Stroke) {
+fn rect_path(r: Aabb) -> Option<PdfPath> {
     let pts = [
         Point::new(r.min_x, r.min_y),
         Point::new(r.max_x, r.min_y),
         Point::new(r.max_x, r.max_y),
         Point::new(r.min_x, r.max_y),
     ];
-    stroke_points(s, &pts, true, stroke);
+    let mut path = PathBuilder::new();
+    add_contour(&mut path, &pts, true);
+    path.finish()
+}
+
+fn stroke_rect(s: &mut Surface, r: Aabb, stroke: Stroke) {
+    if let Some(path) = rect_path(r) {
+        stroke_path(s, &path, stroke);
+    }
 }
 
 /// Draw one pass: hatch fills in drawing order, then batched linework, then text on top.
@@ -967,6 +1064,59 @@ mod tests {
             sheet.fields[2].value.clone(),
             sheet.legend.into_iter().map(|(_, label)| label).collect(),
         )
+    }
+
+    #[test]
+    fn a_layout_sheet_is_the_layout_whatever_model_space_holds() {
+        use crate::model::{CadEntity, LayoutViewport, RawStyle};
+
+        let mut drawing = Drawing::empty("plan.dxf".into(), Unit::Millimeters, false);
+        // Model Space runs far past what the viewport shows of it.
+        drawing.entities = vec![CadEntity {
+            handle: 1,
+            style: RawStyle::default(),
+            visible: true,
+            kind: EntityKind::Line {
+                a: Point::new(-9e6, -9e6),
+                b: Point::new(9e6, 9e6),
+            },
+        }];
+        let frame = Aabb::new(10.0, 10.0, 60.0, 40.0);
+        let viewport = LayoutViewport {
+            handle: 2,
+            style: RawStyle::default(),
+            visible: true,
+            clip_rect: frame,
+            model_to_paper: Affine2d::IDENTITY,
+            frozen_layers: Vec::new(),
+            active: true,
+        };
+        drawing.layouts = vec![LayoutSpace {
+            name: "A1".into(),
+            viewports: vec![viewport],
+            ..LayoutSpace::default()
+        }];
+        spatial::index_drawing(&mut drawing);
+        let layout = &drawing.layouts[0];
+        let korean = PdfOptions {
+            lang: ReportLang::Ko,
+            ..PdfOptions::default()
+        };
+        let sheet = layout_sheet(&drawing, layout, &korean);
+        assert_eq!((Some(sheet.bbox), layout.bbox), (layout.bbox, Some(frame)));
+        // The line through the viewport, clipped to it, below the sheet's own (empty) pass.
+        let passes: Vec<_> = sheet
+            .passes
+            .iter()
+            .map(|p| (p.clip, p.shapes.len()))
+            .collect();
+        assert_eq!(passes, [(Some(frame), 1), (None, 0)]);
+        assert_eq!(sheet.frames.len(), 1);
+        assert_eq!(sheet.fields[1].value, "A1");
+        let (captions, ..) = labels(sheet);
+        assert_eq!(captions, ["파일", "배치", "단위", "축척"]);
+        let sheet = layout_sheet(&drawing, layout, &PdfOptions::default());
+        assert_eq!(labels(sheet).0, ["FILE", "LAYOUT", "UNIT", "SCALE"]);
     }
 
     #[test]

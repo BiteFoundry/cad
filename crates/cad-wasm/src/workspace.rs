@@ -21,7 +21,8 @@ use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
     ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
-    export_tab_bytes, folder_upload_name, is_cad_name, pick_entity, sanitize_name, viewport_cadv,
+    export_tab_bytes, folder_upload_name, is_cad_name, pick_entity, resolve_layout, sanitize_name,
+    viewport_cadv,
 };
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -73,10 +74,11 @@ where
     value.map_or_else(|| Ok(T::default()), |value| parse(name, value))
 }
 
-fn shown(mode: Option<&str>, layers: Option<&str>) -> MemResult<Visibility> {
+fn shown(mode: Option<&str>, layers: Option<&str>, layout: Option<&str>) -> MemResult<Visibility> {
     Ok(Visibility {
         layers: layers.map(str::to_owned),
         mode: parse_or_default("mode", mode)?,
+        layout: layout.map(str::to_owned),
     })
 }
 
@@ -406,6 +408,7 @@ impl MemWorkspace {
     }
 
     /// `GET /api/viewport`: the `CADV` payload of `view`.
+    #[allow(clippy::too_many_arguments)]
     pub fn viewport_cadv(
         &self,
         tab: Option<&str>,
@@ -414,13 +417,17 @@ impl MemWorkspace {
         px_h: u32,
         mode: Option<&str>,
         layers: Option<&str>,
+        layout: Option<&str>,
     ) -> MemResult<Vec<u8>> {
         let tab = self.tab(tab)?;
-        let (view, shown) = (finite_view(view)?, shown(mode, layers)?);
-        Ok(viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN))
+        let (view, shown) = (finite_view(view)?, shown(mode, layers, layout)?);
+        let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
+        let cadv = viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN, layout);
+        Ok(cadv)
     }
 
     /// `GET /api/pick`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_json(
         &self,
         tab: Option<&str>,
@@ -429,11 +436,14 @@ impl MemWorkspace {
         tol: f64,
         mode: Option<&str>,
         layers: Option<&str>,
+        layout: Option<&str>,
     ) -> MemResult<Value> {
         let tab = self.tab(tab)?;
         let at = Point::new(x, y);
         let near = finite_view(Aabb::from_point(at).expand(tol))?;
-        let hit = pick_entity(&tab.core, at, tol, near, &shown(mode, layers)?);
+        let shown = shown(mode, layers, layout)?;
+        let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
+        let hit = pick_entity(&tab.core, at, tol, near, &shown, layout);
         Ok(json!({ "hit": hit }))
     }
 
@@ -580,6 +590,7 @@ impl MemWorkspace {
 
     /// `POST /api/export`: the bytes of the export `kind`. The attributes of the open folder need
     /// no tab. `timestamp_utc` is the time now as `YYYY-MM-DDTHH:MM:SSZ`, which a `.docx` holds.
+    /// `layout` is the Paper Space layout a `drawing_pdf` prints; other kinds do not read it.
     pub fn export_bytes(
         &self,
         kind: &str,
@@ -587,6 +598,7 @@ impl MemWorkspace {
         tab: Option<&str>,
         timestamp_utc: &str,
         lang: Option<&str>,
+        layout: Option<&str>,
     ) -> MemResult<Vec<u8>> {
         let kind: ExportKind = parse("kind", kind)?;
         let scope = parse_or_default("scope", scope)?;
@@ -608,7 +620,10 @@ impl MemWorkspace {
                 .cloned()
                 .ok_or_else(|| anyhow!("the photo is not in this session"))
         };
-        export_tab_bytes(kind, &tab.core, &report, markup, photo).map_err(|e| match e {
+        let layout = layout.filter(|_| kind == ExportKind::DrawingPdf);
+        let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
+        let bytes = export_tab_bytes(kind, &tab.core, layout, &report, markup, photo);
+        bytes.map_err(|e| match e {
             ExportError::BadRequest(message) => bad_request(message),
             ExportError::Conflict(message) => MemError::new(409, message),
             ExportError::Internal(message) => MemError::new(500, message),

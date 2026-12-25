@@ -181,16 +181,45 @@ fn fresh_dir(test: &str) -> PathBuf {
 
 /// A DXF in millimeters from `<code> <value>` lines.
 fn dxf(entities: &str) -> Vec<u8> {
+    dxf_sections(&format!("0 SECTION\n2 ENTITIES\n{entities}\n0 ENDSEC"))
+}
+
+/// A DXF in millimeters of the `sections`, written as `<code> <value>` lines.
+fn dxf_sections(sections: &str) -> Vec<u8> {
     let body = format!(
         "0 SECTION\n2 HEADER\n9 $ACADVER\n1 AC1015\n9 $INSUNITS\n70 4\n0 ENDSEC
-        0 SECTION\n2 ENTITIES\n{entities}\n0 ENDSEC\n0 EOF"
+        {sections}\n0 EOF"
     );
     let mut dxf = String::new();
-    for line in body.lines() {
-        let (code, value) = line.trim().split_once(' ').unwrap();
+    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (code, value) = line.split_once(' ').unwrap();
         dxf.push_str(&format!("{code}\n{value}\n"));
     }
     dxf.into_bytes()
+}
+
+/// The Model Space entities `model` with the Paper Space layout `Sheet`: a viewport on `VP` over
+/// the paper from (30, 30) to (70, 70) that shows the model point `(x, y)` at
+/// `(25 + x / 2, 50 + y / 2)`, and the sheet's own line 52 from (40, 50) to (60, 50) on `SHEET`.
+fn sheet_dxf(model: &str) -> Vec<u8> {
+    dxf_sections(&format!(
+        "0 SECTION\n2 TABLES\n0 TABLE\n2 BLOCK_RECORD\n5 1\n70 2
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES\n{model}
+        0 VIEWPORT\n5 51\n67 1\n8 VP\n10 50\n20 50\n40 40\n41 40\n68 2\n69 2\n12 50\n22 0\n45 80
+        0 LINE\n5 52\n67 1\n8 SHEET\n10 40\n20 50\n11 60\n21 50
+        0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Sheet\n71 1\n330 1B
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC"
+    ))
 }
 
 /// Horizontal lines from x = 0 to 100 on `WALL`, one per y, and the note `SLAB D13`.
@@ -923,4 +952,142 @@ fn pick_measures_the_length_and_the_area_of_what_it_hits() {
     );
     assert!(close(&hatch["area"], 200.0), "{hatch}");
     assert!(hatch.get("length").is_none());
+}
+
+#[test]
+fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
+    // A line of 100 along y = 0, and a 20 x 20 square around (50, 0).
+    let model = "0 LINE\n5 A1\n8 WALL\n10 0\n20 0\n11 100\n21 0
+        0 LWPOLYLINE\n5 A2\n8 ROOM\n90 4\n70 1\n10 40\n20 -10\n10 60\n20 -10\n10 60\n20 10\n10 40\n20 10";
+    let server = Server::start(None, None);
+    let opened = server.open(&[("file", Some("sheet.dxf"), &sheet_dxf(model))]);
+    assert_eq!(opened.status, 200, "{}", opened.text());
+    let info = server.get("/api/info?tab=t1").json();
+    assert_eq!(info["paper_space_only"], false);
+    let bbox = json!({ "min_x": 30.0, "min_y": 30.0, "max_x": 70.0, "max_y": 70.0 });
+    let layers = info["layouts"][0]["layers"].clone();
+    let layouts = json!([{ "name": "Sheet", "bbox": bbox, "layers": layers }]);
+    assert_eq!(info["layouts"], layouts);
+    let undeclared: Vec<&str> = layers
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(Value::as_str)
+        .collect();
+    assert!(
+        undeclared.contains(&"SHEET") && undeclared.contains(&"VP"),
+        "{layers}"
+    );
+
+    let viewport = |query: &str| {
+        let view = "min_x=0&min_y=-20&max_x=100&max_y=100&px_w=1000&px_h=1000";
+        server.get(&format!("/api/viewport?tab=t1&{view}{query}"))
+    };
+    let seg_cnt = |query: &str| {
+        let reply = viewport(query);
+        assert_eq!(reply.status, 200, "{query}: {}", reply.text());
+        assert_eq!(&reply.body[..8], b"CADV\x01\0\0\0", "{query}");
+        u32::from_le_bytes(reply.body[28..32].try_into().unwrap())
+    };
+    // Model Space is the line and the square; the sheet is both through the viewport, the
+    // viewport's frame, and its own line.
+    for model_space in ["", "&layout=", "&layout=Model"] {
+        assert_eq!(seg_cnt(model_space), 5, "{model_space}");
+    }
+    assert_eq!(seg_cnt("&layout=Sheet"), 10);
+    assert_eq!(seg_cnt("&layout=Sheet&mode=diff"), 10);
+    assert_eq!(seg_cnt("&layout=Sheet&layers=WALL,ROOM,SHEET"), 6);
+    let unknown = viewport("&layout=Nope");
+    assert_eq!(
+        (
+            unknown.status,
+            unknown.text().contains("unknown layout: Nope")
+        ),
+        (400, true)
+    );
+
+    let pick = |x: f64, y: f64, query: &str| {
+        let reply = server.get(&format!("/api/pick?tab=t1&x={x}&y={y}&tol=0.5{query}"));
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()["hit"].clone()
+    };
+    // Through the viewport the line is half as long on the paper, and still measures 100.
+    let line = pick(35.0, 50.25, "&layout=Sheet");
+    assert_eq!(
+        (&line["handle"], &line["layer"]),
+        (&json!("A1"), &json!("WALL"))
+    );
+    assert_eq!(
+        (&line["distance"], &line["length"]),
+        (&json!(0.25), &json!(100.0))
+    );
+    let seen = json!({ "min_x": 30.0, "min_y": 50.0, "max_x": 70.0, "max_y": 50.0 });
+    assert_eq!(line["bbox"], seen, "what the viewport shows of it");
+    let square = pick(50.0, 45.0, "&layout=Sheet");
+    assert_eq!(square["handle"], "A2");
+    let close = |value: &Value, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-6;
+    assert!(
+        close(&square["length"], 80.0) && close(&square["area"], 400.0),
+        "{square}"
+    );
+    // The sheet's own line lies on the model line and is on top of it.
+    let on_top = pick(50.0, 50.0, "&layout=Sheet");
+    assert_eq!(
+        (&on_top["handle"], &on_top["length"]),
+        (&json!("52"), &json!(20.0))
+    );
+    assert_eq!(
+        pick(50.0, 50.0, "&layout=Sheet&layers=WALL")["handle"],
+        "A1"
+    );
+    // The line runs on to x = 25 on the paper, outside the viewport.
+    assert!(pick(27.0, 50.0, "&layout=Sheet").is_null());
+    // The same point of Model Space is nowhere near the line.
+    assert!(pick(35.0, 50.25, "").is_null());
+    assert_eq!(
+        server
+            .get("/api/pick?tab=t1&x=0&y=0&tol=1&layout=Nope")
+            .status,
+        400
+    );
+
+    let export = |query: &str| server.post(&format!("/api/export?tab=t1&{query}"));
+    let sheet = export("kind=drawing_pdf&layout=Sheet");
+    assert_eq!(sheet.status, 200, "{}", sheet.text());
+    assert!(sheet.body.starts_with(b"%PDF-"));
+    let model = export("kind=drawing_pdf&layout=Model");
+    assert_eq!(model.body.len(), export("kind=drawing_pdf").body.len());
+    assert_ne!(model.body.len(), sheet.body.len());
+    assert_eq!(export("kind=drawing_pdf&layout=Nope").status, 400);
+    // Only the drawing PDF is of a layout.
+    assert_eq!(export("kind=takeoff_xlsx&layout=Nope").status, 200);
+}
+
+#[test]
+fn a_drawing_that_is_all_on_its_sheet_opens_with_that_layout() {
+    let server = Server::start(None, None);
+    let opened = server.open(&[("file", Some("sheet-only.dxf"), &sheet_dxf(""))]);
+    assert_eq!(opened.status, 200, "{}", opened.text());
+    let info = server.get("/api/info?tab=t1").json();
+    assert_eq!(
+        (&info["world_bbox"], &info["paper_space_only"]),
+        (&Value::Null, &json!(true))
+    );
+    assert_eq!(info["layouts"][0]["name"], "Sheet");
+
+    let view = "min_x=0&min_y=0&max_x=100&max_y=100&px_w=1000&px_h=1000";
+    let seg_cnt = |query: &str| {
+        let reply = server.get(&format!("/api/viewport?tab=t1&{view}{query}"));
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        u32::from_le_bytes(reply.body[28..32].try_into().unwrap())
+    };
+    // The frame of the empty viewport and the sheet's line.
+    assert_eq!((seg_cnt(""), seg_cnt("&layout=Sheet")), (0, 5));
+    let hit = server
+        .get("/api/pick?tab=t1&x=50&y=50&tol=0.5&layout=Sheet")
+        .json();
+    assert_eq!(hit["hit"]["handle"], "52");
+    let pdf = server.post("/api/export?tab=t1&kind=drawing_pdf&layout=Sheet");
+    assert_eq!(pdf.status, 200, "{}", pdf.text());
+    assert!(pdf.body.starts_with(b"%PDF-"));
 }

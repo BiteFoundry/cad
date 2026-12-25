@@ -344,11 +344,44 @@ pub struct AttrInstance {
     pub values: Vec<(SmolStr, SmolStr)>,
 }
 
-/// Entities of one Paper Space layout, kept apart from Model Space.
+/// A rectangular window of a Paper Space layout onto Model Space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutViewport {
+    pub handle: u64,
+    pub style: RawStyle,
+    pub visible: bool,
+    pub clip_rect: Aabb,
+    pub model_to_paper: Affine2d,
+    pub frozen_layers: Vec<SmolStr>,
+    /// True when Model Space geometry is projected through this viewport.
+    pub active: bool,
+}
+
+impl LayoutViewport {
+    pub fn is_layer_frozen(&self, layer: &str) -> bool {
+        self.frozen_layers.iter().any(|frozen| frozen == layer)
+    }
+}
+
+/// Entities of one Paper Space layout, kept apart from Model Space. `spatial::index_drawing`
+/// fills `entity_bboxes`, `bbox`, and `bvh`.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutSpace {
     pub name: SmolStr,
+    pub tab_order: i16,
     pub entities: Vec<CadEntity>,
+    pub viewports: Vec<LayoutViewport>,
+    pub entity_bboxes: Vec<Aabb>,
+    /// Bounds of the entities and of every viewport frame.
+    pub bbox: Option<Aabb>,
+    pub bvh: FlatBvh,
+}
+
+impl LayoutSpace {
+    /// False for the empty layouts most Model Space drawings carry.
+    pub fn has_content(&self) -> bool {
+        self.bbox.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +424,10 @@ impl Drawing {
             attrs: Vec::new(),
             layouts: Vec::new(),
         }
+    }
+
+    pub fn layout_by_name(&self, name: &str) -> Option<&LayoutSpace> {
+        self.layouts.iter().find(|layout| layout.name == name)
     }
 }
 

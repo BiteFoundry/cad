@@ -7,11 +7,13 @@ use cad::diff::{DiffItem, DiffLeaf, DiffReport, DiffStatus, DiffSummary, LayerDe
 use cad::load::load_drawing;
 use cad::model::{
     CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchLoop, HatchStyle, LayerDef,
-    LeafKey, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
+    LayoutSpace, LayoutViewport, LeafKey, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType,
+    Rgba, TextAlign, Unit,
 };
 use cad::render::{
     OverlayMarker, PngOptions, RenderTheme, ViewportQuery, pack_diff_viewport_cadv,
-    pack_drawing_viewport_cadv, render_diff_png, render_drawing_png, write_drawing_svg,
+    pack_drawing_viewport_cadv, pack_layout_viewport_cadv, render_diff_png, render_drawing_png,
+    write_drawing_svg,
 };
 use cad::spatial::{Aabb, Affine2d, Point, index_drawing};
 use smol_str::SmolStr;
@@ -719,6 +721,131 @@ fn cadv_applies_overscan_and_falls_back_to_the_default() {
         let cadv = parse(&pack_drawing_viewport_cadv(&drawing, &query));
         assert_eq!(cadv.segs.len(), segs, "overscan {overscan}");
     }
+}
+
+/// Segments on the layer `layer_id`, in the order they were sent.
+fn segs_on(cadv: &Cadv, layer_id: u16) -> Vec<[f32; 4]> {
+    let on_layer = |seg: &&([f32; 4], u32)| cadv.styles[seg.1 as usize].layer_id == layer_id;
+    cadv.segs.iter().filter(on_layer).map(|seg| seg.0).collect()
+}
+
+/// `[min_x, min_y, max_x, max_y]` of a fill loop.
+fn loop_bounds(pts: &[[f32; 2]]) -> [f32; 4] {
+    let fold = |axis: usize, pick: fn(f32, f32) -> f32| pts.iter().map(|p| p[axis]).reduce(pick);
+    [
+        fold(0, f32::min),
+        fold(1, f32::min),
+        fold(0, f32::max),
+        fold(1, f32::max),
+    ]
+    .map(Option::unwrap)
+}
+
+#[test]
+fn cadv_layout_cuts_model_space_at_its_viewport_below_the_sheet() {
+    // Layer ids: 0, FROZEN = 1, VP = 2, WALL = 3.
+    let layers = [("0", true), ("FROZEN", true), ("VP", true), ("WALL", true)];
+    let white = Rgba::WHITE;
+    let mut drawing = drawing_of(
+        &layers,
+        vec![
+            ("WALL", white, line(0.0, 0.0, 200.0, 0.0)),
+            // A square from 10 to 90 with a hole from 30 to 70.
+            (
+                "WALL",
+                white,
+                square_hatch(HatchStyle::Normal, &[40.0, 20.0]),
+            ),
+            ("FROZEN", white, line(0.0, 50.0, 200.0, 50.0)),
+            ("WALL", white, text("IN", 50.0, 50.0, 8.0)),
+            ("WALL", white, text("OUT", 150.0, 50.0, 8.0)),
+        ],
+    );
+    let on_sheet = vec![
+        ("0", white, square_hatch(HatchStyle::Normal, &[45.0])),
+        ("0", white, text("SHEET", 150.0, 150.0, 4.0)),
+    ];
+    // Model Space at 1:2 from the paper point (100, 100), seen through x 110..140, y 95..130.
+    let frame = Aabb::new(110.0, 95.0, 140.0, 130.0);
+    let viewport = LayoutViewport {
+        handle: 0x90,
+        style: RawStyle {
+            layer: SmolStr::new("VP"),
+            ..RawStyle::default()
+        },
+        visible: true,
+        clip_rect: frame,
+        model_to_paper: Affine2d::from_insert(Point::new(100.0, 100.0), Point::ZERO, 0.5, 0.5, 0.0),
+        frozen_layers: vec![SmolStr::new("FROZEN")],
+        active: true,
+    };
+    drawing.layouts = vec![LayoutSpace {
+        name: SmolStr::new("Sheet"),
+        entities: drawing_of(&layers, on_sheet).entities,
+        viewports: vec![viewport],
+        ..LayoutSpace::default()
+    }];
+    index_drawing(&mut drawing);
+    // Coordinates are sent from the view's corner (100, 90): the frame is x 10..40, y 5..40.
+    let query = query(Aabb::new(100.0, 90.0, 200.0, 190.0));
+    let pack = |drawing: &Drawing, query: &ViewportQuery| {
+        parse(&pack_layout_viewport_cadv(
+            drawing,
+            &drawing.layouts[0],
+            query,
+        ))
+    };
+
+    let cadv = pack(&drawing, &query);
+    assert_eq!((cadv.flags, cadv.origin), (0, (100.0, 90.0)));
+    // The line, then what is left of the outlines of the square and of its hole.
+    let wall = [
+        [10.0, 10.0, 40.0, 10.0],
+        [10.0, 15.0, 40.0, 15.0],
+        [15.0, 25.0, 35.0, 25.0],
+        [35.0, 25.0, 35.0, 40.0],
+        [15.0, 40.0, 15.0, 25.0],
+    ];
+    assert_eq!(segs_on(&cadv, 3), wall);
+    assert!(segs_on(&cadv, 1).is_empty(), "frozen in the viewport");
+    let border = [
+        [10.0, 5.0, 40.0, 5.0],
+        [40.0, 5.0, 40.0, 40.0],
+        [40.0, 40.0, 10.0, 40.0],
+        [10.0, 40.0, 10.0, 5.0],
+    ];
+    assert_eq!(segs_on(&cadv, 2), border);
+    // Both loops are cut at the frame, so the hole stays a hole; the sheet's own fill is whole
+    // and comes after.
+    let fills: Vec<Vec<[f32; 4]>> = cadv
+        .fills
+        .iter()
+        .map(|(_, loops)| loops.iter().map(|pts| loop_bounds(pts)).collect())
+        .collect();
+    let through_viewport = vec![[10.0, 15.0, 40.0, 40.0], [15.0, 25.0, 35.0, 40.0]];
+    assert_eq!(fills, [through_viewport, vec![[-95.0, -85.0, -5.0, 5.0]]]);
+    let labels: Vec<_> = cadv.texts.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(labels, ["IN", "SHEET"]);
+    let inside = &cadv.texts[0];
+    assert_eq!((inside.x, inside.y, inside.height), (25.0, 35.0, 4.0));
+
+    // Thawed, the layer shows; switching the viewport's own layer off hides its frame only.
+    drawing.layouts[0].viewports[0].frozen_layers.clear();
+    let without_frame = ViewportQuery {
+        visible_layers: Some(HashSet::from(["0", "FROZEN", "WALL"].map(String::from))),
+        ..query.clone()
+    };
+    let cadv = pack(&drawing, &without_frame);
+    assert_eq!(segs_on(&cadv, 1), [[10.0, 35.0, 40.0, 35.0]]);
+    assert_eq!(segs_on(&cadv, 3), wall);
+    assert!(segs_on(&cadv, 2).is_empty());
+
+    // A viewport that is off keeps its frame and shows nothing of Model Space.
+    drawing.layouts[0].viewports[0].active = false;
+    let cadv = pack(&drawing, &query);
+    assert_eq!(segs_on(&cadv, 2), border);
+    assert!(segs_on(&cadv, 3).is_empty() && segs_on(&cadv, 1).is_empty());
+    assert_eq!((cadv.fills.len(), cadv.texts.len()), (1, 1));
 }
 
 #[test]

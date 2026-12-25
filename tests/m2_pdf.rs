@@ -11,8 +11,8 @@ use cad::model::{
     RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
 };
 use cad::pdf::{
-    Orientation, PageFit, PaperSize, PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, write_diff_pdf,
-    write_drawing_pdf,
+    Orientation, PageFit, PaperSize, PdfOptions, diff_pdf_bytes, drawing_pdf_bytes,
+    layout_pdf_bytes, write_diff_pdf, write_drawing_pdf,
 };
 use cad::report::ReportLang;
 use cad::spatial::{Aabb, Affine2d, Point, index_drawing};
@@ -45,10 +45,11 @@ fn page_tokens(pdf: &[u8]) -> Vec<String> {
     let mut rest = pdf;
     while let Some(at) = rest.windows(marker.len()).position(|w| w == marker) {
         rest = &rest[at + marker.len()..];
-        // 0x78 opens a zlib stream; page content starts by flipping to a top-left origin.
+        // 0x78 opens a zlib stream; page content starts by saving the graphics state, to flip to
+        // a top-left origin or to clip.
         if rest.first() == Some(&0x78) {
             let data = inflate(&rest[2..]);
-            if data.starts_with(b"q 1 0 0 -1 ") {
+            if data.starts_with(b"q ") {
                 let content = String::from_utf8_lossy(&data).into_owned();
                 return content.split_whitespace().map(str::to_owned).collect();
             }
@@ -322,6 +323,30 @@ fn pdf_labels_are_english_unless_korean_is_asked_for() {
     let diff = |opts: &PdfOptions| page_tokens(&diff_pdf_bytes(&diff_report(), opts).unwrap());
     assert_eq!(diff(&PdfOptions::default()), diff(&with(ReportLang::En)));
     assert_ne!(diff(&with(ReportLang::Ko)), diff(&with(ReportLang::En)));
+}
+
+#[test]
+fn layouts_export_with_model_space_clipped_to_their_viewports() {
+    let page = |path: &str, layout: &str| {
+        let drawing = load_drawing(Path::new(path), None).unwrap();
+        let layout = drawing.layout_by_name(layout).unwrap();
+        let pdf = layout_pdf_bytes(&drawing, layout, &PdfOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-") && pdf.trim_ascii_end().ends_with(b"%%EOF"));
+        let model = drawing_pdf_bytes(&drawing, &PdfOptions::default()).unwrap();
+        assert_ne!(page_tokens(&pdf), page_tokens(&model), "{path}");
+        page_tokens(&pdf)
+    };
+    // A title block drawn on the sheet itself: nothing is clipped.
+    let title_block = page("fixtures/local/demo-sheets/A-101_1F.dxf", "A1-101");
+    assert!(count_op(&title_block, "S") > 1);
+    assert_eq!(count_op(&title_block, "W"), 0);
+    // One window onto Model Space: its content is drawn inside one clip path.
+    let window = page(
+        "fixtures/open/acadsharp-mit/sample_AC1032_ascii.dxf",
+        "Layout1",
+    );
+    assert!(count_op(&window, "S") > 1);
+    assert_eq!(count_op(&window, "W"), 1);
 }
 
 #[test]

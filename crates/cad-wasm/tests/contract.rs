@@ -47,6 +47,37 @@ fn lines_dxf(lines: &[(&str, f64)]) -> Vec<u8> {
     dxf.into_bytes()
 }
 
+/// The Model Space entities `model`, as `<code> <value>` lines, with the Paper Space layout
+/// `Sheet`: a viewport on `VP` over the paper from (30, 30) to (70, 70) that shows the model point
+/// `(x, y)` at `(25 + x / 2, 50 + y / 2)`, and the sheet's own line 52 from (40, 50) to (60, 50).
+fn sheet_dxf(model: &str) -> Vec<u8> {
+    let body = format!(
+        "0 SECTION\n2 HEADER\n9 $ACADVER\n1 AC1015\n9 $INSUNITS\n70 4\n0 ENDSEC
+        0 SECTION\n2 TABLES\n0 TABLE\n2 BLOCK_RECORD\n5 1\n70 2
+        0 BLOCK_RECORD\n5 1F\n2 *Model_Space\n340 22
+        0 BLOCK_RECORD\n5 1B\n2 *Paper_Space\n340 1E
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 *Model_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 *Paper_Space\n70 0\n10 0\n20 0\n0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES\n{model}
+        0 VIEWPORT\n5 51\n67 1\n8 VP\n10 50\n20 50\n40 40\n41 40\n68 2\n69 2\n12 50\n22 0\n45 80
+        0 LINE\n5 52\n67 1\n8 SHEET\n10 40\n20 50\n11 60\n21 50
+        0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 LAYOUT\n5 1E\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Sheet\n71 1\n330 1B
+        0 LAYOUT\n5 22\n330 0\n100 AcDbPlotSettings\n1 page\n100 AcDbLayout\n1 Model\n330 1F
+        0 ENDSEC\n0 EOF"
+    );
+    let lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+    let pairs = lines.map(|l| l.split_once(' ').unwrap());
+    let dxf: String = pairs
+        .map(|(code, value)| format!("{code}\n{value}\n"))
+        .collect();
+    dxf.into_bytes()
+}
+
 fn plan() -> Vec<u8> {
     lines_dxf(&[("WALL", 0.0), ("GRID", 50.0), ("DIMS", 80.0)])
 }
@@ -164,7 +195,7 @@ fn a_drawing_opens_as_a_tab_known_by_its_file_name() {
         all["max_x"].as_f64().unwrap(),
         all["max_y"].as_f64().unwrap(),
     );
-    let cadv = ws.viewport_cadv(Some(&dwg), view, 1440, 900, None, None);
+    let cadv = ws.viewport_cadv(Some(&dwg), view, 1440, 900, None, None, None);
     assert!(seg_cnt(&cadv.unwrap()) > 1000);
 
     let closed = ws.close_tab("t1").unwrap();
@@ -192,14 +223,14 @@ fn revisions_with_one_name_compare_and_swap_in_place() {
     assert_eq!(info["diff_summary"]["removed"], 1);
     assert_eq!(info["takeoff"]["file"], "plan.dxf");
     let status_at_40 = |ws: &MemWorkspace, tab: &str, mode: &str| {
-        let hit = ws.pick_json(Some(tab), 50.0, 40.0, 0.5, Some(mode), None);
+        let hit = ws.pick_json(Some(tab), 50.0, 40.0, 0.5, Some(mode), None, None);
         hit.unwrap()["hit"]["diff_status"].clone()
     };
     assert_eq!(status_at_40(&ws, &diff, "diff"), "removed");
     // The removed line is not in the newer drawing itself.
     assert!(status_at_40(&ws, &diff, "normal").is_null());
     let view = Aabb::new(0.0, 30.0, 100.0, 50.0);
-    let cadv = |mode| ws.viewport_cadv(Some(&diff), view, 1000, 200, Some(mode), None);
+    let cadv = |mode| ws.viewport_cadv(Some(&diff), view, 1000, 200, Some(mode), None, None);
     assert_eq!(seg_cnt(&cadv("diff").unwrap()), 1);
     assert_eq!(seg_cnt(&cadv("normal").unwrap()), 0);
 
@@ -444,7 +475,7 @@ fn the_demo_sheets_folder_lists_title_blocks_and_finds_text() {
     assert_eq!(rows, 3);
     let found = ws.grep_json("SLAB", Some("folder"), None).unwrap();
     assert!(!found["matches"].as_array().unwrap().is_empty());
-    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW, None);
+    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW, None, None);
     assert!(xlsx.unwrap().starts_with(b"PK\x03\x04"));
 }
 
@@ -454,11 +485,11 @@ fn pick_finds_exactly_what_the_viewport_shows() {
     let tab = open(&mut ws, "lines.dxf", &plan());
     let shown = |y: f64, layers: Option<&str>| {
         let view = Aabb::new(0.0, y - 1.0, 100.0, y + 1.0);
-        let cadv = ws.viewport_cadv(Some(&tab), view, 1000, 20, None, layers);
+        let cadv = ws.viewport_cadv(Some(&tab), view, 1000, 20, None, layers, None);
         seg_cnt(&cadv.unwrap())
     };
     let pick = |x: f64, y: f64, layers: Option<&str>| {
-        let hit = ws.pick_json(Some(&tab), x, y, 0.5, None, layers);
+        let hit = ws.pick_json(Some(&tab), x, y, 0.5, None, layers, None);
         hit.unwrap()["hit"].clone()
     };
 
@@ -506,24 +537,134 @@ fn pick_finds_exactly_what_the_viewport_shows() {
     let view = Aabb::new(0.0, 0.0, 100.0, 100.0);
     let infinite = Aabb::new(0.0, 0.0, f64::INFINITY, 100.0);
     assert_eq!(
-        status(ws.viewport_cadv(Some(&tab), infinite, 100, 100, None, None)),
+        status(ws.viewport_cadv(Some(&tab), infinite, 100, 100, None, None, None)),
         400
     );
     assert_eq!(
-        status(ws.viewport_cadv(Some(&tab), view, 100, 100, Some("x-ray"), None)),
+        status(ws.viewport_cadv(Some(&tab), view, 100, 100, Some("x-ray"), None, None)),
         400
     );
     assert_eq!(
-        status(ws.viewport_cadv(Some("t9"), view, 100, 100, None, None)),
+        status(ws.viewport_cadv(Some("t9"), view, 100, 100, None, None, None)),
         404
     );
     assert_eq!(
-        status(ws.pick_json(Some(&tab), f64::NAN, 0.0, 1.0, None, None)),
+        status(ws.pick_json(Some(&tab), f64::NAN, 0.0, 1.0, None, None, None)),
         400
     );
     assert_eq!(
-        status(ws.pick_json(Some("t9"), 0.0, 0.0, 1.0, None, None)),
+        status(ws.pick_json(Some("t9"), 0.0, 0.0, 1.0, None, None, None)),
         404
+    );
+}
+
+#[test]
+fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
+    // A line of 100 along y = 0, and a 20 x 20 square around (50, 0).
+    let line = "0 LINE\n5 A1\n8 WALL\n10 0\n20 0\n11 100\n21 0";
+    let square = "0 LWPOLYLINE\n5 A2\n8 ROOM\n90 4\n70 1
+        10 40\n20 -10\n10 60\n20 -10\n10 60\n20 10\n10 40\n20 10";
+    let view = Aabb::new(0.0, -20.0, 100.0, 100.0);
+    let cadv = |ws: &MemWorkspace, tab: &str, mode: Option<&str>, layout: Option<&str>| {
+        ws.viewport_cadv(Some(tab), view, 1000, 1000, mode, None, layout)
+    };
+    let pick = |ws: &MemWorkspace, tab: &str, x: f64, y: f64, layout: Option<&str>| {
+        let hit = ws.pick_json(Some(tab), x, y, 0.5, None, None, layout);
+        hit.map(|hit| hit["hit"].clone())
+    };
+    let pdf = |ws: &MemWorkspace, tab: &str, layout: Option<&str>| {
+        ws.export_bytes("drawing_pdf", None, Some(tab), NOW, None, layout)
+    };
+
+    let mut ws = MemWorkspace::default();
+    let tab = open(
+        &mut ws,
+        "sheet.dxf",
+        &sheet_dxf(&format!("{line}\n{square}")),
+    );
+    let info = ws.info_json(Some(&tab)).unwrap();
+    let bbox = json!({ "min_x": 30.0, "min_y": 30.0, "max_x": 70.0, "max_y": 70.0 });
+    assert_eq!(info["layouts"][0]["name"], "Sheet");
+    assert_eq!(info["layouts"][0]["bbox"], bbox);
+    assert_eq!(info["paper_space_only"], false);
+
+    // Model Space is the line and the square; the sheet is both through the viewport, the
+    // viewport's frame, and its own line.
+    let segs = |layout| seg_cnt(&cadv(&ws, &tab, None, layout).unwrap());
+    assert_eq!([segs(None), segs(Some("")), segs(Some("Model"))], [5; 3]);
+    assert_eq!(segs(Some("Sheet")), 10);
+    assert_eq!(status(cadv(&ws, &tab, None, Some("Nope"))), 400);
+
+    // Through the viewport the line is half as long on the paper, and still measures 100.
+    let through = pick(&ws, &tab, 35.0, 50.25, Some("Sheet")).unwrap();
+    assert_eq!(
+        (&through["handle"], &through["length"]),
+        (&json!("A1"), &json!(100.0))
+    );
+    assert_eq!(
+        (
+            through["bbox"]["min_x"].clone(),
+            through["bbox"]["max_x"].clone()
+        ),
+        (json!(30.0), json!(70.0))
+    );
+    let room = pick(&ws, &tab, 50.0, 45.0, Some("Sheet")).unwrap();
+    assert_eq!(room["handle"], "A2");
+    assert!(
+        (room["area"].as_f64().unwrap() - 400.0).abs() < 1e-6,
+        "{room}"
+    );
+    // The sheet's own line lies on the model line and is on top of it.
+    let on_top = pick(&ws, &tab, 50.0, 50.0, Some("Sheet")).unwrap();
+    assert_eq!(
+        (&on_top["handle"], &on_top["length"]),
+        (&json!("52"), &json!(20.0))
+    );
+    assert!(
+        pick(&ws, &tab, 27.0, 50.0, Some("Sheet"))
+            .unwrap()
+            .is_null()
+    );
+    assert!(pick(&ws, &tab, 35.0, 50.25, None).unwrap().is_null());
+    assert_eq!(status(pick(&ws, &tab, 0.0, 0.0, Some("Nope"))), 400);
+
+    let sheet = pdf(&ws, &tab, Some("Sheet")).unwrap();
+    assert!(sheet.starts_with(b"%PDF-"));
+    let model = pdf(&ws, &tab, None).unwrap();
+    assert_eq!(pdf(&ws, &tab, Some("Model")).unwrap().len(), model.len());
+    assert_ne!(sheet.len(), model.len());
+    assert_eq!(status(pdf(&ws, &tab, Some("Nope"))), 400);
+    // Only the drawing PDF is of a layout.
+    let takeoff = ws.export_bytes("takeoff_xlsx", None, Some(&tab), NOW, None, Some("Nope"));
+    assert!(takeoff.unwrap().starts_with(b"PK\x03\x04"));
+
+    // A layout of a Diff tab is drawn plain, as the newer drawing has it.
+    let (old, new) = (sheet_dxf(line), sheet_dxf(&format!("{line}\n{square}")));
+    let opened = ws.open_diff("rev1.dxf", &old, "rev2.dxf", &new).unwrap();
+    let diff = opened["opened_tab"].as_str().unwrap().to_owned();
+    let flags = |cadv: Vec<u8>| u16::from_le_bytes(cadv[6..8].try_into().unwrap());
+    assert_eq!(flags(cadv(&ws, &diff, Some("diff"), None).unwrap()), 1);
+    let plain = cadv(&ws, &diff, Some("diff"), Some("Sheet")).unwrap();
+    assert_eq!((flags(plain.clone()), seg_cnt(&plain)), (0, 10));
+
+    // A drawing that is all on its sheet: the frame of the empty viewport and the sheet's line.
+    let only = open(&mut ws, "sheet-only.dxf", &sheet_dxf(""));
+    let info = ws.info_json(Some(&only)).unwrap();
+    assert_eq!(
+        (&info["world_bbox"], &info["paper_space_only"]),
+        (&json!(null), &json!(true))
+    );
+    assert_eq!(info["layouts"][0]["name"], "Sheet");
+    let segs = |layout| seg_cnt(&cadv(&ws, &only, None, layout).unwrap());
+    assert_eq!((segs(None), segs(Some("Sheet"))), (0, 5));
+    assert_eq!(
+        pick(&ws, &only, 50.0, 50.0, Some("Sheet")).unwrap()["handle"],
+        "52"
+    );
+    assert!(
+        pdf(&ws, &only, Some("Sheet"))
+            .unwrap()
+            .starts_with(b"%PDF-")
     );
 }
 
@@ -695,7 +836,9 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
     let etag = create_markup(&mut ws, &bridge, &with_photo);
 
     let export = |ws: &MemWorkspace, kind: &str, tab: &str, now: &str, lang: Option<&str>| {
-        let bytes = ws.export_bytes(kind, None, Some(tab), now, lang).unwrap();
+        let bytes = ws
+            .export_bytes(kind, None, Some(tab), now, lang, None)
+            .unwrap();
         let file_type = export_file_type(kind).unwrap();
         let magic: &[u8] = match file_type["extension"].as_str().unwrap() {
             "pdf" => b"%PDF-",
@@ -707,7 +850,7 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
     for kind in ["diff_pdf", "diff_xlsx"] {
         export(&ws, kind, &diff, NOW, None);
         assert_eq!(
-            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None)),
+            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None, None)),
             400
         );
     }
@@ -728,7 +871,7 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
     assert_ne!(docx, docx_en);
     export(&ws, "report_pdf", &bridge, NOW, Some("en"));
     assert_eq!(
-        status(ws.export_bytes("report_pdf", None, Some(&bridge), NOW, Some("fr"))),
+        status(ws.export_bytes("report_pdf", None, Some(&bridge), NOW, Some("fr"), None)),
         400
     );
 
@@ -736,19 +879,19 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
     assert_eq!(export_file_type("report_pdf").unwrap(), pdf_type);
     assert_eq!(status(export_file_type("report_txt")), 400);
     assert_eq!(
-        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW, None)),
+        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW, None, None)),
         400
     );
     assert_eq!(
-        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None)),
+        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None, None)),
         404
     );
     // Only the attributes of the open folder export without a tab.
     assert_eq!(
-        status(ws.export_bytes("takeoff_xlsx", Some("folder"), Some("t9"), NOW, None)),
+        status(ws.export_bytes("takeoff_xlsx", Some("folder"), Some("t9"), NOW, None, None)),
         404
     );
-    let folder_attrs = ws.export_bytes("attrs_xlsx", Some("folder"), Some("t9"), NOW, None);
+    let folder_attrs = ws.export_bytes("attrs_xlsx", Some("folder"), Some("t9"), NOW, None, None);
     assert!(folder_attrs.unwrap().starts_with(b"PK\x03\x04"));
 
     // A photo the markup refers to but the session does not hold fails the report plainly.
@@ -762,7 +905,7 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
         .unwrap();
     for kind in ["report_pdf", "report_docx"] {
         let failed = ws
-            .export_bytes(kind, None, Some(&bridge), NOW, None)
+            .export_bytes(kind, None, Some(&bridge), NOW, None, None)
             .unwrap_err();
         assert_eq!(failed.status, 500);
         assert!(failed.message.contains("C-01"), "{failed:?}");

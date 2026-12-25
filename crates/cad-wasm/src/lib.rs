@@ -103,6 +103,7 @@ impl WasmEngine {
 
     /// `GET /api/viewport`: the `CADV` bytes of `view`, which is
     /// `[min_x, min_y, max_x, max_y]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn viewport_cadv(
         &self,
         tab: Option<String>,
@@ -111,6 +112,7 @@ impl WasmEngine {
         px_h: u32,
         mode: Option<String>,
         layers: Option<String>,
+        layout: Option<String>,
     ) -> Js<Vec<u8>> {
         let view = match *view {
             [min_x, min_y, max_x, max_y] => Aabb::new(min_x, min_y, max_x, max_y),
@@ -118,11 +120,15 @@ impl WasmEngine {
             _ => Aabb::new(f64::NAN, f64::NAN, f64::NAN, f64::NAN),
         };
         let (tab, mode, layers) = (tab.as_deref(), mode.as_deref(), layers.as_deref());
-        let cadv = self.ws.viewport_cadv(tab, view, px_w, px_h, mode, layers);
+        let layout = layout.as_deref();
+        let cadv = self
+            .ws
+            .viewport_cadv(tab, view, px_w, px_h, mode, layers, layout);
         cadv.map_err(thrown)
     }
 
     /// `GET /api/pick`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_json(
         &self,
         tab: Option<String>,
@@ -131,9 +137,13 @@ impl WasmEngine {
         tol: f64,
         mode: Option<String>,
         layers: Option<String>,
+        layout: Option<String>,
     ) -> Js<String> {
         let (tab, mode, layers) = (tab.as_deref(), mode.as_deref(), layers.as_deref());
-        text(self.ws.pick_json(tab, x, y, tol, mode, layers))
+        let hit = self
+            .ws
+            .pick_json(tab, x, y, tol, mode, layers, layout.as_deref());
+        text(hit)
     }
 
     /// `GET /api/attrs`.
@@ -189,6 +199,7 @@ impl WasmEngine {
 
     /// `POST /api/export`: the bytes of the export `kind`. `timestamp_utc` is the time now as
     /// `YYYY-MM-DDTHH:MM:SSZ`. `lang` is `"en"` or `"ko"` (defaults to `"ko"` when omitted).
+    /// `layout` is the Paper Space layout a `drawing_pdf` prints.
     pub fn export_bytes(
         &self,
         kind: &str,
@@ -196,9 +207,13 @@ impl WasmEngine {
         tab: Option<String>,
         timestamp_utc: &str,
         lang: Option<String>,
+        layout: Option<String>,
     ) -> Js<Vec<u8>> {
         let (scope, tab, lang) = (scope.as_deref(), tab.as_deref(), lang.as_deref());
-        let bytes = self.ws.export_bytes(kind, scope, tab, timestamp_utc, lang);
+        let layout = layout.as_deref();
+        let bytes = self
+            .ws
+            .export_bytes(kind, scope, tab, timestamp_utc, lang, layout);
         bytes.map_err(thrown)
     }
 

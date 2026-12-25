@@ -3,6 +3,7 @@
 //!
 //! Implemented by Wave 3A Worker 6 (`M3-Render-CADV`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -21,7 +22,7 @@ use tiny_skia::{
 use crate::diff::{DiffLeaf, DiffReport, DiffStatus};
 use crate::fonts;
 use crate::geom;
-use crate::model::{Drawing, EffectiveStyle, EntityKind, ResolvedLineType, Rgba};
+use crate::model::{Drawing, EffectiveStyle, EntityKind, LayoutSpace, ResolvedLineType, Rgba};
 use crate::spatial::{self, Aabb, Affine2d, Point};
 
 /// Dark ink for white-on-black CAD colors on white paper.
@@ -306,6 +307,55 @@ pub fn pack_drawing_viewport_cadv(drawing: &Drawing, query: &ViewportQuery) -> V
     packer.finish(0)
 }
 
+/// Pack a Paper Space `layout` into a `CADV` v1 payload as [`pack_drawing_viewport_cadv`] packs
+/// Model Space: what each active viewport shows of Model Space, cut at its frame, then the frame,
+/// and the layout's own entities on top.
+pub fn pack_layout_viewport_cadv(
+    drawing: &Drawing,
+    layout: &LayoutSpace,
+    query: &ViewportQuery,
+) -> Vec<u8> {
+    let mut packer = CadvPacker::new(query, drawing.layers.keys());
+    let (view, min_extent) = (packer.view, packer.min_extent());
+    for vp in &layout.viewports {
+        let to_paper = vp.model_to_paper;
+        let seen = spatial::intersect_aabb(vp.clip_rect, view).filter(|_| vp.active);
+        if let Some(model_view) = seen.and_then(|seen| spatial::view_in(to_paper, seen)) {
+            let model_extent = min_extent / to_paper.max_abs_row_sum();
+            spatial::walk_viewport(drawing, model_view, model_extent, &mut |leaf| {
+                if query.shows(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer) {
+                    let on_paper = leaf.xform.then(to_paper);
+                    let shape = Shape::plain(&leaf.entity.kind, on_paper, &leaf.style);
+                    packer.add_clipped(&shape, 0, Some(vp.clip_rect));
+                }
+            });
+        }
+        // The frame is on the viewport's own layer, which hides it and not what it shows.
+        let style = spatial::resolve_effective_style(drawing, &vp.style, None);
+        if vp.visible && query.shows(&style) {
+            let r = vp.clip_rect;
+            let corners = [
+                (r.min_x, r.min_y),
+                (r.max_x, r.min_y),
+                (r.max_x, r.max_y),
+                (r.min_x, r.max_y),
+            ];
+            let frame = EntityKind::Polyline {
+                verts: corners.map(|(x, y)| (Point::new(x, y), 0.0)).into(),
+                closed: true,
+            };
+            packer.add(&Shape::plain(&frame, Affine2d::IDENTITY, &style), 0);
+        }
+    }
+    spatial::walk_layout_viewport(drawing, layout, view, min_extent, &mut |leaf| {
+        if query.shows(&leaf.style) {
+            let shape = Shape::plain(&leaf.entity.kind, leaf.xform, &leaf.style);
+            packer.add(&shape, 0);
+        }
+    });
+    packer.finish(0)
+}
+
 /// Pack visible geometry for a [`DiffReport`] into a `CADV` v1 little-endian binary payload (`diff_mode = true`).
 /// `layer_id` indexes the sorted `report.by_layer`; `u16::MAX` marks a layer missing there.
 pub fn pack_diff_viewport_cadv(report: &DiffReport, query: &ViewportQuery) -> Vec<u8> {
@@ -413,6 +463,11 @@ impl<'a> Shape<'a> {
             },
             fill: with_alpha(fill, (f32::from(fill.a) * opacity).round() as u8),
         }
+    }
+
+    /// In the color of its style, as the `CADV` of a drawing sends it.
+    fn plain(kind: &'a EntityKind, xform: Affine2d, style: &EffectiveStyle) -> Self {
+        Self::new(kind, xform, style, style.rgba, style.rgba, 1.0)
     }
 
     fn themed(
@@ -869,6 +924,49 @@ fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)> {
     })
 }
 
+/// Part of the closed polygon `pts` inside `r` (Sutherland-Hodgman). Loops cut one by one fill
+/// the same area under the even-odd rule as the uncut loops do inside `r`.
+fn clip_polygon(pts: &[Point], r: Aabb) -> Vec<Point> {
+    let mut out = pts.to_vec();
+    // Each side of `r`: whether it bounds y, where it is, and whether it is the upper bound.
+    for (is_y, bound, is_max) in [
+        (false, r.min_x, false),
+        (false, r.max_x, true),
+        (true, r.min_y, false),
+        (true, r.max_y, true),
+    ] {
+        let input = std::mem::take(&mut out);
+        let along = |p: Point| if is_y { p.y } else { p.x };
+        let is_inside = |p: Point| {
+            if is_max {
+                along(p) <= bound
+            } else {
+                along(p) >= bound
+            }
+        };
+        for (&a, &b) in input
+            .iter()
+            .cycle()
+            .skip(input.len().max(1) - 1)
+            .zip(&input)
+        {
+            if is_inside(a) != is_inside(b) {
+                let t = (bound - along(a)) / (along(b) - along(a));
+                let (x, y) = (a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
+                out.push(if is_y {
+                    Point::new(x, bound)
+                } else {
+                    Point::new(bound, y)
+                });
+            }
+            if is_inside(b) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 // ── Text ────────────────────────────────────────────────────────────────────
 
 /// Capital letter height of common sans-serif fonts, as a fraction of the font size. CAD text
@@ -1152,6 +1250,12 @@ impl<'a> CadvPacker<'a> {
     }
 
     fn add(&mut self, shape: &Shape, diff_state: u8) {
+        self.add_clipped(shape, diff_state, None);
+    }
+
+    /// [`Self::add`] for what is inside the world rectangle `clip`, when there is one: lines and
+    /// fills are cut at it, and a text is sent whole when the middle of its box is inside.
+    fn add_clipped(&mut self, shape: &Shape, diff_state: u8, clip: Option<Aabb>) {
         // Moving the origin inside f64 transforms keeps survey coordinates exact in f32.
         let to_local = Affine2d {
             tx: -self.origin.x,
@@ -1159,28 +1263,49 @@ impl<'a> CadvPacker<'a> {
             ..Affine2d::IDENTITY
         };
         if shape.is_text() {
-            self.add_text(shape, to_local, diff_state);
+            let is_inside = clip.is_none_or(|clip| {
+                let bbox = geom::entity_bbox(shape.kind, shape.xform);
+                bbox.is_some_and(|b| {
+                    let middle = Point::new((b.min_x + b.max_x) / 2.0, (b.min_y + b.max_y) / 2.0);
+                    clip.intersects(Aabb::from_point(middle))
+                })
+            });
+            if is_inside {
+                self.add_text(shape, to_local, diff_state);
+            }
             return;
         }
         let contours = shape.contours(to_local, (self.world_per_px * 0.5).max(1e-6));
         if contours.is_empty() {
             return;
         }
+        let local_clip = clip.map(|clip| to_local.apply_aabb(clip));
         if shape.is_hatch() {
-            let style_id = self.style_id(shape, shape.fill, diff_state);
-            put_u32(&mut self.fills, style_id);
-            put_u32(&mut self.fills, contours.len() as u32);
-            for (pts, _) in &contours {
-                put_u32(&mut self.fills, pts.len() as u32);
-                pts.iter().for_each(|&p| put_point(&mut self.fills, p));
+            let loops = contours.iter().map(|(pts, _)| match local_clip {
+                Some(r) => Cow::Owned(clip_polygon(pts, r)),
+                None => Cow::Borrowed(&pts[..]),
+            });
+            let loops: Vec<Cow<[Point]>> = loops
+                .filter(|pts| local_clip.is_none() || pts.len() >= 3)
+                .collect();
+            if !loops.is_empty() {
+                let style_id = self.style_id(shape, shape.fill, diff_state);
+                put_u32(&mut self.fills, style_id);
+                put_u32(&mut self.fills, loops.len() as u32);
+                for pts in &loops {
+                    put_u32(&mut self.fills, pts.len() as u32);
+                    pts.iter().for_each(|&p| put_point(&mut self.fills, p));
+                }
+                self.fill_cnt += 1;
             }
-            self.fill_cnt += 1;
         }
         let style_id = self.style_id(shape, shape.pen.rgba, diff_state);
         let segs = &mut self.segs[style_id as usize];
         for (pts, closed) in &contours {
             let next = pts.iter().skip(1).chain(pts.first().filter(|_| *closed));
             for (&a, &b) in pts.iter().zip(next) {
+                let seen = local_clip.map_or(Some((a, b)), |r| clip_segment(a, b, r));
+                let Some((a, b)) = seen else { continue };
                 put_point(segs, a);
                 put_point(segs, b);
                 put_u32(segs, style_id);
