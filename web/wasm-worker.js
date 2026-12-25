@@ -6,7 +6,7 @@ import init, { WasmEngine } from "./pkg/cad_wasm.js";
 
 const FONT_ERROR = "Could not load the PDF font. Check your connection and try again.";
 /** The exports that set text, which takes the Korean font. */
-const FONT_KINDS = new Set(["drawing_pdf", "diff_pdf", "report_pdf", "report_docx"]);
+const FONT_KINDS = new Set(["drawing_pdf", "diff_pdf", "report_pdf", "report_docx", "sheets_pdf"]);
 
 let engine;
 let fontLoaded = false;

@@ -40,6 +40,7 @@
     <button type="button" data-side="layers"><span id="wf-layers-label" data-i18n="sideLayers">Layers</span></button>
     <button type="button" data-side="compare"><span data-i18n="sideCompare">Diff</span><span id="wf-diff-count" class="wf-cnt" hidden></span></button>
     <button type="button" data-side="takeoff"><span data-i18n="sideTakeoff">Takeoff</span><span id="wf-takeoff-badge" class="wf-cnt" hidden></span></button>
+    <button type="button" data-side="lint"><span data-i18n="sideLint">Lint</span><span id="wf-lint-badge" class="wf-cnt" hidden></span></button>
     <button type="button" data-side="attrs"><span data-i18n="sideAttrs">Attrs</span></button>
     <button type="button" data-side="search"><span data-i18n="sideSearch">Search</span></button>
     <button type="button" id="wf-inspect" aria-pressed="false"><span data-i18n="sideInspect">Inspect</span></button>
@@ -195,7 +196,27 @@
           <button id="takeoff-export" class="subtle-btn pane-cta" hidden data-i18n="expTakeoffXlsx">Quantity Takeoff Excel</button>
         </div>
       </div>
+      <div id="side-lint" class="side-pane" hidden>
+        <div class="pane-head">
+          <h2 data-i18n="paneLint">Drawing Lint</h2>
+          <span class="count" id="lint-count"></span>
+        </div>
+        <div class="pane-body">
+          <p class="hint" id="lint-note"></p>
+          <div id="lint-chips" class="lint-chips"></div>
+          <ul class="jump-list" id="lint-list"></ul>
+          <button id="lint-export" class="subtle-btn pane-cta" hidden data-i18n="exportLintExcel">Export Lint Excel</button>
+        </div>
+      </div>
       <div id="side-attrs" class="side-pane" hidden>
+        <section id="sheets" hidden>
+          <div class="pane-head"><h2 id="sheets-title">Detected Sheets</h2></div>
+          <ul class="jump-list" id="sheet-list"></ul>
+          <div class="pane-actions">
+            <button id="sheets-pdf" class="subtle-btn" data-i18n="sheetsSplitPdf">Split PDF</button>
+            <button id="sheets-xlsx" class="subtle-btn" data-i18n="sheetsRegisterXlsx">Register Excel</button>
+          </div>
+        </section>
         <div class="pane-head"><h2 data-i18n="paneAttrs">Block Attributes</h2></div>
         <div class="pane-body">
           <div class="scope" id="attr-scope">
@@ -285,6 +306,10 @@
                 <span class="si-top"><b data-i18n="sampleFolder">3-sheet folder</b><span class="si-fmt">LAYOUTS</span></span>
                 <span class="si-desc" data-i18n="sampleFolderDesc">Multi-sheet folder with Paper Space layouts and TITLE_BLOCK register</span>
               </button>
+              <button class="sample-item" data-sample="sheets">
+                <span class="si-top"><b data-i18n="sampleSheets">Multi-sheet &amp; Lint</b><span class="si-fmt">SHEETS</span></span>
+                <span class="si-desc" data-i18n="sampleSheetsDesc">Three A1 frames in Model Space — sheet detection, split PDF, sheet register, and lint findings</span>
+              </button>
               <button class="sample-item" data-sample="dwg">
                 <span class="si-top"><b data-i18n="sampleDwg">Real DWG</b><span class="si-fmt">AC1032</span></span>
                 <span class="si-desc" data-i18n="sampleDwgDesc">Ground.dwg — 26 layers, blocks, hatches, and layer takeoff</span>
@@ -303,7 +328,7 @@
   </main>
   <form id="cmd-bar" class="cmdbar" autocomplete="off">
     <label for="cmd-bar-input" class="cmd-prefix" data-i18n="cmdPrefix">Command:</label>
-    <input id="cmd-bar-input" type="text" spellcheck="false" autocomplete="off" placeholder="DI, ZE, LA, R, MODEL, LAYOUT" data-i18n-placeholder="cmdBarPlaceholder">
+    <input id="cmd-bar-input" type="text" spellcheck="false" autocomplete="off" placeholder="DI, ZE, LA, R, LINT, MODEL, LAYOUT" data-i18n-placeholder="cmdBarPlaceholder">
     <span id="cmd-bar-hint" class="cmd-hint">DI &nbsp; ZE &nbsp; LA &nbsp; R &nbsp; G</span>
   </form>
   <footer class="statusbar">
@@ -327,6 +352,9 @@
   <button role="menuitem" data-kind="takeoff_xlsx" data-i18n="expTakeoffXlsx">Quantity Takeoff Excel</button>
   <button role="menuitem" data-kind="attrs_xlsx" data-i18n="expAttrsXlsx">Block Attributes Excel</button>
   <button role="menuitem" data-kind="drawing_pdf" data-i18n="expDrawingPdf">Vector Drawing PDF</button>
+  <button role="menuitem" data-kind="lint_xlsx" data-i18n="expLintXlsx">Lint Report Excel</button>
+  <button role="menuitem" data-kind="sheets_pdf" data-i18n="expSheetsPdf">Split Sheets PDF</button>
+  <button role="menuitem" data-kind="sheets_xlsx" data-i18n="expSheetsXlsx">Sheet Register Excel</button>
   <hr>
   <button role="menuitem" data-kind="report_docx" data-i18n="expReportDocx">Inspection Report DOCX</button>
   <button role="menuitem" data-kind="report_pdf" data-i18n="expReportPdf">Inspection Report PDF</button>

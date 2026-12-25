@@ -3,7 +3,7 @@ import {
   adjustCadColor, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
-import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, locale, setLang, t } from "./i18n.js";
+import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, lintMessage, lintTitle, locale, setLang, t } from "./i18n.js";
 import { deleteStoredMarkup, loadStoredMarkup, saveStoredMarkup } from "./markup-store.js";
 import { parseStl } from "./stl.js";
 import { createTransport } from "./transport.js";
@@ -37,7 +37,7 @@ const OCCT_NOTICE = "./vendor/occt-0.0.23-csp1/NOTICE.txt";
 /** The `unit` of a `.cad-markup.json` by the unit of a drawing, as `info.unit` names it. */
 const UNITS = { mm: "millimeters", cm: "centimeters", m: "meters", in: "inches", ft: "feet" };
 /** The drawings that come with the page without a server, as `?sample=` names them. */
-const SAMPLES = ["diff", "bridge", "folder", "dwg", "step"];
+const SAMPLES = ["diff", "bridge", "folder", "sheets", "dwg", "step"];
 /** Two middle clicks this close in time and place fit the drawing, as in AutoCAD. */
 const MID_DOUBLE_MS = 350;
 const MID_DOUBLE_PX = 6;
@@ -1341,6 +1341,7 @@ async function uploadPhoto(tab, defect, photo) {
 const EXPORTS = {
   diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
   drawing_pdf: ".pdf", report_docx: "-report.docx", report_pdf: "-report.pdf",
+  lint_xlsx: "-lint.xlsx", sheets_pdf: "-sheets.pdf", sheets_xlsx: "-sheets.xlsx",
 };
 
 async function exportFile(kind) {
@@ -1839,6 +1840,52 @@ function renderCompare(tab) {
     jumpItem([c.item_count === 1 ? t("zoneChangeOne") : t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
 }
 
+/** The counts of `lint.summary` of /api/info, each with the severity of the findings it counts and how it is named. */
+const LINT_COUNTS = [["errors", "error", "lintErrors"], ["warnings", "warning", "lintWarnings"], ["infos", "info", "lintInfos"]];
+
+/** The lint findings of the drawing in front, each going to what it is about. */
+function renderLint(tab) {
+  const { summary = { total: 0 }, findings = [] } = tab?.info.lint ?? {};
+  const badge = $("wf-lint-badge");
+  badge.textContent = num(summary.total, 0);
+  badge.hidden = summary.total === 0;
+  $("lint-count").textContent = tab ? t("countUnit", { n: num(summary.total, 0) }) : "";
+  // /api/info lists at most 100 findings of a rule: the Excel has them all.
+  const note = !tab ? t("lintEmpty") : summary.total === 0 ? t("lintClean") : moreNote(summary.total, findings.length);
+  $("lint-note").textContent = note || "";
+  $("lint-note").hidden = !note;
+  $("lint-chips").hidden = $("lint-list").hidden = !findings.length;
+  $("lint-chips").replaceChildren(...LINT_COUNTS.filter(([count]) => summary[count] > 0).map(([count, severity, label]) =>
+    el("span", { className: `lint-chip is-${severity}`, textContent: t(label, { n: num(summary[count], 0) }) })));
+  $("lint-list").replaceChildren(...findings.map((f) => {
+    const li = jumpItem([
+      el("span", { className: `kind is-${f.severity}`, textContent: lintTitle(f.rule) }),
+      el("span", { className: "layer", textContent: [f.layer, f.layout !== "Model" && f.layout].filter(Boolean).join(" · ") }),
+    ], lintMessage(f), () => {
+      setLayout(tab, f.layout);
+      flyTo(tab, textChangeBox(tab.info, f));
+    });
+    // A finding of the drawing as a whole, as an assumed unit is, has no place to go to.
+    li.firstChild.disabled = !f.bbox;
+    return li;
+  }));
+  $("lint-export").hidden = !tab;
+}
+
+/** The sheets found in the drawing in front: each goes to its layout, or to its frame in Model Space. */
+function renderSheets(tab) {
+  const sheets = tab?.info.sheets ?? [];
+  $("sheets").hidden = !sheets.length;
+  $("sheets-title").textContent = t("sheetsDetected", { n: num(sheets.length, 0) });
+  $("sheet-list").replaceChildren(...sheets.map((s) => jumpItem(
+    [[s.scale, s.rev].filter(Boolean).join(" · ")],
+    [s.sheet_no, s.title].filter(Boolean).join(" · "),
+    () => {
+      setLayout(tab, s.layout);
+      if (s.layout === "Model") flyTo(tab, s.bbox);
+    })));
+}
+
 function renderDiffBar(tab) {
   const diff = tab?.info.diff_mode ?? false;
   $("diff-group").hidden = !diff;
@@ -2184,6 +2231,8 @@ function renderActiveTab() {
   renderDiffBar(onStart ? null : tab);
   renderLayers(tab);
   renderTakeoff(tab);
+  renderLint(tab);
+  renderSheets(tab);
   renderCompare(tab);
   renderInspector();
   renderScopes();
@@ -2869,6 +2918,8 @@ const COMMANDS = [
   { alias: "LAYOUT", labelKey: "cmdLAYOUT", mode: "layout", run: nextLayout },
   { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { openWorkflow("layers"); } },
   { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
+  { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { openWorkflow("lint"); } },
+  { alias: "SHEETS", labelKey: "cmdSHEETS", mode: "2d", run: () => { openWorkflow("attrs"); $("sidebar").scrollTop = 0; } },
   { alias: "DIFF", labelKey: "cmdDIFF", mode: "not3d", run: () => { openWorkflow("compare"); } },
   { alias: "START", labelKey: "cmdSTART", mode: "any", run: () => { showingStart = true; renderActiveTab(); } },
   { alias: "LAYISO", labelKey: "cmdLAYISO", mode: "2d", run: isolatePicked },
@@ -3123,6 +3174,9 @@ $("attr-block").addEventListener("change", () => {
   renderAttrs();
 });
 $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
+$("lint-export").addEventListener("click", () => run(() => exportFile("lint_xlsx")));
+$("sheets-pdf").addEventListener("click", () => run(() => exportFile("sheets_pdf")));
+$("sheets-xlsx").addEventListener("click", () => run(() => exportFile("sheets_xlsx")));
 $("search-form").addEventListener("submit", (e) => {
   e.preventDefault();
   query = $("search-q").value.trim();
@@ -3133,9 +3187,12 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   if (e.newState !== "open") return;
   const tab = cur();
   const hasAttrs = scopeOf(wantedScope) === "folder" ? Boolean(workspace.folder?.has_attrs) : Boolean(tab?.info.has_attrs);
+  const sheetCount = tab?.info.sheets?.length ?? 0;
   for (const item of e.target.querySelectorAll("[data-kind]")) {
     const { kind } = item.dataset;
-    item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode : kind === "attrs_xlsx" ? hasAttrs : tab);
+    item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode
+      : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount : tab);
+    if (kind === "sheets_pdf") item.textContent = t("expSheetsPdf") + (sheetCount ? ` (${num(sheetCount, 0)})` : "");
   }
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {

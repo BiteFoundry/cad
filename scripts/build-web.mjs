@@ -25,7 +25,7 @@ const TYPES = {
 const COPIES = [
   ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt", "fonts/public-sans-latin.woff2", "fonts/public-sans-latin-ext.woff2"]
     .map((name) => [`web/${name}`, name]),
-  ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
+  ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-multi-sheet.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),
   ["fixtures/open/contoso-cc0/Ground.dwg", "samples/Ground.dwg"],
   ["THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt"],

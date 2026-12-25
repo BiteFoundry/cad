@@ -660,9 +660,22 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 .pane-head .actions { display: flex; gap: 2px; }
 .pane-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
 .pane-cta { width: 100%; justify-content: center; margin-top: 4px; }
+.pane-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 2px 12px 12px; }
 .count { font: 500 11px/1 var(--mono); color: var(--muted); }
 
 #side-compare section + section { border-top: 1px solid var(--rule); }
+#sheets { border-bottom: 1px solid var(--rule); }
+.lint-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.lint-chip {
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--rule);
+  background: var(--tint);
+  color: var(--secondary);
+  font: 600 11px/1 var(--mono);
+}
+.lint-chip.is-error { background: var(--danger-hover-bg); border-color: var(--danger-border); color: var(--danger-text); }
+.lint-chip.is-warning { background: var(--modified-bg); border-color: var(--modified-bd); color: var(--modified); }
 #layer-filter, #attr-block { width: 100%; }
 .scope { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
 .scope button {
@@ -752,7 +765,10 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 .jump-list .body, .defect-list .body { flex: 1; min-width: 0; }
 .jump-list .meta { display: flex; align-items: center; gap: 6px; font: 600 11px/1.2 var(--mono); color: var(--muted); }
 .jump-list .kind { color: var(--muted); }
-.jump-list .kind.is-dim { color: var(--modified); }
+.jump-list .kind.is-dim, .jump-list .kind.is-warning { color: var(--modified); }
+.jump-list .kind.is-error { color: var(--danger-text); }
+#lint-list button:disabled { opacity: 1; }
+#lint-list button:disabled .chevron { visibility: hidden; }
 .jump-list .value { display: block; margin-top: 3px; color: var(--text); font-size: 12px; font-weight: 500; }
 .jump-list .chevron, .defect-list .chevron { color: var(--muted); opacity: 0; margin-top: 2px; }
 .jump-list button:hover .chevron, .defect-list button:hover .chevron { opacity: 0.9; color: var(--text); }

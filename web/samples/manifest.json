@@ -22,6 +22,11 @@
       "demo-sheets/S-201_PIER.dxf"
     ]
   },
+  "sheets": {
+    "files": [
+      "demo-multi-sheet.dxf"
+    ]
+  },
   "dwg": {
     "files": [
       "Ground.dwg"
