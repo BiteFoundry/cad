@@ -325,6 +325,32 @@ fn report_input(test: &str) -> (PathBuf, MarkupFile) {
 }
 
 #[test]
+fn design_review_markup_kinds_round_trip_and_label_in_both_languages() {
+    for (kind, ko, en) in [
+        (DefectKind::RFI, "설계질의", "RFI"),
+        (DefectKind::RV, "설계검토", "Design Review"),
+        (DefectKind::LN, "도면린트", "Drawing Lint"),
+    ] {
+        assert_eq!((kind.label_ko(), kind.label_en()), (ko, en));
+        let json = serde_json::to_string(&kind).unwrap();
+        let back: DefectKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, kind);
+    }
+    let (path, mut file) = report_input("review-kinds");
+    let mut rfi = defect("004", &[file.defects[0].points[0]]);
+    rfi.code = "RFI-01".into();
+    rfi.kind = DefectKind::RFI;
+    rfi.geometry = DefectGeometry::Point;
+    file.defects.push(rfi);
+    let drawing = load_drawing(&path, None).unwrap();
+    let dst = path.with_file_name("out").join("review.docx");
+    write_inspection_docx(&drawing, &file, &ReportOptions::default(), &dst).unwrap();
+    let doc = DocxDocument::open(&dst).unwrap();
+    let xml = String::from_utf8(doc.read_part_bytes("word/document.xml").unwrap()).unwrap();
+    assert!(xml.contains("설계질의 1"), "expected RFI count in report");
+}
+
+#[test]
 fn docx_report_reopens_with_tables_and_undistorted_images() {
     let (path, file) = report_input("docx");
     let drawing = load_drawing(&path, None).unwrap();

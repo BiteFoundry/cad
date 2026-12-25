@@ -38,6 +38,9 @@ pub enum DefectKind {
     L,
     EF,
     RE,
+    RFI,
+    RV,
+    LN,
 }
 
 impl DefectKind {
@@ -51,6 +54,9 @@ impl DefectKind {
             Self::L => "누수",
             Self::EF => "백태",
             Self::RE => "철근노출",
+            Self::RFI => "설계질의",
+            Self::RV => "설계검토",
+            Self::LN => "도면린트",
         }
     }
 
@@ -64,6 +70,9 @@ impl DefectKind {
             Self::L => "Leakage",
             Self::EF => "Efflorescence",
             Self::RE => "Rebar Exposure",
+            Self::RFI => "RFI",
+            Self::RV => "Design Review",
+            Self::LN => "Drawing Lint",
         }
     }
 }

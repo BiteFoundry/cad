@@ -419,16 +419,18 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "cad_markup_add",
-            "Record a field defect in the drawing's .cad-markup.json sidecar.",
+            "Record a field defect or design-review comment in the drawing's .cad-markup.json sidecar.",
             schema(
                 &["file", "code", "kind", "geometry", "points"],
                 json!({
                     "file": file(), "input_unit": unit(),
-                    "code": text("Defect label shown on the drawing, e.g. C-01"),
+                    "code": text("Markup label shown on the drawing, e.g. C-01 or RFI-01"),
                     "kind": {
-                        "type": "string", "enum": ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE"],
-                        "description": "C crack, MC map cracking, SC scaling, SP spalling, \
-                                        DL delamination, L leakage, EF efflorescence, RE exposed rebar",
+                        "type": "string",
+                        "enum": ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE", "RFI", "RV", "LN"],
+                        "description": "Facility defects: C crack, MC map cracking, SC scaling, SP spalling, \
+                                        DL delamination, L leakage, EF efflorescence, RE exposed rebar. \
+                                        Design review: RFI query, RV design review, LN drawing lint",
                     },
                     "geometry": { "type": "string", "enum": ["line", "polygon", "point"] },
                     "points": { "type": "array", "items": point(), "minItems": 1 },

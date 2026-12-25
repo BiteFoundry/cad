@@ -208,6 +208,24 @@ pub fn build_tab_core(drawing: Drawing, old: Option<Drawing>, uploaded: bool) ->
     }
     let mut info = info_json(&drawing, &takeoff, old.as_ref().zip(diff.as_ref()));
     info["uploaded"] = json!(uploaded);
+    if let Some(diff) = &diff {
+        let mut by_layer: Vec<_> = diff.by_layer.iter().collect();
+        by_layer.sort_by_key(|(_, d)| {
+            std::cmp::Reverse(d.added + d.removed + d.modified + d.layer_changed)
+        });
+        let rows: Vec<Value> = by_layer
+            .into_iter()
+            .map(|(layer, d)| {
+                let mut row = json!(d);
+                row["layer"] = json!(layer);
+                row
+            })
+            .collect();
+        info["diff_by_layer"] = json!(rows);
+    }
+    if let Some(delta) = &takeoff_delta {
+        info["takeoff_delta"] = json!(delta);
+    }
     info["lint"] = lint.info_json();
     info["sheets"] = json!(sheets.sheets);
     let table_rows = tables.tables.iter().map(|t| {

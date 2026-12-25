@@ -1213,3 +1213,32 @@ fn the_rows_of_a_table_are_paged_as_cad_tables_pages_them() {
     let text = engine.table_json(Some(tab), 0, Some(1), Some(2)).unwrap();
     assert_eq!(text, page.to_string());
 }
+
+#[test]
+fn diff_info_exposes_per_layer_counts_and_takeoff_deltas() {
+    let rev1 = fixture("fixtures/local/demo-office-rev1.dxf");
+    let rev2 = fixture("fixtures/local/demo-office-rev2.dxf");
+    let mut ws = MemWorkspace::default();
+    let opened = ws.open_diff("rev1.dxf", &rev1, "rev2.dxf", &rev2).unwrap();
+    let tab = opened["opened_tab"].as_str().unwrap().to_owned();
+    let info = ws.info_json(Some(&tab)).unwrap();
+    let by_layer = info["diff_by_layer"].as_array().unwrap();
+    assert!(!by_layer.is_empty());
+    assert!(by_layer[0].get("layer").is_some());
+    assert!(by_layer[0].get("added").is_some());
+    let delta = &info["takeoff_delta"];
+    assert!(
+        delta
+            .get("delta_length")
+            .and_then(serde_json::Value::as_f64)
+            .is_some()
+    );
+    assert!(delta["layers"].is_array());
+    assert!(
+        delta["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row.get("delta_length").is_some() && row.get("delta_area").is_some())
+    );
+}

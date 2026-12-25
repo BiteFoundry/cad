@@ -34,7 +34,7 @@ Pure-Rust WebAssembly CAD engine (`unsafe_code = "forbid"`) running 100% locally
   1. **Revision Diff:** 2-drawing overlay (Added / Removed / Modified / Layer Changed), clickable Text & Dimension change list, Change Area stepper, Swap old/new, Diff Overlay PDF & 6-sheet Diff Excel.
   2. **Quantity Takeoff:** Per-layer deduplicated length & net area + block placement counts, click-to-isolate layer, Takeoff Excel.
   3. **Block Attributes & Folder Search:** Multi-sheet folder scan, per-block attribute register with cross-sheet jump (including Paper Space title blocks), full-text search across drawings, Attributes Excel.
-  4. **Defect Inspection Markup:** 8 defect kinds (Crack, Micro-crack, Spalling, Delamination, Leakage, Efflorescence, Rebar Exposure, Scaling), Line/Area/Point geometry in world coordinates, site photos, Undo/Redo, IndexedDB auto-save + JSON export/import, A4 DOCX & PDF reports.
+  4. **Defect & Design-Review Markup:** 8 facility defect kinds (Crack, Micro-crack, Spalling, Delamination, Leakage, Efflorescence, Rebar Exposure, Scaling) plus 3 design-review kinds (RFI, Design Review, Drawing Lint), Line/Area/Point geometry in world coordinates, site photos, Undo/Redo, IndexedDB auto-save + JSON export/import, A4 DOCX & PDF reports.
   5. **3D Viewer:** Orbit/pan/zoom, edge overlay, orthographic/isometric view presets (`Iso`, `Top`, `Front`, `Right`), 3D distance measurement, volume/surface-area readout.
   6. **Export suite:** Diff Overlay PDF, Diff & Takeoff Excel, Quantity Takeoff Excel, Block Attributes Excel, Vector Drawing PDF, Inspection Report DOCX/PDF, Defect JSON.
 - **Strict technical constraints:**

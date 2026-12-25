@@ -309,6 +309,15 @@ pub const CADV_FLAG_PLOT_STYLE: u16 = 0x0002;
 /// Bit 7 of the `diffState` byte of a style, whose low 4 bits are the Diff status: its fills are
 /// wipeout masks, drawn in the color of the ground.
 pub const STYLE_MASK: u8 = 0x80;
+/// Bit 6 of the `diffState` byte of a style: keep the style's TrueColor literal in Light mode
+/// instead of darkening pastel solid fills to paper ink.
+pub const STYLE_LITERAL_COLOR: u8 = 0x40;
+
+/// TrueColor solid hatches (and `SOLID` faces, which load as solid hatches) represent intentional
+/// pastel/tinted fills rather than screen-white ACI 7 ink, so white-paper ink darkening skips them.
+pub(crate) const fn is_truecolor_solid_hatch(kind: &EntityKind, style: &EffectiveStyle) -> bool {
+    matches!(kind, EntityKind::Hatch { solid: true, .. }) && style.aci.is_none()
+}
 
 /// Pack visible geometry for a drawing into a `CADV` v1 little-endian binary payload.
 /// `layer_id` indexes the sorted `drawing.layers`; `u16::MAX` marks a layer missing there.
@@ -319,7 +328,12 @@ pub fn pack_drawing_viewport_cadv(drawing: &Drawing, query: &ViewportQuery) -> V
     spatial::walk_viewport(drawing, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
             let shape = query.plotted(drawing, &leaf.entity.kind, leaf.xform, &leaf.style);
-            packer.add(&shape, 0);
+            let flags = if is_truecolor_solid_hatch(&leaf.entity.kind, &leaf.style) {
+                STYLE_LITERAL_COLOR
+            } else {
+                0
+            };
+            packer.add(&shape, flags);
         }
     });
     packer.finish(query.plot_flag())
@@ -345,7 +359,12 @@ pub fn pack_layout_viewport_cadv(
                 if query.shows(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer) {
                     let on_paper = leaf.xform.then(to_paper);
                     let shape = query.plotted(drawing, &leaf.entity.kind, on_paper, &leaf.style);
-                    packer.add_clipped(&shape, 0, Some(vp.clip_rect));
+                    let flags = if is_truecolor_solid_hatch(&leaf.entity.kind, &leaf.style) {
+                        STYLE_LITERAL_COLOR
+                    } else {
+                        0
+                    };
+                    packer.add_clipped(&shape, flags, Some(vp.clip_rect));
                 }
             });
             packer.next_layer();
@@ -373,7 +392,12 @@ pub fn pack_layout_viewport_cadv(
     spatial::walk_layout_viewport(drawing, layout, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
             let shape = query.plotted(drawing, &leaf.entity.kind, leaf.xform, &leaf.style);
-            packer.add(&shape, 0);
+            let flags = if is_truecolor_solid_hatch(&leaf.entity.kind, &leaf.style) {
+                STYLE_LITERAL_COLOR
+            } else {
+                0
+            };
+            packer.add(&shape, flags);
         }
     });
     packer.finish(query.plot_flag())
@@ -531,7 +555,11 @@ impl<'a> Shape<'a> {
         style: &EffectiveStyle,
         theme: RenderTheme,
     ) -> Self {
-        let (ink, fill) = (theme.ink(style.rgba), theme.fill(style.rgba));
+        let (ink, fill) = if theme == RenderTheme::Light && is_truecolor_solid_hatch(kind, style) {
+            (style.rgba, style.rgba)
+        } else {
+            (theme.ink(style.rgba), theme.fill(style.rgba))
+        };
         let mut shape = Self::new(kind, xform, style, ink, fill, 1.0);
         if theme == RenderTheme::Plotter {
             shape.fill = fill;

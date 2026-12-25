@@ -816,7 +816,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
             ),
             style(
                 "0",
-                (Rgba::WHITE, None),
+                (Rgba::WHITE, Some(7)),
                 0.25,
                 ResolvedLineType::Solid,
                 true

@@ -15,14 +15,14 @@ use acadrust::types::{Handle, Vector3};
 use acadrust::{CadDocument, DxfWriter, EntityType};
 use bitefoundry_runtime::PathScope;
 use cad::model::{
-    CadEntity, ColorSpec, Drawing, EntityKind, LineWeightSpec, RawStyle, Rgba, TextAlign,
-    TextStyleDef, Unit,
+    CadEntity, ColorSpec, Drawing, EntityKind, HatchLoop, HatchStyle, LineWeightSpec, RawStyle,
+    Rgba, TextAlign, TextStyleDef, Unit,
 };
 use cad::pdf::{PdfOptions, drawing_pdf_bytes};
 use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use cad::render::{
-    CADV_FLAG_PLOT_STYLE, PngOptions, RenderTheme, STYLE_MASK, ViewportQuery,
-    pack_drawing_viewport_cadv, render_drawing_png,
+    CADV_FLAG_PLOT_STYLE, PngOptions, RenderTheme, STYLE_LITERAL_COLOR, STYLE_MASK, ViewportQuery,
+    pack_drawing_viewport_cadv, render_drawing_png, write_drawing_svg,
 };
 use cad::serve::{ServeArgs, start_test_server};
 use cad::shx::{clear_shx_registry, register_shx_bytes};
@@ -935,4 +935,92 @@ fn text_is_stroked_in_its_shx_font_once_registered_and_falls_back_without_it() {
     assert_eq!((sent.text_cnt, sent.segs.len()), (1, 0));
     clear_shx_registry();
     assert_eq!(cadv(&drawing, &none).text_cnt, 1);
+}
+
+#[test]
+fn truecolor_pastel_solid_hatch_keeps_its_color_while_aci7_and_bylayer_darken() {
+    let rect_hatch = |x0: f64, y0: f64, x1: f64, y1: f64| EntityKind::Hatch {
+        style: HatchStyle::Normal,
+        loops: vec![HatchLoop {
+            is_external: true,
+            is_outermost: true,
+            polyline: Some(
+                vec![
+                    (Point::new(x0, y0), 0.0),
+                    (Point::new(x1, y0), 0.0),
+                    (Point::new(x1, y1), 0.0),
+                    (Point::new(x0, y1), 0.0),
+                ]
+                .into(),
+            ),
+            edges: Vec::new().into(),
+            closed: true,
+        }]
+        .into(),
+        solid: true,
+        pattern: "SOLID".into(),
+        acadrust_area: None,
+    };
+    let pastel = Rgba::rgb(0xF8, 0xFA, 0xFC);
+    let undeclared = RawStyle {
+        layer: "UNDECLARED".into(),
+        ..RawStyle::default()
+    };
+    let drawing = drawing_of(vec![
+        (rect_hatch(5.0, 20.0, 30.0, 80.0), pen(pastel, None, 0.25)),
+        (
+            rect_hatch(35.0, 20.0, 60.0, 80.0),
+            pen(Rgba::WHITE, Some(7), 0.25),
+        ),
+        (rect_hatch(65.0, 20.0, 90.0, 80.0), undeclared),
+    ]);
+    let none = PlotStyleSpec::None;
+
+    // Light PNG: TrueColor pastel stays #F8FAFC; ACI 7 and undeclared ByLayer darken to paper ink.
+    let light = png(&drawing, RenderTheme::Light, &none);
+    assert!(
+        is_near(at(&light, 17.5, 50.0), [0xF8, 0xFA, 0xFC]),
+        "got {:?}",
+        at(&light, 17.5, 50.0)
+    );
+    assert!(is_ink(at(&light, 47.5, 50.0)));
+    assert!(is_ink(at(&light, 77.5, 50.0)));
+
+    // Plotter PNG: Plotter fill #E5E7EB still applies to every hatch.
+    let plotter = png(&drawing, RenderTheme::Plotter, &none);
+    assert!(is_near(at(&plotter, 17.5, 50.0), [0xE5, 0xE7, 0xEB]));
+
+    // Light SVG: pastel stays #F8FAFC while ACI 7 darkens to #111827.
+    let mut svg = Vec::new();
+    write_drawing_svg(&drawing, RenderTheme::Light, &mut svg).unwrap();
+    let svg = String::from_utf8(svg).unwrap();
+    assert!(svg.contains("fill=\"#F8FAFC\""), "{svg}");
+    assert!(svg.contains("fill=\"#111827\""), "{svg}");
+
+    // PDF: #F8FAFC RGB (0.9725 0.9804 0.9882) is emitted literally alongside dark ink for ACI 7.
+    let tokens = page_tokens(&pdf(&drawing, &none));
+    assert!(
+        tokens.windows(4).any(|w| {
+            w[3] == "rg"
+                && w[0].parse::<f64>().is_ok_and(|r| r > 0.96)
+                && w[1].parse::<f64>().is_ok_and(|g| g > 0.97)
+                && w[2].parse::<f64>().is_ok_and(|b| b > 0.98)
+        }),
+        "expected literal pastel fill in PDF tokens"
+    );
+
+    // CADV: TrueColor solid hatch carries STYLE_LITERAL_COLOR (0x40); ACI 7 and fallback do not.
+    let sent = cadv(&drawing, &none);
+    let pastel_rgba = [pastel.r, pastel.g, pastel.b, pastel.a];
+    assert!(
+        sent.styles
+            .iter()
+            .any(|&(rgba, _, state)| rgba == pastel_rgba && (state & STYLE_LITERAL_COLOR) != 0)
+    );
+    assert!(
+        sent.styles
+            .iter()
+            .filter(|&&(rgba, _, _)| rgba != pastel_rgba)
+            .all(|&(_, _, state)| (state & STYLE_LITERAL_COLOR) == 0)
+    );
 }

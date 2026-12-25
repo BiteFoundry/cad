@@ -27,7 +27,7 @@ use crate::model::{
     Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba, Unit,
 };
 use crate::plot_style::{PlotStyleSpec, apply_plot_style};
-use crate::render::{image_to_world, paper_ink, shx_strokes};
+use crate::render::{image_to_world, is_truecolor_solid_hatch, paper_ink, shx_strokes};
 use crate::report::ReportLang;
 use crate::sheets::DetectedSheet;
 use crate::spatial::{self, Aabb, Affine2d, Point, VisitedLeaf};
@@ -290,10 +290,15 @@ fn leaf_shape<'a>(
         EntityKind::RasterImage { image_id, .. } => drawing.images.get(*image_id as usize),
         _ => None,
     };
+    let pen = if is_truecolor_solid_hatch(kind, &leaf.style) {
+        Pen::new(&leaf.style, leaf.style.rgba, 1.0)
+    } else {
+        plot_pen(&leaf.style, plot_style)
+    };
     Shape {
         kind,
         xform,
-        pen: plot_pen(&leaf.style, plot_style),
+        pen,
         fill_opacity: if is_pattern { 0.25 } else { 1.0 },
         strokes: shx_strokes(drawing, kind, xform),
         image,

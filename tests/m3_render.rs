@@ -441,6 +441,7 @@ fn svg_escapes_names_and_writes_holes_dashes_and_themes() {
             ("HIDDEN", Rgba::WHITE, line(0.0, 0.0, 9.0, 9.0)),
         ],
     );
+    drawing.entities[0].style.aci = Some(7);
     drawing.entities[2].style.linetype = LineTypeSpec::Resolved(ResolvedLineType::DashDot);
     let svg = svg_of(&drawing, RenderTheme::Light);
     assert!(svg.contains("<g id=\"layer-A&lt;&amp;&quot;B&apos;&gt;\""));

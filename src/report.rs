@@ -402,8 +402,8 @@ fn measurements(defect: &Defect, labels: Labels) -> String {
 
 /// ` (균열 2, 누수 1)` / ` (Crack 2, Leakage 1)`, or nothing without defects.
 fn kind_counts(defects: &[Defect], lang: ReportLang) -> String {
-    use DefectKind::{C, DL, EF, L, MC, RE, SC, SP};
-    let counts: Vec<String> = [C, MC, SC, SP, DL, L, EF, RE]
+    use DefectKind::{C, DL, EF, L, LN, MC, RE, RFI, RV, SC, SP};
+    let counts: Vec<String> = [C, MC, SC, SP, DL, L, EF, RE, RFI, RV, LN]
         .into_iter()
         .map(|kind| (kind, defects.iter().filter(|d| d.kind == kind).count()))
         .filter(|&(_, n)| n > 0)

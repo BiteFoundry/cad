@@ -654,8 +654,8 @@ pub fn resolve_effective_style(
     // The color index travels with the color it names.
     let (rgba, aci) = match raw.color {
         ColorSpec::Fixed(rgba) => (rgba, raw.aci),
-        ColorSpec::ByLayer => def.map_or((Rgba::WHITE, None), |l| (l.color, l.aci)),
-        ColorSpec::ByBlock => parent.map_or((Rgba::WHITE, None), |p| (p.rgba, p.aci)),
+        ColorSpec::ByLayer => def.map_or((Rgba::WHITE, Some(7)), |l| (l.color, l.aci)),
+        ColorSpec::ByBlock => parent.map_or((Rgba::WHITE, Some(7)), |p| (p.rgba, p.aci)),
     };
     EffectiveStyle {
         layer: layer.clone(),
