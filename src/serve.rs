@@ -58,6 +58,8 @@ const VIEWER3D_JS: &str = include_str!("../web/viewer3d.js");
 const APP_JS: &str = include_str!("../web/app.js");
 const I18N_JS: &str = include_str!("../web/i18n.js");
 const TRANSPORT_JS: &str = include_str!("../web/transport.js");
+const MARKUP_STORE_JS: &str = include_str!("../web/markup-store.js");
+const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
 const TOKEN_SLOT: &str = "__CAD_TOKEN__";
 const PAGE_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'";
 
@@ -188,6 +190,11 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
             "/transport.js",
             asset("text/javascript; charset=utf-8", TRANSPORT_JS),
         )
+        .route(
+            "/markup-store.js",
+            asset("text/javascript; charset=utf-8", MARKUP_STORE_JS),
+        )
+        .route("/favicon.svg", asset("image/svg+xml", FAVICON_SVG))
         .layer(middleware::from_fn_with_state(
             Arc::new(config.guard.clone()),
             bitefoundry_serve::request_guard_middleware,

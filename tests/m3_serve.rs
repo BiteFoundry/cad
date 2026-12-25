@@ -193,6 +193,8 @@ fn page_carries_the_session_token_and_is_closed_to_other_sites() {
         ("/app.js", "text/javascript"),
         ("/i18n.js", "text/javascript"),
         ("/transport.js", "text/javascript"),
+        ("/markup-store.js", "text/javascript"),
+        ("/favicon.svg", "image/svg+xml"),
         ("/styles.css", "text/css"),
         ("/health", "application/json"),
     ] {

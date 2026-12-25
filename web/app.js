@@ -1,9 +1,10 @@
 import { clipSegment, parseCadv } from "./cadv.js";
 import {
-  fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
+  adjustCadColor, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, locale, setLang, t } from "./i18n.js";
+import { deleteStoredMarkup, loadStoredMarkup, saveStoredMarkup } from "./markup-store.js";
 import { parseStl } from "./stl.js";
 import { createTransport } from "./transport.js";
 import { createViewer3d } from "./viewer3d.js";
@@ -483,15 +484,10 @@ function draw(cadv, view, dpr) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
-/** Lift dark linework on dark obsidian, and ink bright linework on light vellum (as in src/render.rs). */
+/** Lift dark linework on dark obsidian, and darken bright linework on light vellum with its hue kept: see adjustCadColor. */
 function cssColor({ r, g, b, a }) {
-  if (document.documentElement.dataset.theme === "light") {
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if (luminance >= 200) [r, g, b] = [0x18, 0x18, 0x1b];
-  } else if (Math.max(r, g, b) < 64) {
-    [r, g, b] = [0xd1, 0xd5, 0xdb];
-  }
-  return `rgb(${r} ${g} ${b} / ${a / 255})`;
+  const [red, green, blue] = adjustCadColor(r, g, b, document.documentElement.dataset.theme === "light");
+  return `rgb(${red} ${green} ${blue} / ${a / 255})`;
 }
 
 // ── SVG overlay ─────────────────────────────────────────────────────────────
@@ -516,7 +512,7 @@ function paintOverlay() {
 
   for (const defect of tab.markup.file.defects) {
     const isSelected = defect.id === tab.selectedId;
-    const group = svg("g", { class: isSelected ? "is-selected" : "" });
+    const group = svg("g", { class: isSelected ? "is-selected" : "", "data-kind": defect.kind });
     const [x, y] = toScreen(defect.points[0]);
     if (defect.geometry === "point") {
       group.append(svg("circle", { cx: x, cy: y, r: 8, class: "defect point", "data-id": defect.id }));
@@ -725,6 +721,9 @@ stage.addEventListener("pointermove", (e) => {
     if (!canEditMarkup(tab)) return;
     const defect = selectedDefect(tab);
     if (!defect) return;
+    // A drag that moves the vertex is one step to go back.
+    if (!drag.kept) pushUndo(tab);
+    drag.kept = true;
     defect.points[drag.vertex] = hover;
     measure(tab, defect);
     edited(tab, defect);
@@ -972,6 +971,22 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
+  const letter = (e.ctrlKey || e.metaKey) && !e.altKey ? e.key.toLowerCase() : "";
+  if (letter === "z" || letter === "y") {
+    e.preventDefault();
+    const redo = letter === "y" || e.shiftKey;
+    if (redo) {
+      stepHistory(tab, tab.redo, tab.undo);
+    } else if (draft.length) {
+      // A shape that is being drawn loses its last point first.
+      draft.pop();
+      $("finish").hidden = !draft.length;
+      requestPaint();
+    } else {
+      stepHistory(tab, tab.undo, tab.redo);
+    }
+    return;
+  }
   if (e.key === "Enter" && !e.target.closest("button")) {
     if (draft.length) finishDraft();
     else finishRuler();
@@ -1031,6 +1046,23 @@ function edited(tab, defect) {
   updateSaveButton(tab);
 }
 
+/** Keep the defects of `tab` as they are, before a change, for Ctrl+Z to go back to. */
+function pushUndo(tab) {
+  tab.undo.push(structuredClone(tab.markup.file.defects));
+  tab.redo = [];
+}
+
+/** Take the defects last kept in `from`, `tab.undo` or `tab.redo`, and keep those of now in `to`, the other one. */
+function stepHistory(tab, from, to) {
+  if (!canEditMarkup(tab) || !from.length) return;
+  to.push(tab.markup.file.defects);
+  tab.markup.file.defects = from.pop();
+  if (!selectedDefect(tab)) tab.selectedId = null;
+  edited(tab);
+  renderInspector();
+  requestPaint();
+}
+
 function updateSaveButton(tab) {
   if (tab.id === activeTabId) {
     const dirty = unsaved(tab);
@@ -1057,7 +1089,7 @@ function finishDraft() {
     return;
   }
   const { defects } = tab.markup.file;
-  const numbers = defects.map((d) => Number(d.code.match(/(\d+)$/)?.[1] ?? 0));
+  const numbers = defects.filter((d) => d.code.startsWith(`${kind}-`)).map((d) => Number(d.code.match(/(\d+)$/)?.[1] ?? 0));
   const defect = {
     id: `def_${crypto.randomUUID().slice(0, 8)}`,
     code: `${kind}-${String(Math.max(0, ...numbers) + 1).padStart(2, "0")}`,
@@ -1075,6 +1107,7 @@ function finishDraft() {
     updated_at: "",
   };
   measure(tab, defect);
+  pushUndo(tab);
   defects.push(defect);
   edited(tab, defect);
   setTool("select");
@@ -1084,6 +1117,7 @@ function finishDraft() {
 function deleteSelected() {
   const tab = cur();
   if (!canEditMarkup(tab)) return;
+  pushUndo(tab);
   tab.markup.file.defects = tab.markup.file.defects.filter((d) => d.id !== tab.selectedId);
   edited(tab);
   selectDefect(null);
@@ -1101,6 +1135,19 @@ async function loadMarkup(tab) {
       const loaded = await apiJson(`/api/markup?${tabQuery(tab)}`);
       if (seq !== tab.markupSeq) return;
       tab.markup = loaded;
+      const notes = [];
+      if (transport.mode === "wasm" && !loaded.file.defects.length && (await restoreWasmMarkup(tab))) {
+        notes.push(t("restoredBrowser"));
+      }
+      // Defects are in the unit they were drawn in, so a drawing read in another unit is read again in theirs.
+      const { defects, unit: fileUnit } = tab.markup.file;
+      const unit = Object.keys(UNITS).find((short) => UNITS[short] === fileUnit);
+      if (defects.length && unit && unit !== tab.info.unit) {
+        await setTabUnit(tab, unit, { syncMarkup: false });
+        notes.push(t("unitAligned", { unit }));
+      }
+      if (seq !== tab.markupSeq) return;
+      if (notes.length) toast(notes.join(" · "));
       tab.markupReady = true;
     } catch (e) {
       if (seq !== tab.markupSeq) return;
@@ -1134,7 +1181,56 @@ async function putMarkup(tab, etag, file) {
   return saved.etag;
 }
 
-/** Resolves to whether the defects of `tab` are now on disk. */
+/**
+ * Keep the defects of `tab` and their photos in this browser, under the content key of its drawing:
+ * the engine of the page without a server forgets them when the page is left. Either all of it is
+ * kept, or with `persisted: false` nothing new.
+ */
+async function persistWasmMarkup(tab) {
+  const key = tab.info.content_key;
+  // As they are now: a photo added while the others are read belongs to the next save.
+  const file = structuredClone(tab.markup.file);
+  try {
+    if (!file.defects.length) {
+      await deleteStoredMarkup(key);
+      return { persisted: true };
+    }
+    const prefix = `${stemOf(tab)}.cad-photos/`;
+    const photos = {};
+    for (const { photo_path: path } of file.defects) {
+      if (!path) continue;
+      const name = path.slice(prefix.length);
+      photos[name] = await (await api(`/api/photos/${encodeURIComponent(name)}?${tabQuery(tab)}`)).arrayBuffer();
+    }
+    await saveStoredMarkup(key, file, photos);
+    return { persisted: true };
+  } catch {
+    return { persisted: false };
+  }
+}
+
+/** Give the engine the defects and photos this browser kept for the drawing of `tab`. Resolves to whether it had any. */
+async function restoreWasmMarkup(tab) {
+  try {
+    const stored = await loadStoredMarkup(tab.info.content_key);
+    if (!Array.isArray(stored?.markup?.defects) || !stored.markup.defects.length) return false;
+    for (const [name, buf] of Object.entries(stored.photos ?? {})) {
+      await api(`/api/photos/${encodeURIComponent(name)}?${tabQuery(tab)}`, { method: "PUT", body: buf });
+    }
+    // Exports are made from what the engine holds.
+    const etag = await putMarkup(tab, tab.markup.etag, stored.markup);
+    tab.markup = { etag, file: stored.markup };
+    return true;
+  } catch {
+    // Without what was kept the drawing opens as one never marked.
+    return false;
+  }
+}
+
+/**
+ * Resolves to whether the defects of `tab` are now with the engine: on disk for `cad serve`. The
+ * page without a server keeps them in this browser too, and stays unsaved when that fails.
+ */
 async function save(tab) {
   if (!canEditMarkup(tab)) return false;
   const saving = tab.edits;
@@ -1142,8 +1238,14 @@ async function save(tab) {
   if (tab.id === activeTabId) $("save").disabled = true;
   try {
     markup.etag = await putMarkup(tab, markup.etag, markup.file);
-    tab.savedEdits = saving;
-    toast(t(tab.info.uploaded ? "savedSession" : "savedDisk"));
+    if (transport.mode === "wasm") {
+      const { persisted } = await persistWasmMarkup(tab);
+      if (persisted) tab.savedEdits = saving;
+      toast(t(persisted ? "savedBrowser" : "savedBrowserFailed"));
+    } else {
+      tab.savedEdits = saving;
+      toast(t(tab.info.uploaded ? "savedSession" : "savedDisk"));
+    }
     return true;
   } catch (e) {
     if (e.status === 409) {
@@ -1166,9 +1268,14 @@ async function uploadPhoto(tab, defect, photo) {
   form.append("file", photo);
   tab.pendingPhotos += 1;
   try {
-    defect.photo_path = (await apiJson(`/api/photos?${tabQuery(tab)}`, { method: "POST", body: form })).photo_path;
-    edited(tab, defect);
-    if (tab.id === activeTabId && defect.id === tab.selectedId) renderInspector();
+    const { photo_path: path } = await apiJson(`/api/photos?${tabQuery(tab)}`, { method: "POST", body: form });
+    // Ctrl+Z meanwhile put other objects in place of the defects.
+    const live = tab.markup.file.defects.find((d) => d.id === defect.id);
+    if (!live) return;
+    pushUndo(tab);
+    live.photo_path = path;
+    edited(tab, live);
+    if (tab.id === activeTabId && live.id === tab.selectedId) renderInspector();
   } catch (e) {
     if (e.status === 409) {
       blockMarkup(tab, e.message);
@@ -1228,7 +1335,8 @@ function readMarkupJson(tab, text) {
   } catch {
     throw new Error(t("jsonReadError"));
   }
-  if (candidate?.schema_version !== 1 || !Array.isArray(candidate.defects)) {
+  const named = typeof candidate?.unit === "string" && candidate.unit.trim().length > 0;
+  if (candidate?.schema_version !== 1 || !Array.isArray(candidate.defects) || !named) {
     throw new Error(t("jsonFormatError"));
   }
   const unit = UNITS[tab.info.unit];
@@ -1301,12 +1409,17 @@ async function importMarkupJson(tab, picked) {
       throw e;
     }
     if (!tabsMap.has(tab.id)) return;
+    pushUndo(tab);
     tab.markup = { etag, file: candidate };
     tab.savedEdits = tab.edits;
     tab.conflict = false;
     tab.selectedId = null;
     if (tab.id === activeTabId) $("conflict").hidden = true;
-    toast(t(clearedPhotos ? "jsonLoadedNoPhotos" : "jsonLoaded", { n: num(candidate.defects.length) }));
+    const persisted = transport.mode !== "wasm" || (await persistWasmMarkup(tab)).persisted;
+    // The engine has the defects and this browser does not: unsaved, so that leaving the page asks first.
+    if (!persisted) edited(tab);
+    const loaded = clearedPhotos ? "jsonLoadedNoPhotos" : "jsonLoaded";
+    toast(t(persisted ? loaded : "savedBrowserFailed", { n: num(candidate.defects.length) }));
   } finally {
     tab.locked = false;
     // Draws the defects of the tab again, in the inspector and on the drawing.
@@ -1409,12 +1522,17 @@ function defectEditor(tab, defect) {
   const field = (label, input) => el("label", { className: "field" }, el("span", { textContent: label }), input);
   const bind = (input, key, read) => {
     input.value = defect[key] ?? "";
+    // All that is typed into a field before it is left is one step to go back.
+    let kept = false;
     input.addEventListener("input", () => {
       if (!canEditMarkup(tab)) return;
+      if (!kept) pushUndo(tab);
+      kept = true;
       defect[key] = read(input.value);
       edited(tab, defect);
       requestPaint();
     });
+    input.addEventListener("change", () => (kept = false));
     return input;
   };
   const text = (label, key) => field(label, bind(el("input"), key, String));
@@ -1588,6 +1706,13 @@ function nearBox({ world_bbox: world, unit_to_m: toM }, x, y) {
   return { min_x: x - half, min_y: y - half, max_x: x + half, max_y: y + half };
 }
 
+/** A box that shows all of the changed text `c`, or what is around its point when it has no extent. */
+function textChangeBox(info, { bbox, x, y }) {
+  if (!bbox) return nearBox(info, x, y);
+  const pad = Math.max(bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y, 0.5 / info.unit_to_m) * 0.5;
+  return { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad };
+}
+
 function renderCompare(tab) {
   const { text_changes: changes = [], clusters = [] } = tab?.info ?? {};
   $("compare-empty").hidden = tab?.info.diff_mode ?? false;
@@ -1599,7 +1724,7 @@ function renderCompare(tab) {
   $("change-list").replaceChildren(...changes.map((c) => jumpItem([
     el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
     el("span", { className: "layer", textContent: c.layer }),
-  ], value(c), () => flyTo(tab, nearBox(tab.info, c.x, c.y)))));
+  ], value(c), () => flyTo(tab, textChangeBox(tab.info, c)))));
   $("zone-count").textContent = t("zoneCountUnit", { n: num(clusters.length, 0) });
   $("zone-list").replaceChildren(...clusters.map((c, i) =>
     jumpItem([t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
@@ -1668,6 +1793,9 @@ function createTabState(id, info) {
     edits: 0,
     savedEdits: 0,
     pendingPhotos: 0,
+    /** The defects before each change that Ctrl+Z goes back to, and those it went back from. */
+    undo: [],
+    redo: [],
     selectedId: null,
     picked: null,
     /** World point of the attribute or text last jumped to. */
@@ -1696,6 +1824,7 @@ async function openTab(id) {
       fresh = true;
       // Kept for what has to follow the first read of the defects.
       tab.markupPromise = loadMarkup(tab).catch((e) => toast(e.message));
+      if (info.paper_space_only) toast(t("paperSpaceOnly"));
     }
   }
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
@@ -1761,6 +1890,58 @@ function activateTab(id, fitInitial = false) {
   refresh(tab);
 }
 
+/** The unit of what is in front. A drawing has it as a choice, and is read again in the unit chosen. */
+function renderFileMeta() {
+  const tab = cur();
+  const model = cur3d();
+  if (!tab) {
+    $("file-meta").textContent = model ? `${model.unit}${model.unitAssumed ? t("unitAssumed") : ""}` : "";
+    return;
+  }
+  const focused = document.activeElement?.id === "unit-select";
+  const options = Object.keys(UNITS).map((unit) => el("option", { value: unit, textContent: unit }));
+  const select = el("select", { id: "unit-select", ariaLabel: t("propUnit") }, ...options);
+  select.value = tab.info.unit;
+  select.addEventListener("change", () => run(async () => {
+    try {
+      // Not while the defects are read or replaced: they and the drawing have to end in one unit.
+      if (!tab.locked && !tab.markupLoading) await setTabUnit(tab, select.value);
+    } finally {
+      if (tab.id === activeTabId) renderFileMeta();
+    }
+  }));
+  $("file-meta").replaceChildren(select, tab.info.unit_assumed ? t("unitAssumed") : "");
+  if (focused) select.focus();
+}
+
+/**
+ * Read the drawing of `tab` again as drawn in `nextUnit`. Its defects take that unit, and the lengths
+ * and areas their shapes give in it, unless `syncMarkup` is off because they are in it already.
+ */
+async function setTabUnit(tab, nextUnit, { syncMarkup = true } = {}) {
+  const info = await apiJson(`/api/tabs/${encodeURIComponent(tab.id)}/unit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ unit: nextUnit }),
+  });
+  if (!tabsMap.has(tab.id)) return;
+  tab.info = info;
+  // Of the drawing as it was read before.
+  tab.cluster = -1;
+  tab.picked = null;
+  const file = syncMarkup ? tab.markup?.file : null;
+  if (file) {
+    if (file.defects.length) pushUndo(tab);
+    file.unit = UNITS[info.unit];
+    for (const defect of file.defects) measure(tab, defect);
+    if (file.defects.length) edited(tab);
+  }
+  if (tab.id !== activeTabId) return;
+  ruler = newRuler();
+  renderActiveTab();
+  refresh(tab);
+}
+
 /** Show the tab in front, or none, in every part of the page. */
 function renderActiveTab() {
   const tab = cur();
@@ -1769,8 +1950,7 @@ function renderActiveTab() {
   const blank = !tab && !model && !workspace.folder;
   document.body.classList.toggle("is-blank", blank);
   document.title = info?.file ?? model?.file ?? DEFAULT_TITLE;
-  const [unit, assumed] = info ? [info.unit, info.unit_assumed] : [model?.unit ?? "", model?.unitAssumed];
-  $("file-meta").textContent = `${unit}${assumed ? t("unitAssumed") : ""}`;
+  renderFileMeta();
   $("empty-state").hidden = Boolean(tab ?? model);
   $("conflict").hidden = !(tab?.conflict ?? false);
   const dirty = Boolean(tab && unsaved(tab));
@@ -2513,6 +2693,8 @@ async function start() {
 applyI18n();
 syncThemeLabels();
 populateKinds();
+// A narrow page starts with all of its height for the drawing: the navigation panel opens from its button.
+if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar();
 $("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
 $("tools").addEventListener("click", (e) => {
   const tool = e.target.closest("[data-tool]")?.dataset.tool;
@@ -2579,9 +2761,10 @@ $("search-form").addEventListener("submit", (e) => {
 $("export-menu").addEventListener("beforetoggle", (e) => {
   if (e.newState !== "open") return;
   const tab = cur();
+  const hasAttrs = scopeOf(wantedScope) === "folder" ? Boolean(workspace.folder?.has_attrs) : Boolean(tab?.info.has_attrs);
   for (const item of e.target.querySelectorAll("[data-kind]")) {
     const { kind } = item.dataset;
-    item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode : kind === "attrs_xlsx" ? tab || workspace.folder : tab);
+    item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode : kind === "attrs_xlsx" ? hasAttrs : tab);
   }
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {

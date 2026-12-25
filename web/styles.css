@@ -37,6 +37,8 @@
   --modified: #fbbf24;
   --layer-changed: #c084fc;
   --defect: #ef4444;
+  --kind-MC: #ea580c; --kind-SC: #a16207; --kind-SP: #9333ea; --kind-DL: #db2777;
+  --kind-L: #2563eb; --kind-EF: #0891b2; --kind-RE: #16a34a;
   --ruler: #facc15;
   --pick-fill: rgb(244 244 245 / 0.08);
   --search-fill: rgb(244 244 245 / 0.1);
@@ -82,6 +84,8 @@
   --modified: #b45309;
   --layer-changed: #7c3aed;
   --defect: #dc2626;
+  --kind-MC: #c2410c; --kind-SC: #854d0e; --kind-SP: #7e22ce; --kind-DL: #be185d;
+  --kind-L: #1d4ed8; --kind-EF: #0e7490; --kind-RE: #15803d;
   --ruler: #09090b;
   --pick-fill: rgb(9 9 11 / 0.06);
   --search-fill: rgb(9 9 11 / 0.08);
@@ -298,6 +302,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 13px; height: 13px;
   font-variant-numeric: tabular-nums;
   padding: 0 4px;
 }
+#unit-select { padding: 1px 2px; margin-right: 2px; color: var(--secondary); }
 #save { padding: 3px 10px; font-size: 12px; }
 #export { padding: 4px 8px; font-size: 12px; }
 
@@ -628,13 +633,22 @@ body.is-blank .empty-corner { display: inline-flex; }
 
 #overlay * { vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
 .casing { fill: none; stroke: #fff; stroke-width: 6; }
-.defect { fill: none; stroke: var(--defect); stroke-width: 3; cursor: pointer; }
-.defect.polygon { fill: rgb(239 68 68 / 0.2); }
-.defect.point { fill: var(--defect); stroke: #fff; stroke-width: 2.5; }
+/* A crack is drawn in --defect, and each other kind of defect in a colour of its own. */
+#overlay g { --kind: var(--defect); }
+#overlay [data-kind="MC"] { --kind: var(--kind-MC); }
+#overlay [data-kind="SC"] { --kind: var(--kind-SC); }
+#overlay [data-kind="SP"] { --kind: var(--kind-SP); }
+#overlay [data-kind="DL"] { --kind: var(--kind-DL); }
+#overlay [data-kind="L"] { --kind: var(--kind-L); }
+#overlay [data-kind="EF"] { --kind: var(--kind-EF); }
+#overlay [data-kind="RE"] { --kind: var(--kind-RE); }
+.defect { fill: none; stroke: var(--kind); stroke-width: 3; cursor: pointer; }
+.defect.polygon { fill: var(--kind); fill-opacity: 0.2; }
+.defect.point { fill: var(--kind); stroke: #fff; stroke-width: 2.5; }
 .is-selected .casing { stroke: #facc15; }
 .is-selected .defect.point { stroke: #facc15; }
 .vertex { fill: #facc15; stroke: #09090b; stroke-width: 1.5; cursor: move; }
-.badge { font-size: 12px; font-weight: 600; fill: #fff; stroke: var(--defect); stroke-width: 6; paint-order: stroke; }
+.badge { font-size: 12px; font-weight: 600; fill: #fff; stroke: var(--kind); stroke-width: 6; paint-order: stroke; }
 .draft { fill: rgb(239 68 68 / 0.15); stroke: #f87171; stroke-width: 2; stroke-dasharray: 6 4; }
 .pick { fill: var(--pick-fill); stroke: var(--accent); stroke-width: 1.5; }
 .cluster { fill: none; stroke: var(--modified); stroke-width: 1.5; stroke-dasharray: 8 5; }

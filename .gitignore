@@ -6,6 +6,7 @@
 *.docx
 *.png
 *.svg
+!/web/favicon.svg
 /web/node_modules
 /web/dist
 /dist/

@@ -20,6 +20,18 @@ const json = (body) => ({ headers: { "Content-Type": "application/json" }, body 
 const binary = (bytes, type, more) => ({ headers: { "Content-Type": type, ...more }, body: bytes.buffer });
 const bytesOf = (part) => new Uint8Array(part.bytes);
 
+/** The string field `name` of the JSON text `body`. */
+function jsonField(body, name) {
+  let value;
+  try {
+    value = JSON.parse(body)?.[name];
+  } catch {
+    refuse(400, "invalid JSON body");
+  }
+  if (typeof value !== "string") refuse(400, `expected field: ${name}`);
+  return value;
+}
+
 /** Fetched for the first export that needs it, and again after a failure. */
 async function ensureFont() {
   if (fontLoaded) return;
@@ -74,16 +86,10 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "POST /api/open") return json(open(parts));
   if ((name = segment(/^DELETE \/api\/tabs\/([^/]+)$/)) !== null) return json(engine.close_tab(name));
   if ((name = segment(/^POST \/api\/tabs\/([^/]+)\/swap$/)) !== null) return json(engine.swap_tab(name));
-  if (at === "POST /api/folder/open") {
-    let file;
-    try {
-      file = JSON.parse(body)?.file;
-    } catch {
-      refuse(400, "invalid JSON body");
-    }
-    if (typeof file !== "string") refuse(400, "expected field: file");
-    return json(engine.open_folder_file(file));
+  if ((name = segment(/^POST \/api\/tabs\/([^/]+)\/unit$/)) !== null) {
+    return json(engine.set_tab_unit(name, jsonField(body, "unit")));
   }
+  if (at === "POST /api/folder/open") return json(engine.open_folder_file(jsonField(body, "file")));
   if (at === "GET /api/info") return json(engine.info_json(tab));
   if (at === "GET /api/viewport") {
     const view = new Float64Array(["min_x", "min_y", "max_x", "max_y"].map(number));
@@ -108,6 +114,9 @@ async function answer({ method, path, headers, body, parts }) {
     const photo = parts.find((part) => part.name === "file" && part.bytes);
     if (defectId === undefined || !photo) refuse(400, "expected fields: defect_id, file");
     return json(engine.upload_photo(tab, defectId, bytesOf(photo)));
+  }
+  if ((name = segment(/^PUT \/api\/photos\/([^/]+)$/)) !== null) {
+    return json(engine.restore_photo(tab, name, new Uint8Array(body)));
   }
   if ((name = segment(/^GET \/api\/photos\/([^/]+)$/)) !== null) {
     return binary(engine.get_photo(tab, name), "image/jpeg");
