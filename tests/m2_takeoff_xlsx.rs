@@ -1066,4 +1066,49 @@ fn outermost_closed_area_keeps_partial_overlaps_and_equal_squares() {
         true,
     );
     assert_close(area_of(vec![l_shape, rect(3.0, 3.0, 7.0, 7.0)]), 91.0, 1e-6);
+
+    // U-notch (area 92) + rectangle (1,2)-(9,10) (area 64) bridging across the notch vertices -> 156.
+    let u_shape = poly(
+        &[
+            (0.0, 0.0, 0.0),
+            (10.0, 0.0, 0.0),
+            (10.0, 10.0, 0.0),
+            (8.0, 10.0, 0.0),
+            (8.0, 6.0, 0.0),
+            (6.0, 6.0, 0.0),
+            (6.0, 10.0, 0.0),
+            (0.0, 10.0, 0.0),
+        ],
+        true,
+    );
+    assert_close(
+        area_of(vec![u_shape, rect(1.0, 2.0, 9.0, 10.0)]),
+        156.0,
+        1e-6,
+    );
+
+    // Near-tangent concentric circles: outer R=1000 @(0,0), inner R=950 @(0,49) -> 49 + 950 = 999 <= 1000 (nested).
+    let outer_c = EntityKind::Circle {
+        center: Point::new(0.0, 0.0),
+        radius: 1000.0,
+    };
+    let inner_c = EntityKind::Circle {
+        center: Point::new(0.0, 49.0),
+        radius: 950.0,
+    };
+    let poking_c = EntityKind::Circle {
+        center: Point::new(0.0, 51.0),
+        radius: 950.0,
+    };
+    assert_close(
+        area_of(vec![outer_c.clone(), inner_c]),
+        std::f64::consts::PI * 1000.0 * 1000.0,
+        1e-2,
+    );
+    // 51 + 950 = 1001 > 1000 -> pokes outside, so both circles count.
+    assert_close(
+        area_of(vec![outer_c, poking_c]),
+        std::f64::consts::PI * (1000.0 * 1000.0 + 950.0 * 950.0),
+        1e-2,
+    );
 }

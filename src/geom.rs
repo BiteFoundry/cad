@@ -739,6 +739,18 @@ fn point_to_chord_sq(p: Point, a: Point, b: Point) -> f64 {
     dot(d, d)
 }
 
+/// Exact circle `(center, radius)` when `segs` is a single full circular arc.
+fn as_full_circle(segs: &[Seg]) -> Option<(Point, f64)> {
+    let [Seg::Arc(arc)] = segs else {
+        return None;
+    };
+    if arc.sweep.abs() >= TAU - 1e-6 && is_circular(arc.u, arc.v) {
+        Some((arc.center(), norm(arc.u)))
+    } else {
+        None
+    }
+}
+
 /// True when two line segments strictly cross (not merely touching at endpoints or boundaries).
 fn chords_properly_cross(a: Point, b: Point, c: Point, d: Point, eps: f64) -> bool {
     let ab = sub(b, a);
@@ -750,26 +762,65 @@ fn chords_properly_cross(a: Point, b: Point, c: Point, d: Point, eps: f64) -> bo
         && ((o3 > t2 && o4 < -t2) || (o3 < -t2 && o4 > t2))
 }
 
+/// Parameter `t` in `(0, 1)` where `p` lies on the open segment `(a, b)` within `eps`.
+fn param_on_chord(p: Point, a: Point, b: Point, eps: f64) -> Option<f64> {
+    let ab = sub(b, a);
+    let len_sq = dot(ab, ab);
+    if len_sq <= 0.0 {
+        return None;
+    }
+    let t = dot(sub(p, a), ab) / len_sq;
+    if t <= 1e-9 || t >= 1.0 - 1e-9 {
+        return None;
+    }
+    let proj = Point::new(a.x + ab.x * t, a.y + ab.y * t);
+    let d = sub(p, proj);
+    (dot(d, d) <= eps * eps).then_some(t)
+}
+
 /// True when `inner` lies completely inside (or on the boundary of) `outer`.
 fn loop_contained_in(inner: &[Seg], outer: &[Seg], outer_bbox: Aabb) -> bool {
     let scale = outer_bbox.max_side().max(1.0);
     let eps = 1e-6 * scale;
-    let chord_err = (1e-3 * scale).max(1e-6);
+    if let (Some((ci, ri)), Some((co, ro))) = (as_full_circle(inner), as_full_circle(outer)) {
+        return ci.dist(co) + ri <= ro + eps;
+    }
+    let has_arcs = inner.iter().chain(outer).any(|s| matches!(s, Seg::Arc(_)));
+    let chord_err = (1e-5 * scale).max(1e-6);
     let in_chords = seg_chords(inner, chord_err);
     let out_chords = seg_chords(outer, chord_err);
-    let eps_sq = (eps * 4.0) * (eps * 4.0);
+    let cross_eps = if has_arcs { eps + 2.0 * chord_err } else { eps };
+    let boundary_tol = (eps * 4.0).max(if has_arcs { chord_err * 2.0 } else { 0.0 });
+    let boundary_sq = boundary_tol * boundary_tol;
+    let mut splits = Vec::new();
     for &(a, b) in &in_chords {
-        let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        splits.clear();
+        splits.push(0.0);
+        splits.push(1.0);
         for &(c, d) in &out_chords {
-            if chords_properly_cross(a, b, c, d, eps) {
+            if chords_properly_cross(a, b, c, d, cross_eps) {
                 return false;
             }
+            if let Some(t) = param_on_chord(c, a, b, boundary_tol) {
+                splits.push(t);
+            }
+            if let Some(t) = param_on_chord(d, a, b, boundary_tol) {
+                splits.push(t);
+            }
         }
-        let on_boundary = out_chords
-            .iter()
-            .any(|&(c, d)| point_to_chord_sq(mid, c, d) <= eps_sq);
-        if !on_boundary && !contains(outer, mid) {
-            return false;
+        splits.sort_unstable_by(f64::total_cmp);
+        for w in splits.windows(2) {
+            if w[1] - w[0] < 1e-7 {
+                continue;
+            }
+            let t = 0.5 * (w[0] + w[1]);
+            let mid = Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            let on_boundary = out_chords
+                .iter()
+                .any(|&(c, d)| point_to_chord_sq(mid, c, d) <= boundary_sq);
+            if !on_boundary && !contains(outer, mid) {
+                return false;
+            }
         }
     }
     true
