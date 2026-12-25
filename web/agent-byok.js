@@ -1,0 +1,420 @@
+// The agent of the page without a server: the user's own API key talks to OpenAI, Anthropic or
+// Gemini straight from this browser, and the model inspects the open drawings through the tools
+// declared here. Nothing in this file touches the DOM or the drawings: the page passes
+// `executeTool`, its side of every tool call, and gets the model's answer back.
+
+export const BYOK_PROVIDERS = {
+  openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
+  anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
+  gemini: { label: "Gemini", defaultModel: "gemini-2.5-pro" },
+};
+
+const fileOnly = () => ({ type: "object", properties: { file: { type: "string" } } });
+
+/** The tools the model may call, as `{ name, description, parameters }` with a JSON Schema. */
+export const BYOK_TOOLS = [
+  {
+    name: "cad_viewer_state",
+    description: "List the tabs open in the viewer (2D drawings and 3D models) and which one is active. Call it first when unsure what is open.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "cad_info",
+    description: "Summarize a drawing: version, unit, entity counts, blocks, layers, and extents.",
+    parameters: fileOnly(),
+  },
+  {
+    name: "cad_takeoff",
+    description: "Quantity takeoff of a drawing: block counts, lengths and areas per layer, and totals.",
+    parameters: fileOnly(),
+  },
+  {
+    name: "cad_lint",
+    description: "Check a drawing before it is issued: an assumed unit, entities on layer 0, duplicate geometry, unclosed polylines, and empty or broken text, most severe first.",
+    parameters: fileOnly(),
+  },
+  {
+    name: "cad_diff",
+    description: "What changed between a drawing and the revision it is compared with in the viewer: change counts, changed regions, and quantity deltas.",
+    parameters: fileOnly(),
+  },
+  {
+    name: "cad_tables",
+    description: "List the tables of a drawing (native tables and schedules drawn from lines and text). With table, an index from that list, page the rows of that table from offset, limit rows at a time.",
+    parameters: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        table: { type: "integer", minimum: 0 },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "cad_grep",
+    description: "Find text in a drawing: model space, layouts, blocks, attributes, dimensions, leaders, and tables.",
+    parameters: {
+      type: "object",
+      required: ["query"],
+      properties: { file: { type: "string" }, query: { type: "string" } },
+    },
+  },
+  {
+    name: "cad_focus",
+    description: "Point the viewer's Agent View at what you are inspecting. 2D: layout, bbox [min_x, min_y, max_x, max_y] in drawing units, and a clockwise rotation in degrees. 3D: camera_3d with a preset or azimuth and elevation in degrees, distance_factor relative to the fit distance, target [x, y, z], edges, and part_id; with capture: true the result carries a PNG of that view. camera_3d does not combine with layout, bbox or rotation, and capture needs camera_3d.",
+    parameters: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        layout: { type: "string" },
+        bbox: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 },
+        rotation: { type: "number" },
+        camera_3d: {
+          type: "object",
+          properties: {
+            preset: { type: "string", enum: ["iso", "top", "bottom", "front", "back", "left", "right"] },
+            azimuth: { type: "number" },
+            elevation: { type: "number" },
+            distance_factor: { type: "number" },
+            target: { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 },
+            edges: { type: "boolean" },
+            part_id: { type: "string" },
+          },
+        },
+        capture: { type: "boolean" },
+        note: { type: "string" },
+      },
+    },
+  },
+];
+
+const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer. The user has 2D drawings (DWG, DXF) and 3D models (STEP, IGES, STL) open as tabs, and you inspect them only through the tools.
+
+- Call cad_viewer_state first whenever you are unsure what is open. Every other tool takes an optional "file", the file name of an open tab, and works on the active tab without it.
+- 2D drawings: cad_info for an overview, cad_takeoff for quantities, cad_lint for quality findings, cad_diff for revision changes, cad_tables for schedules (list them, then page one table), cad_grep to find text.
+- cad_focus shows the user what you are looking at: on a 2D drawing pass a bbox, and optionally a layout and a clockwise rotation.
+- 3D models: you cannot see a model until you capture it. Call cad_focus with camera_3d and capture: true to receive a PNG of that view. To look all the way around, orbit 360 degrees by repeating it at several azimuths (for example 0, 90, 180 and 270 at elevation 25), then the top and bottom presets when they matter.
+- A tool result of {"truncated": true, "preview": ...} was cut short: narrow the request with a file, a table index, offset and limit, or a query.
+- Answer from what the tools returned, with their numbers and units. When a tool fails, say what failed. Reply briefly, in the user's language.`;
+
+const TOOL_JSON_CAP = 24_000;
+const STOPPED = {
+  refusal: "Anthropic declined to answer this request (stop_reason: refusal)",
+  max_tokens: "Anthropic stopped at the output limit before finishing (stop_reason: max_tokens)",
+};
+
+/** `schema` without `additionalProperties`, which Gemini's `parameters` has no field for, at any depth. */
+function geminiSchema(schema) {
+  if (Array.isArray(schema)) return schema.map(geminiSchema);
+  if (!schema || typeof schema !== "object") return schema;
+  return Object.fromEntries(
+    Object.entries(schema)
+      .filter(([key]) => key !== "additionalProperties")
+      .map(([key, value]) => [key, geminiSchema(value)]),
+  );
+}
+
+/**
+ * `raw` when it fits in 24,000 characters; otherwise `{ truncated: true, preview }` with the first
+ * 23,800 characters, fewer when escaping the preview would carry the whole past 24,000.
+ */
+function capJson(raw) {
+  if (raw.length <= TOOL_JSON_CAP) return raw;
+  let keep = 23_800;
+  let text;
+  do {
+    text = JSON.stringify({ truncated: true, preview: raw.slice(0, keep) });
+    keep -= text.length - TOOL_JSON_CAP;
+  } while (text.length > TOOL_JSON_CAP);
+  return text;
+}
+
+/** A Gemini `functionResponse.response` is an object; anything else goes under `result`. */
+function asStruct(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : { result: value };
+}
+
+// One entry per provider: `start` turns the chat into the provider's conversation, `request` is the
+// call for it, `read` takes `{ text, calls, error }` out of an answer, and `append` adds that answer
+// and the results of its tool calls to the conversation.
+const ADAPTERS = {
+  openai: {
+    start: (messages) => [
+      { role: "system", content: SYSTEM_PROMPT },
+      ...messages.map(({ role, text }) => ({ role, content: text })),
+    ],
+    request: (model, apiKey, convo) => ({
+      url: "https://api.openai.com/v1/chat/completions",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
+      body: {
+        model,
+        messages: convo,
+        tools: BYOK_TOOLS.map(({ name, description, parameters }) => ({
+          type: "function",
+          function: { name, description, parameters },
+        })),
+      },
+    }),
+    read(data) {
+      const message = data?.choices?.[0]?.message ?? {};
+      return {
+        text: message.content ?? message.refusal ?? "",
+        calls: (message.tool_calls ?? []).map((call) => ({
+          id: call.id,
+          name: call.function.name,
+          args: call.function.arguments,
+        })),
+      };
+    },
+    // The tool role takes no image, and every tool message has to follow the assistant turn directly,
+    // so the captures come after them as user messages.
+    append(convo, data, results) {
+      convo.push(data.choices[0].message);
+      for (const { id, text } of results) convo.push({ role: "tool", tool_call_id: id, content: text });
+      for (const { name, pngBase64 } of results) {
+        if (!pngBase64) continue;
+        convo.push({
+          role: "user",
+          content: [
+            { type: "text", text: "Captured viewport image from " + name },
+            { type: "image_url", image_url: { url: "data:image/png;base64," + pngBase64 } },
+          ],
+        });
+      }
+    },
+  },
+
+  anthropic: {
+    start: (messages) => messages.map(({ role, text }) => ({ role, content: text })),
+    // No temperature and no tool_choice: current models answer both with a 400.
+    request: (model, apiKey, convo) => ({
+      url: "https://api.anthropic.com/v1/messages",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: {
+        model,
+        max_tokens: 4096,
+        system: SYSTEM_PROMPT,
+        tools: BYOK_TOOLS.map(({ name, description, parameters }) => ({
+          name,
+          description,
+          input_schema: parameters,
+        })),
+        messages: convo,
+      },
+    }),
+    // A tool_use block is complete only when the turn stopped for it.
+    read(data) {
+      const content = data?.content ?? [];
+      const toolUse = data?.stop_reason === "tool_use";
+      return {
+        text: content.filter((block) => block.type === "text").map((block) => block.text).join(""),
+        calls: content
+          .filter((block) => toolUse && block.type === "tool_use")
+          .map((block) => ({ id: block.id, name: block.name, args: block.input })),
+        error: STOPPED[data?.stop_reason],
+      };
+    },
+    // The assistant content goes back as it came, thinking blocks included.
+    append(convo, data, results) {
+      convo.push({ role: "assistant", content: data.content });
+      convo.push({
+        role: "user",
+        content: results.map(({ id, text, pngBase64, failed }) => ({
+          type: "tool_result",
+          tool_use_id: id,
+          content: [
+            { type: "text", text },
+            ...(pngBase64
+              ? [{ type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } }]
+              : []),
+          ],
+          ...(failed ? { is_error: true } : {}),
+        })),
+      });
+    },
+  },
+
+  gemini: {
+    start: (messages) =>
+      messages.map(({ role, text }) => ({ role: role === "assistant" ? "model" : "user", parts: [{ text }] })),
+    // A function without arguments has no `parameters`: Gemini rejects an object without properties.
+    request: (model, apiKey, convo) => ({
+      url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: {
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        tools: [
+          {
+            functionDeclarations: BYOK_TOOLS.map(({ name, description, parameters }) => ({
+              name,
+              description,
+              ...(Object.keys(parameters.properties).length ? { parameters: geminiSchema(parameters) } : {}),
+            })),
+          },
+        ],
+        contents: convo,
+      },
+    }),
+    read(data) {
+      const candidate = data?.candidates?.[0];
+      const parts = candidate?.content?.parts ?? [];
+      const reason = candidate?.finishReason ?? data?.promptFeedback?.blockReason ?? "empty response";
+      return {
+        text: parts.filter((part) => typeof part.text === "string" && !part.thought).map((part) => part.text).join(""),
+        calls: parts
+          .filter((part) => part.functionCall)
+          .map(({ functionCall }) => ({ id: functionCall.id, name: functionCall.name, args: functionCall.args })),
+        error: parts.length ? undefined : `Gemini returned no answer (${reason})`,
+      };
+    },
+    // The model parts go back as they came (thought signatures ride on them); the captures follow
+    // the function responses in the same user turn.
+    append(convo, data, results) {
+      convo.push({ role: "model", parts: data.candidates[0].content.parts });
+      convo.push({
+        role: "user",
+        parts: [
+          ...results.map(({ id, name, text }) => ({
+            functionResponse: { ...(id ? { id } : {}), name, response: asStruct(JSON.parse(text)) },
+          })),
+          ...results
+            .filter(({ pngBase64 }) => pngBase64)
+            .map(({ pngBase64 }) => ({ inlineData: { mimeType: "image/png", data: pngBase64 } })),
+        ],
+      });
+    },
+  },
+};
+
+/** The JSON of a provider's answer; a status outside 2xx throws with the provider's own message. */
+async function post(fetchImpl, { url, headers, body }, signal) {
+  const response = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal });
+  const data = await response.json().catch(() => null);
+  signal?.throwIfAborted();
+  if (!response.ok) {
+    const message = data?.error?.message;
+    throw new Error(typeof message === "string" && message ? message : `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+/**
+ * Run one tool call and return `{ id, name, text, pngBase64, failed }`, where `text` is the result as
+ * JSON of at most 24,000 characters. A tool that throws answers the model with `{ error }`; once the
+ * run is aborted, the signal's reason leaves instead.
+ */
+async function runTool({ id, name, args = {} }, executeTool, signal, emit) {
+  let invalid;
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args || "{}");
+    } catch (cause) {
+      invalid = cause;
+      args = {};
+    }
+  }
+  emit({ type: "tool_start", name, args });
+  try {
+    if (invalid) throw new Error(`invalid tool arguments: ${invalid.message}`);
+    const result = await executeTool(name, args);
+    signal?.throwIfAborted();
+    const raw = JSON.stringify(result.json ?? null);
+    const text = capJson(raw);
+    const summary = `${raw.length} chars${text === raw ? "" : " (truncated)"}${result.pngBase64 ? " + image" : ""}`;
+    emit({ type: "tool_end", name, summary });
+    return { id, name, text, pngBase64: result.pngBase64 };
+  } catch (cause) {
+    signal?.throwIfAborted();
+    const message = cause?.message ?? String(cause);
+    emit({ type: "tool_end", name, summary: `error: ${message}` });
+    return { id, name, text: JSON.stringify({ error: message }), failed: true };
+  }
+}
+
+/**
+ * Ask `provider` to answer `messages` (`[{ role: "user" | "assistant", text }]`), running the tool
+ * calls it makes through `executeTool(name, args)`, which resolves `{ json, pngBase64? }`. Resolves
+ * `{ text, turns }`: the model's last text and the number of requests made. `onEvent` hears
+ * `tool_start`, `tool_end`, `text` and `error`. A failed request rejects after its `error` event; an
+ * aborted `signal` rejects with its reason and no event.
+ */
+export async function runByokAgent({
+  provider,
+  model,
+  apiKey,
+  messages,
+  executeTool,
+  signal,
+  fetchImpl = globalThis.fetch,
+  maxTurns = 12,
+  onEvent,
+}) {
+  const adapter = ADAPTERS[provider];
+  const emit = (event) => onEvent?.(event);
+  const convo = adapter.start(messages);
+  const modelId = model || BYOK_PROVIDERS[provider].defaultModel;
+  let text = "";
+  for (let turn = 1; turn <= maxTurns; turn += 1) {
+    signal?.throwIfAborted();
+    let data;
+    try {
+      data = await post(fetchImpl, adapter.request(modelId, apiKey, convo), signal);
+    } catch (cause) {
+      signal?.throwIfAborted();
+      emit({ type: "error", message: cause.message });
+      throw cause;
+    }
+    const reply = adapter.read(data);
+    if (reply.text) {
+      text = reply.text;
+      emit({ type: "text", text });
+    }
+    if (reply.error) emit({ type: "error", message: reply.error });
+    if (reply.error || !reply.calls.length) return { text, turns: turn };
+    const results = [];
+    for (const call of reply.calls) {
+      signal?.throwIfAborted();
+      results.push(await runTool(call, executeTool, signal, emit));
+    }
+    adapter.append(convo, data, results);
+  }
+  emit({ type: "error", message: `stopped after ${maxTurns} turns without a final answer` });
+  return { text, turns: maxTurns };
+}
+
+const keyName = (provider) => `cad.byok.key.${provider}`;
+
+/** The session storage of this tab, or undefined where the browser refuses it (site data blocked). */
+function sessionStore() {
+  try {
+    return globalThis.sessionStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The key kept for `provider` in this tab, or "". */
+export function loadByokKey(provider, storage = sessionStore()) {
+  try {
+    return storage.getItem(keyName(provider)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Keep `key` for `provider` until the tab closes; an empty key forgets it. */
+export function saveByokKey(provider, key, storage = sessionStore()) {
+  try {
+    const trimmed = String(key ?? "").trim();
+    if (trimmed) storage.setItem(keyName(provider), trimmed);
+    else storage.removeItem(keyName(provider));
+  } catch {
+    // Without session storage the key lives in the input only.
+  }
+}

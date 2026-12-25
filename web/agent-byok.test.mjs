@@ -1,0 +1,562 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { BYOK_PROVIDERS, BYOK_TOOLS, loadByokKey, runByokAgent, saveByokKey } from "./agent-byok.js";
+
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
+const ASK = [{ role: "user", text: "What is open?" }];
+
+/**
+ * A fetch that answers with `replies` in order, each `{ status?, body }` or a function of the call,
+ * and keeps what it was sent as `{ url, method, headers, body }` with the body parsed at call time.
+ */
+function fakeFetch(replies) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    init.signal?.throwIfAborted();
+    calls.push({ url, method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+    let reply = replies[calls.length - 1];
+    if (typeof reply === "function") reply = reply(init);
+    assert.ok(reply, `unexpected request ${calls.length} to ${url}`);
+    const text = typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body);
+    return new Response(text, { status: reply.status ?? 200 });
+  };
+  return { fetchImpl, calls };
+}
+
+/** Session storage as a Map, with the calls it took. */
+function fakeStorage() {
+  const items = new Map();
+  const log = [];
+  return {
+    items,
+    log,
+    getItem: (key) => (log.push(`get ${key}`), items.get(key) ?? null),
+    setItem: (key, value) => (log.push(`set ${key}`), void items.set(key, String(value))),
+    removeItem: (key) => (log.push(`remove ${key}`), void items.delete(key)),
+  };
+}
+
+/** Run the agent against `replies` and return what it resolved, the requests, the events and the tool calls. */
+async function run(provider, replies, { tool = () => ({ json: { ok: true } }), ...options } = {}) {
+  const { fetchImpl, calls } = fakeFetch(replies);
+  const events = [];
+  const toolCalls = [];
+  const executeTool = async (name, args) => {
+    toolCalls.push({ name, args });
+    return tool(name, args);
+  };
+  const result = await runByokAgent({
+    provider,
+    apiKey: "sk-test",
+    messages: ASK,
+    executeTool,
+    fetchImpl,
+    onEvent: (event) => events.push(event),
+    ...options,
+  });
+  return { result, calls, events, toolCalls };
+}
+
+const openaiCalls = (...calls) => ({
+  body: {
+    choices: [
+      {
+        finish_reason: "tool_calls",
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: calls.map(([id, name, args]) => ({
+            id,
+            type: "function",
+            function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) },
+          })),
+        },
+      },
+    ],
+  },
+});
+const openaiText = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
+const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
+const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
+
+test("the providers and the eight tool schemas are the frozen contract", () => {
+  assert.deepEqual(BYOK_PROVIDERS, {
+    openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
+    anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
+    gemini: { label: "Gemini", defaultModel: "gemini-2.5-pro" },
+  });
+  const file = { type: "string" };
+  const fileOnly = { type: "object", properties: { file } };
+  assert.deepEqual(
+    BYOK_TOOLS.map(({ name, parameters }) => [name, parameters]),
+    [
+      ["cad_viewer_state", { type: "object", properties: {}, additionalProperties: false }],
+      ["cad_info", fileOnly],
+      ["cad_takeoff", fileOnly],
+      ["cad_lint", fileOnly],
+      ["cad_diff", fileOnly],
+      [
+        "cad_tables",
+        {
+          type: "object",
+          properties: {
+            file,
+            table: { type: "integer", minimum: 0 },
+            offset: { type: "integer", minimum: 0 },
+            limit: { type: "integer", minimum: 1 },
+          },
+        },
+      ],
+      ["cad_grep", { type: "object", required: ["query"], properties: { file, query: { type: "string" } } }],
+      [
+        "cad_focus",
+        {
+          type: "object",
+          properties: {
+            file,
+            layout: { type: "string" },
+            bbox: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 },
+            rotation: { type: "number" },
+            camera_3d: {
+              type: "object",
+              properties: {
+                preset: { type: "string", enum: ["iso", "top", "bottom", "front", "back", "left", "right"] },
+                azimuth: { type: "number" },
+                elevation: { type: "number" },
+                distance_factor: { type: "number" },
+                target: { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 },
+                edges: { type: "boolean" },
+                part_id: { type: "string" },
+              },
+            },
+            capture: { type: "boolean" },
+            note: { type: "string" },
+          },
+        },
+      ],
+    ],
+  );
+  for (const tool of BYOK_TOOLS) {
+    assert.deepEqual(Object.keys(tool), ["name", "description", "parameters"]);
+    assert.ok(tool.description.length > 20, tool.name);
+  }
+});
+
+test("OpenAI: a tool call, its capture in a follow-up user message, then the answer", async () => {
+  const focus = { camera_3d: { azimuth: 120, elevation: 25 }, capture: true };
+  const { result, calls, events, toolCalls } = await run(
+    "openai",
+    [openaiCalls(["call_1", "cad_focus", focus]), openaiText("A bracket with two holes.")],
+    { tool: () => ({ json: { focused: true }, pngBase64: PNG }), messages: [...ASK, { role: "assistant", text: "One STEP file." }, { role: "user", text: "Show it." }] },
+  );
+
+  assert.deepEqual(result, { text: "A bracket with two holes.", turns: 2 });
+  assert.deepEqual(toolCalls, [{ name: "cad_focus", args: focus }]);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.url, "https://api.openai.com/v1/chat/completions");
+    assert.equal(call.method, "POST");
+    assert.deepEqual(call.headers, { "Content-Type": "application/json", Authorization: "Bearer sk-test" });
+    assert.equal(call.body.model, "gpt-5.2");
+    assert.deepEqual(
+      call.body.tools,
+      BYOK_TOOLS.map((tool) => ({ type: "function", function: tool })),
+    );
+  }
+
+  const [first, second] = calls.map((call) => call.body.messages);
+  assert.equal(first[0].role, "system");
+  assert.match(first[0].content, /cad_viewer_state/);
+  assert.match(first[0].content, /camera_3d/);
+  assert.match(first[0].content, /capture: true/);
+  assert.match(first[0].content, /360/);
+  assert.deepEqual(first.slice(1), [
+    { role: "user", content: "What is open?" },
+    { role: "assistant", content: "One STEP file." },
+    { role: "user", content: "Show it." },
+  ]);
+  assert.deepEqual(second.slice(0, first.length), first);
+  assert.deepEqual(second.slice(first.length), [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "cad_focus", arguments: JSON.stringify(focus) } }],
+    },
+    { role: "tool", tool_call_id: "call_1", content: '{"focused":true}' },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Captured viewport image from cad_focus" },
+        { type: "image_url", image_url: { url: "data:image/png;base64," + PNG } },
+      ],
+    },
+  ]);
+
+  assert.deepEqual(events.map((event) => event.type), ["tool_start", "tool_end", "text"]);
+  assert.deepEqual(events[0], { type: "tool_start", name: "cad_focus", args: focus });
+  assert.equal(events[1].name, "cad_focus");
+  assert.match(events[1].summary, /^16 chars \+ image$/);
+  assert.deepEqual(events[2], { type: "text", text: "A bracket with two holes." });
+});
+
+test("OpenAI: every tool message follows the assistant turn before any capture", async () => {
+  const { calls, toolCalls } = await run(
+    "openai",
+    [openaiCalls(["a", "cad_focus", { capture: true }], ["b", "cad_info", {}], ["c", "cad_viewer_state", ""]), openaiText("ok")],
+    { tool: (name) => (name === "cad_focus" ? { json: { n: 1 }, pngBase64: PNG } : { json: { name } }) },
+  );
+  assert.deepEqual(toolCalls.map((call) => call.args), [{ capture: true }, {}, {}]);
+  assert.deepEqual(
+    calls[1].body.messages.slice(2).map((message) => message.tool_call_id ?? message.role),
+    ["assistant", "a", "b", "c", "user"],
+  );
+});
+
+test("OpenAI: arguments that are not JSON answer the model with an error", async () => {
+  const { calls, events, toolCalls } = await run("openai", [openaiCalls(["a", "cad_grep", '{"query": "PI']), openaiText("ok")]);
+  assert.deepEqual(toolCalls, []);
+  assert.deepEqual(events[0], { type: "tool_start", name: "cad_grep", args: {} });
+  assert.match(events[1].summary, /^error: invalid tool arguments/);
+  assert.match(JSON.parse(calls[1].body.messages.at(-1).content).error, /^invalid tool arguments/);
+});
+
+test("Anthropic: browser headers, no sampling or forced tool, thinking kept, capture in the tool result", async () => {
+  const thinking = { type: "thinking", thinking: "", signature: "sig-abc" };
+  const said = { type: "text", text: "Let me look." };
+  const use = { type: "tool_use", id: "toolu_1", name: "cad_focus", input: { camera_3d: { preset: "iso" }, capture: true } };
+  const { result, calls, events, toolCalls } = await run(
+    "anthropic",
+    [claude("tool_use", thinking, said, use), claude("end_turn", { type: "thinking", thinking: "", signature: "sig-def" }, { type: "text", text: "It is a bracket." })],
+    { tool: () => ({ json: { focused: true }, pngBase64: PNG }), model: "claude-opus-5-6" },
+  );
+
+  assert.deepEqual(result, { text: "It is a bracket.", turns: 2 });
+  assert.deepEqual(toolCalls, [{ name: "cad_focus", args: use.input }]);
+  for (const call of calls) {
+    assert.equal(call.url, "https://api.anthropic.com/v1/messages");
+    assert.deepEqual(call.headers, {
+      "Content-Type": "application/json",
+      "x-api-key": "sk-test",
+      "anthropic-version": "2023-06-01",
+      "anthropic-dangerous-direct-browser-access": "true",
+    });
+    assert.deepEqual(Object.keys(call.body).sort(), ["max_tokens", "messages", "model", "system", "tools"]);
+    assert.equal("temperature" in call.body, false);
+    assert.equal("tool_choice" in call.body, false);
+    assert.equal(call.body.model, "claude-opus-5-6");
+    assert.equal(call.body.max_tokens, 4096);
+    assert.match(call.body.system, /cad_viewer_state/);
+    assert.deepEqual(
+      call.body.tools,
+      BYOK_TOOLS.map(({ name, description, parameters }) => ({ name, description, input_schema: parameters })),
+    );
+  }
+  assert.deepEqual(calls[0].body.messages, [{ role: "user", content: "What is open?" }]);
+  assert.deepEqual(calls[1].body.messages, [
+    { role: "user", content: "What is open?" },
+    { role: "assistant", content: [thinking, said, use] },
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_1",
+          content: [
+            { type: "text", text: '{"focused":true}' },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } },
+          ],
+        },
+      ],
+    },
+  ]);
+  assert.deepEqual(events.map((event) => event.type), ["text", "tool_start", "tool_end", "text"]);
+});
+
+test("Anthropic: parallel tool calls return in one user message, a failed one flagged", async () => {
+  const uses = ["toolu_1", "toolu_2"].map((id, i) => ({ type: "tool_use", id, name: i ? "cad_lint" : "cad_info", input: {} }));
+  const { calls, events } = await run("anthropic", [claude("tool_use", ...uses), claude("end_turn", { type: "text", text: "done" })], {
+    tool: (name) => {
+      if (name === "cad_lint") throw new Error("no drawing is open");
+      return { json: { unit: "mm" } };
+    },
+  });
+  assert.deepEqual(calls[1].body.messages.at(-1), {
+    role: "user",
+    content: [
+      { type: "tool_result", tool_use_id: "toolu_1", content: [{ type: "text", text: '{"unit":"mm"}' }] },
+      { type: "tool_result", tool_use_id: "toolu_2", content: [{ type: "text", text: '{"error":"no drawing is open"}' }], is_error: true },
+    ],
+  });
+  assert.deepEqual(events[3], { type: "tool_end", name: "cad_lint", summary: "error: no drawing is open" });
+});
+
+for (const stop of ["refusal", "max_tokens"]) {
+  test(`Anthropic: stop_reason ${stop} is an error event and runs no tool`, async () => {
+    const use = { type: "tool_use", id: "toolu_1", name: "cad_info", input: {} };
+    const { result, calls, events, toolCalls } = await run("anthropic", [claude(stop, { type: "text", text: "Partial" }, use)]);
+    assert.deepEqual(result, { text: "Partial", turns: 1 });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(toolCalls, []);
+    assert.deepEqual(events.map((event) => event.type), ["text", "error"]);
+    assert.match(events[1].message, new RegExp(stop));
+  });
+}
+
+test("Gemini: key header, clean declarations, functionResponse and the capture as inlineData", async () => {
+  const call = { functionCall: { name: "cad_focus", args: { camera_3d: { azimuth: 240 }, capture: true } }, thoughtSignature: "sig-1" };
+  const { result, calls, events, toolCalls } = await run(
+    "gemini",
+    [gemini({ text: "Looking." }, call), gemini({ text: "hidden", thought: true }, { text: "A bracket." })],
+    { tool: () => ({ json: { focused: true }, pngBase64: PNG }), model: "models/gemini 3" },
+  );
+
+  assert.deepEqual(result, { text: "A bracket.", turns: 2 });
+  assert.deepEqual(toolCalls, [{ name: "cad_focus", args: call.functionCall.args }]);
+  for (const request of calls) {
+    assert.equal(request.url, "https://generativelanguage.googleapis.com/v1beta/models/models%2Fgemini%203:generateContent");
+    assert.deepEqual(request.headers, { "Content-Type": "application/json", "x-goog-api-key": "sk-test" });
+    assert.doesNotMatch(JSON.stringify(request.body), /additionalProperties/);
+    assert.match(request.body.systemInstruction.parts[0].text, /cad_viewer_state/);
+    const declarations = request.body.tools[0].functionDeclarations;
+    assert.equal(request.body.tools.length, 1);
+    assert.deepEqual(
+      declarations,
+      BYOK_TOOLS.map(({ name, description, parameters }) =>
+        name === "cad_viewer_state" ? { name, description } : { name, description, parameters },
+      ),
+    );
+  }
+  assert.deepEqual(calls[0].body.contents, [{ role: "user", parts: [{ text: "What is open?" }] }]);
+  assert.deepEqual(calls[1].body.contents.slice(1), [
+    { role: "model", parts: [{ text: "Looking." }, call] },
+    {
+      role: "user",
+      parts: [
+        { functionResponse: { name: "cad_focus", response: { focused: true } } },
+        { inlineData: { mimeType: "image/png", data: PNG } },
+      ],
+    },
+  ]);
+  assert.deepEqual(events.map((event) => event.type), ["text", "tool_start", "tool_end", "text"]);
+});
+
+test("Gemini: assistant history is the model role, ids echo back, a list result goes under result", async () => {
+  const { calls } = await run(
+    "gemini",
+    [gemini({ functionCall: { id: "fc_1", name: "cad_lint", args: {} } }, { functionCall: { name: "cad_info" } }), gemini({ text: "ok" })],
+    { tool: (name) => ({ json: name === "cad_lint" ? [{ rule: "layer0" }] : { unit: "mm" } }), messages: [...ASK, { role: "assistant", text: "A." }, { role: "user", text: "B?" }] },
+  );
+  assert.equal(calls[0].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent");
+  assert.deepEqual(calls[0].body.contents.map((content) => content.role), ["user", "model", "user"]);
+  assert.deepEqual(calls[1].body.contents.at(-1).parts, [
+    { functionResponse: { id: "fc_1", name: "cad_lint", response: { result: [{ rule: "layer0" }] } } },
+    { functionResponse: { name: "cad_info", response: { unit: "mm" } } },
+  ]);
+});
+
+test("Gemini: an answer without parts is an error event naming the reason", async () => {
+  const { result, events } = await run("gemini", [{ body: { promptFeedback: { blockReason: "SAFETY" } } }]);
+  assert.deepEqual(result, { text: "", turns: 1 });
+  assert.deepEqual(events, [{ type: "error", message: "Gemini returned no answer (SAFETY)" }]);
+});
+
+test("a tool result over 24,000 characters goes to the model as a truncated preview", async () => {
+  const big = { text: "x".repeat(30_000) };
+  const raw = JSON.stringify(big);
+  const edge = { text: "y".repeat(24_000 - 11) };
+  assert.equal(JSON.stringify(edge).length, 24_000);
+  const { calls, events } = await run(
+    "openai",
+    [openaiCalls(["a", "cad_info", {}], ["b", "cad_takeoff", {}]), openaiText("ok")],
+    { tool: (name) => ({ json: name === "cad_info" ? big : edge }) },
+  );
+  const [cut, whole] = calls[1].body.messages.filter((message) => message.role === "tool").map((message) => message.content);
+  assert.equal(cut, JSON.stringify({ truncated: true, preview: raw.slice(0, 23_800) }));
+  assert.ok(cut.length <= 24_000, String(cut.length));
+  assert.equal(whole, JSON.stringify(edge));
+  assert.equal(events[1].summary, `${raw.length} chars (truncated)`);
+  assert.equal(events[3].summary, "24000 chars");
+});
+
+test("a preview that grows when escaped is shortened until the result fits 24,000 characters", async () => {
+  const layers = Array.from({ length: 900 }, (_, i) => ({ layer: `A-WALL-${i}`, type: "LWPOLYLINE", note: "벽체 \\ 😀" }));
+  const raw = JSON.stringify({ layers });
+  assert.ok(JSON.stringify({ truncated: true, preview: raw.slice(0, 23_800) }).length > 27_000);
+  const { calls } = await run("openai", [openaiCalls(["a", "cad_info", {}]), openaiText("ok")], { tool: () => ({ json: { layers } }) });
+  const text = calls[1].body.messages.at(-1).content;
+  const { truncated, preview } = JSON.parse(text);
+  assert.ok(text.length <= 24_000 && text.length > 20_000, String(text.length));
+  assert.equal(truncated, true);
+  assert.ok(raw.startsWith(preview));
+});
+
+test("the same truncated preview reaches Anthropic and Gemini", async () => {
+  const big = { rows: Array.from({ length: 4000 }, (_, i) => i * 1000) };
+  const preview = JSON.stringify(big).slice(0, 23_800);
+  const tool = () => ({ json: big });
+  const a = await run("anthropic", [claude("tool_use", { type: "tool_use", id: "t", name: "cad_info", input: {} }), claude("end_turn", { type: "text", text: "ok" })], { tool });
+  assert.deepEqual(JSON.parse(a.calls[1].body.messages.at(-1).content[0].content[0].text), { truncated: true, preview });
+  const g = await run("gemini", [gemini({ functionCall: { name: "cad_info", args: {} } }), gemini({ text: "ok" })], { tool });
+  assert.deepEqual(g.calls[1].body.contents.at(-1).parts[0].functionResponse.response, { truncated: true, preview });
+});
+
+test("aborting during a tool stops the run with the signal's reason and no further request", async () => {
+  const controller = new AbortController();
+  const { fetchImpl, calls } = fakeFetch([openaiCalls(["a", "cad_info", {}], ["b", "cad_lint", {}]), openaiText("never")]);
+  const events = [];
+  const ran = [];
+  await assert.rejects(
+    runByokAgent({
+      provider: "openai",
+      apiKey: "sk-test",
+      messages: ASK,
+      fetchImpl,
+      signal: controller.signal,
+      onEvent: (event) => events.push(event),
+      executeTool: async (name) => {
+        ran.push(name);
+        controller.abort();
+        throw new Error("viewer closed");
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.equal(calls.length, 1);
+  assert.deepEqual(ran, ["cad_info"]);
+  assert.deepEqual(events, [{ type: "tool_start", name: "cad_info", args: {} }]);
+});
+
+test("aborting during a request rejects with the abort, and an aborted signal sends nothing", async () => {
+  const controller = new AbortController();
+  const events = [];
+  let seen;
+  const pending = runByokAgent({
+    provider: "anthropic",
+    apiKey: "sk-test",
+    messages: ASK,
+    executeTool: async () => ({ json: {} }),
+    signal: controller.signal,
+    onEvent: (event) => events.push(event),
+    fetchImpl: (url, init) =>
+      new Promise((resolve, reject) => {
+        seen = init.signal;
+        init.signal.addEventListener("abort", () => reject(init.signal.reason));
+      }),
+  });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(seen, controller.signal);
+  assert.deepEqual(events, []);
+
+  const { fetchImpl, calls } = fakeFetch([]);
+  await assert.rejects(
+    runByokAgent({ provider: "gemini", apiKey: "k", messages: ASK, executeTool: async () => ({ json: {} }), fetchImpl, signal: controller.signal }),
+    { name: "AbortError" },
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("HTTP 401 rejects with the provider's message after an error event", async () => {
+  const bodies = {
+    openai: { error: { message: "Incorrect API key provided: sk-test.", type: "invalid_request_error", code: "invalid_api_key" } },
+    anthropic: { type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } },
+    gemini: { error: { code: 401, message: "API key not valid. Please pass a valid API key.", status: "UNAUTHENTICATED" } },
+  };
+  for (const [provider, body] of Object.entries(bodies)) {
+    const { fetchImpl, calls } = fakeFetch([{ status: 401, body }]);
+    const events = [];
+    await assert.rejects(
+      runByokAgent({ provider, apiKey: "sk-test", messages: ASK, executeTool: assert.fail, fetchImpl, onEvent: (event) => events.push(event) }),
+      { name: "Error", message: body.error.message },
+    );
+    assert.equal(calls.length, 1);
+    assert.deepEqual(events, [{ type: "error", message: body.error.message }]);
+  }
+});
+
+test("an error status without a JSON message reads HTTP <status>, and a network failure keeps its message", async () => {
+  for (const [reply, message] of [
+    [{ status: 502, body: "<html>Bad Gateway</html>" }, "HTTP 502"],
+    [{ status: 429, body: { error: "slow down" } }, "HTTP 429"],
+    [() => { throw new TypeError("Failed to fetch"); }, "Failed to fetch"],
+  ]) {
+    const events = [];
+    await assert.rejects(
+      runByokAgent({ provider: "openai", apiKey: "k", messages: ASK, executeTool: assert.fail, fetchImpl: fakeFetch([reply]).fetchImpl, onEvent: (event) => events.push(event) }),
+      { message },
+    );
+    assert.deepEqual(events, [{ type: "error", message }]);
+  }
+});
+
+test("maxTurns ends a model that keeps calling tools, and onEvent is optional", async () => {
+  const again = () => openaiCalls(["a", "cad_viewer_state", {}]);
+  const { result, calls, events } = await run("openai", [again(), again(), again()], { maxTurns: 3 });
+  assert.deepEqual(result, { text: "", turns: 3 });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(events.at(-1), { type: "error", message: "stopped after 3 turns without a final answer" });
+
+  const quiet = await run("openai", [again(), openaiText("ok")], { onEvent: undefined });
+  assert.deepEqual(quiet.result, { text: "ok", turns: 2 });
+});
+
+test("keys are kept per provider in the storage given, trimmed, and an empty key forgets", () => {
+  const storage = fakeStorage();
+  assert.equal(loadByokKey("openai", storage), "");
+  saveByokKey("openai", "  sk-openai \n", storage);
+  saveByokKey("anthropic", "sk-ant", storage);
+  assert.deepEqual([...storage.items], [["cad.byok.key.openai", "sk-openai"], ["cad.byok.key.anthropic", "sk-ant"]]);
+  assert.equal(loadByokKey("openai", storage), "sk-openai");
+  assert.equal(loadByokKey("anthropic", storage), "sk-ant");
+  assert.equal(loadByokKey("gemini", storage), "");
+
+  saveByokKey("openai", "", storage);
+  assert.equal(loadByokKey("openai", storage), "");
+  saveByokKey("anthropic", "   ", storage);
+  assert.deepEqual([...storage.items], []);
+  assert.deepEqual(storage.log.slice(-2), ["get cad.byok.key.openai", "remove cad.byok.key.anthropic"]);
+});
+
+test("the default storage is sessionStorage, and localStorage is never read", (t) => {
+  const saved = ["sessionStorage", "localStorage"].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  t.after(() => {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  const session = fakeStorage();
+  let localReads = 0;
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, get: () => session });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, get: () => ((localReads += 1), fakeStorage()) });
+
+  saveByokKey("gemini", "AIza-test");
+  assert.equal(loadByokKey("gemini"), "AIza-test");
+  assert.deepEqual([...session.items], [["cad.byok.key.gemini", "AIza-test"]]);
+  saveByokKey("gemini", "");
+  assert.equal(loadByokKey("gemini"), "");
+  assert.equal(localReads, 0);
+});
+
+test("storage that is missing or throws reads as no key and saves nothing", (t) => {
+  const refuse = () => {
+    throw new DOMException("The operation is insecure.", "SecurityError");
+  };
+  const throwing = { getItem: refuse, setItem: refuse, removeItem: refuse };
+  assert.equal(loadByokKey("openai", throwing), "");
+  assert.doesNotThrow(() => saveByokKey("openai", "sk", throwing));
+  assert.doesNotThrow(() => saveByokKey("openai", "", throwing));
+  assert.equal(loadByokKey("openai", null), "");
+  assert.doesNotThrow(() => saveByokKey("openai", "sk", null));
+
+  // A browser with site data blocked throws from the sessionStorage getter itself.
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, "sessionStorage", descriptor);
+    else delete globalThis.sessionStorage;
+  });
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, get: refuse });
+  assert.equal(loadByokKey("openai"), "");
+  assert.doesNotThrow(() => saveByokKey("openai", "sk"));
+});
