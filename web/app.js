@@ -1534,12 +1534,12 @@ async function loadSample(id) {
   if (loadingSample) return;
   loadingSample = true;
   try {
-    const fetched = async (name) => {
-      const res = await fetch(`./samples/${name}`).catch(() => null);
+    const fetched = async (name, init) => {
+      const res = await fetch(`./samples/${name}`, init).catch(() => null);
       if (!res?.ok) throw new Error(t("sampleFetchError", { name }));
       return res;
     };
-    const { files, folder, markup } = (await (await fetched("manifest.json")).json())[id];
+    const { files, folder, markup } = (await (await fetched("manifest.json", { cache: "no-cache" })).json())[id];
     // A comparison is of the first drawing against the second, whatever their names.
     const items = await Promise.all(files.map(async (name, i) => {
       const path = name.split("/").at(-1);
