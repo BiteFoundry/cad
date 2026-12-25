@@ -101,6 +101,17 @@ impl WasmEngine {
         text(self.ws.info_json(tab.as_deref()))
     }
 
+    /// `GET /api/table`.
+    pub fn table_json(
+        &self,
+        tab: Option<String>,
+        table: usize,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Js<String> {
+        text(self.ws.table_json(tab.as_deref(), table, offset, limit))
+    }
+
     /// `GET /api/viewport`: the `CADV` bytes of `view`, which is
     /// `[min_x, min_y, max_x, max_y]`.
     #[allow(clippy::too_many_arguments)]

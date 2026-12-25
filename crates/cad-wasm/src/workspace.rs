@@ -20,9 +20,9 @@ use cad::model::{FileError, Unit};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
-    ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
-    export_tab_bytes, folder_upload_name, is_cad_name, pick_entity, resolve_layout, sanitize_name,
-    viewport_cadv,
+    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, build_tab_core,
+    dedup_folder_name, export_tab_bytes, folder_upload_name, is_cad_name, pick_entity,
+    resolve_layout, sanitize_name, table_page_json, viewport_cadv,
 };
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -405,6 +405,19 @@ impl MemWorkspace {
     /// `GET /api/info`.
     pub fn info_json(&self, tab: Option<&str>) -> MemResult<Value> {
         Ok(self.tab(tab)?.core.info.clone())
+    }
+
+    /// `GET /api/table`: the rows of one table of a tab, paged as `cad_tables` pages them.
+    pub fn table_json(
+        &self,
+        tab: Option<&str>,
+        table: usize,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> MemResult<Value> {
+        let tables = &self.tab(tab)?.core.tables;
+        let limit = limit.unwrap_or(TABLE_PAGE_ROWS);
+        table_page_json(tables, table, offset.unwrap_or(0), limit).map_err(bad_request)
     }
 
     /// `GET /api/viewport`: the `CADV` payload of `view`.

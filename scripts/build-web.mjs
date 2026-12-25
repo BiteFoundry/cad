@@ -14,7 +14,7 @@ import { OCCT_VENDOR_DIR, OCCT_VERSION, stageOcctVendor } from "./patch-occt-csp
 /** Must match the `wasm-bindgen` of crates/cad-wasm/Cargo.toml, whose glue the CLI writes. */
 const WASM_BINDGEN = "0.2.131";
 const CAD_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; "
-  + "img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; "
+  + "img-src 'self' blob: data:; connect-src 'self' https://api.openai.com https://api.anthropic.com https://generativelanguage.googleapis.com; worker-src 'self'; frame-ancestors 'none'; "
   + "base-uri 'self'; form-action 'self'";
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -23,7 +23,7 @@ const TYPES = {
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt", "fonts/public-sans-latin.woff2", "fonts/public-sans-latin-ext.woff2"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "agent-byok.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt", "fonts/public-sans-latin.woff2", "fonts/public-sans-latin-ext.woff2"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-multi-sheet.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),

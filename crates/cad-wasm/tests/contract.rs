@@ -1,13 +1,13 @@
 //! The in-memory workspace answers as the HTTP API of `cad serve` does: tabs, same-named
 //! revisions, a folder sent file by file, viewport and pick, attributes and search, markup ETags,
-//! field photos, a registered font, and the twelve exports.
+//! field photos, a registered font, the twelve exports, and the rows of a table.
 
 use std::fmt::Debug;
 use std::fs;
 use std::io::Cursor;
 
 use cad::spatial::Aabb;
-use cad_wasm::{MemError, MemWorkspace, export_file_type};
+use cad_wasm::{MemError, MemWorkspace, WasmEngine, export_file_type};
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
 use serde_json::json;
 
@@ -996,4 +996,58 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
         assert_eq!(failed.status, 500);
         assert!(failed.message.contains("C-01"), "{failed:?}");
     }
+}
+
+#[test]
+fn the_rows_of_a_table_are_paged_as_cad_tables_pages_them() {
+    let schedules = fixture(SCHEDULES);
+    let mut ws = MemWorkspace::default();
+    let tab = open(&mut ws, "demo-schedule-table.dxf", &schedules);
+    // Rows 1 and 2 of the five, with the merges that reach them in the rows of the whole table.
+    let page = ws.table_json(Some(&tab), 0, Some(1), Some(2)).unwrap();
+    let rebar = json!({
+        "index": 0, "layout": "Model", "source": "grid", "bbox": [0.0, 54.0, 180.0, 110.0],
+        "rows": 5, "cols": 5, "offset": 1, "has_more": true,
+        "merges": [[2, 0, 4, 0], [2, 4, 4, 4]], "grid": page["grid"],
+    });
+    assert_eq!(page, rebar);
+    let grid = page["grid"].as_array().unwrap();
+    assert_eq!(grid.len(), 2);
+    assert_eq!(grid[0], json!(["구분", "부호", "규격", "간격", "비고"]));
+    assert_eq!(grid[1][0], "기초");
+
+    // Without a tab it is the first one, and without offset and limit its first 50 rows.
+    let whole = ws.table_json(None, 0, None, None).unwrap();
+    assert_eq!(whole["grid"].as_array().unwrap().len(), 5);
+    assert_eq!(whole["grid"][3], json!(["", "F2", "D19", "@250", ""]));
+    assert_eq!(whole["merges"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        (&whole["offset"], &whole["has_more"]),
+        (&json!(0), &json!(false))
+    );
+    let last = ws.table_json(Some(&tab), 0, Some(4), Some(0)).unwrap();
+    assert_eq!(last["grid"].as_array().unwrap().len(), 1);
+    assert_eq!(last["has_more"], false);
+    let past = ws.table_json(Some(&tab), 0, Some(9), None).unwrap();
+    assert_eq!(
+        (&past["grid"], &past["has_more"]),
+        (&json!([]), &json!(false))
+    );
+    assert_eq!(
+        ws.table_json(Some(&tab), 1, None, None).unwrap()["index"],
+        1
+    );
+
+    let no_table = ws.table_json(Some(&tab), 2, None, None).unwrap_err();
+    assert_eq!(no_table.status, 400);
+    assert!(no_table.message.contains("of the 2 tables"), "{no_table:?}");
+    assert_eq!(status(ws.table_json(Some("t9"), 0, None, None)), 404);
+
+    // The engine of the page gives the same answer as text.
+    let mut engine = WasmEngine::new();
+    engine
+        .open_file("demo-schedule-table.dxf", &schedules)
+        .unwrap();
+    let text = engine.table_json(Some(tab), 0, Some(1), Some(2)).unwrap();
+    assert_eq!(text, page.to_string());
 }

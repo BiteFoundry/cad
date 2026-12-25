@@ -3,10 +3,10 @@
 //! browser upload, with `CADV` binary viewport streaming, `/api/pick`, folder-wide attributes and
 //! text search, an ETag-protected markup sidecar API, multipart photo upload, exports, the embedded
 //! Canvas 2D + SVG SPA, `/mcp` (read-only unless `--mcp-allow-write`), and the feed of its tool
-//! calls that lets the page follow an agent.
+//! calls that lets the page follow an agent and hand it the 3D frames it asks for.
 //!
 //! Implemented by Wave 3B Worker 8 (`M3-Serve-Web`); the tabbed workspace is v0.3, the agent
-//! feed v0.9.
+//! feed v0.9, and the viewer state and 3D capture v0.11.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -14,7 +14,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::body::Bytes;
@@ -24,13 +24,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
+use bitefoundry_mcp::{BoxFuture, McpError, McpResult};
 use bitefoundry_runtime::{PathScope, hex_encode};
 use bitefoundry_serve::{ApiError, HardenedServeConfig, ServeOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::attrs::{
@@ -43,14 +44,14 @@ use crate::markup::{
     MarkupFile, OwnershipError, SaveCondition, SaveError, load_markup, photos_dir_for,
     resolve_photo_path, save_markup, store_field_photo,
 };
-use crate::mcp::{self, AgentAction};
+use crate::mcp::{self, AgentAction, Camera3d, LiveViewerBridge};
 use crate::model::Unit;
 use crate::report::{ReportLang, ReportOptions};
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
-    ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
-    export_tab_bytes, file_name, folder_upload_name, is_cad_name, pick_entity, resolve_layout,
-    sanitize_name, viewport_cadv,
+    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, build_tab_core,
+    dedup_folder_name, export_tab_bytes, file_name, folder_upload_name, is_cad_name, pick_entity,
+    resolve_layout, sanitize_name, table_page_json, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -79,6 +80,13 @@ const OVERSCAN: f64 = 1.3;
 const AGENT_FEED_CAP: usize = 64;
 /// How long `/api/agent-events?since=` waits for a tool call before it answers with none.
 const AGENT_POLL: Duration = Duration::from_secs(25);
+/// How long after its last poll a page still counts as watching: it asks again right away.
+const VIEWER_GRACE: Duration = Duration::from_secs(3);
+/// How long `cad_focus` waits for the page to send the 3D frame it asked for.
+const CAPTURE_WAIT: Duration = Duration::from_secs(10);
+/// A 1024 x 640 frame is far below this.
+const CAPTURE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, Clone)]
 pub struct ServeArgs {
@@ -167,14 +175,12 @@ impl Server {
             .to_string();
 
         let ws = Arc::new(Workspace::load(&args)?);
-        let watched = ws.clone();
-        let observer: mcp::AgentObserver = Arc::new(move |action| watched.observe(action));
         let mcp = bitefoundry_serve::mcp_router(
             bitefoundry_serve::default_http_mcp_config("cad", env!("CARGO_PKG_VERSION"))
                 .with_read_only(!args.mcp_allow_write),
-            Arc::new(mcp::CadMcpHandler::with_observer(
+            Arc::new(mcp::CadMcpHandler::with_live_bridge(
                 args.root.clone(),
-                observer,
+                ws.clone(),
             )?),
         );
         let api = api_routes().with_state(ws.clone()).merge(mcp);
@@ -263,6 +269,7 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
 fn api_routes() -> Router<Arc<Workspace>> {
     let photo_limit = DefaultBodyLimit::max(PHOTO_BODY_LIMIT);
     let open_limit = DefaultBodyLimit::max(OPEN_BODY_LIMIT);
+    let capture_limit = DefaultBodyLimit::max(CAPTURE_BODY_LIMIT);
     Router::new()
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .route("/api/workspace", get(get_workspace))
@@ -272,6 +279,7 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/tabs/{id}/unit", post(post_unit))
         .route("/api/folder/open", post(post_folder_open))
         .route("/api/info", get(get_info))
+        .route("/api/table", get(get_table))
         .route("/api/viewport", get(get_viewport))
         .route("/api/pick", get(get_pick))
         .route("/api/attrs", get(get_attrs))
@@ -284,6 +292,11 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/agent-events", get(get_agent_events))
         .route("/api/agent-info", get(get_agent_info))
         .route("/api/agent-open", post(post_agent_open))
+        .route("/api/agent-state", post(post_agent_state))
+        .route(
+            "/api/agent-capture/{seq}",
+            post(post_agent_capture).layer(capture_limit),
+        )
 }
 
 // ── Workspace ───────────────────────────────────────────────────────────────
@@ -296,6 +309,9 @@ struct Workspace {
     scope: PathScope,
     mcp_allow_write: bool,
     agent_feed: AgentFeed,
+    /// `{ active_tab, tabs }` as a page last sent it to `/api/agent-state`: the 3D tabs are open
+    /// in the browser alone.
+    viewer_state: RwLock<Option<Value>>,
     session_tmp: SessionTempDir,
     state: RwLock<WorkspaceState>,
 }
@@ -402,30 +418,27 @@ impl Workspace {
             scope: PathScope::new(&args.root, true)?,
             mcp_allow_write: args.mcp_allow_write,
             agent_feed: AgentFeed::default(),
+            viewer_state: RwLock::default(),
             session_tmp: SessionTempDir::default(),
             state: RwLock::new(state),
         })
     }
 
-    /// Tell the watching pages of a tool call on `/mcp`. This runs on the tool's thread and reads
-    /// no drawing: a file that no tab shows is opened when a page asks `/api/agent-open`.
-    fn observe(&self, action: AgentAction) {
-        let file = action.file.as_deref();
+    /// A tool call on `/mcp` as the watching pages are told of it. This reads no drawing: a file
+    /// that no tab shows is opened when a page asks `/api/agent-open`.
+    fn event(&self, mut action: AgentAction) -> AgentEvent {
+        let file = action.file.take();
+        let file = file.as_deref();
         let tab_id = file.and_then(|file| Some(self.read().shown(file)?.id.clone()));
         let below_root = |file: &Path| {
             let relative = file.strip_prefix(self.scope.root()?).ok()?;
             Some(relative.display().to_string().replace(MAIN_SEPARATOR, "/"))
         };
-        self.agent_feed.push(AgentEvent {
-            seq: 0,
-            tool: action.tool,
+        AgentEvent {
             tab_id,
             file: file.and_then(below_root),
-            layout: action.layout,
-            bbox: action.bbox,
-            reload_markup: action.reload_markup,
-            summary: action.summary,
-        });
+            ..AgentEvent::unshown(action)
+        }
     }
 
     // Hold either guard only for a few field reads or one state change: never across an `.await`,
@@ -519,6 +532,24 @@ impl Workspace {
     }
 }
 
+impl LiveViewerBridge for Workspace {
+    fn on_action(&self, action: AgentAction) {
+        self.agent_feed.push(self.event(action));
+    }
+
+    fn viewer_state(&self) -> Value {
+        let told = self.viewer_state.read();
+        let told = told.unwrap_or_else(PoisonError::into_inner).clone();
+        let mut state = told.unwrap_or_else(|| json!({ "active_tab": null, "tabs": [] }));
+        state["connected"] = json!(self.agent_feed.is_connected());
+        state
+    }
+
+    fn capture_3d(&self, action: AgentAction) -> BoxFuture<'_, McpResult<Vec<u8>>> {
+        Box::pin(self.agent_feed.capture(action))
+    }
+}
+
 impl WorkspaceState {
     /// Give `tab` the next id and put it at `index`.
     fn insert(&mut self, index: usize, mut tab: TabEntry) -> String {
@@ -558,20 +589,95 @@ struct AgentEvent {
     bbox: Option<Aabb>,
     reload_markup: bool,
     summary: String,
+    // What v0.11 added is left out when unset, so a v0.9 event reads as it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera_3d: Option<Camera3d>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_file: Option<String>,
+    /// The page is to send the frame of `camera_3d` to `/api/agent-capture/<seq>`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    capture: bool,
 }
 
+impl AgentEvent {
+    /// The event of an `action` about no drawing of the server, as a 3D camera is.
+    fn unshown(action: AgentAction) -> Self {
+        Self {
+            seq: 0,
+            tool: action.tool,
+            tab_id: None,
+            file: None,
+            layout: action.layout,
+            bbox: action.bbox,
+            reload_markup: action.reload_markup,
+            summary: action.summary,
+            rotation: action.rotation,
+            camera_3d: action.camera_3d,
+            model_file: action.model_file,
+            capture: action.capture,
+        }
+    }
+}
+
+/// All of it is behind the one lock of [`AgentFeed`], so nothing here is locked in an order.
 #[derive(Default)]
 struct FeedState {
     /// The `seq` of the newest event, 0 before the first.
     last_seq: u64,
     closed: bool,
     events: VecDeque<AgentEvent>,
+    /// The long polls of `/api/agent-events` that are waiting now.
+    in_flight: usize,
+    /// When a long poll last began or ended.
+    last_poll: Option<Instant>,
+    /// Where the frame of each capture event goes, by its `seq`, until a page sends it.
+    pending_captures: HashMap<u64, oneshot::Sender<Vec<u8>>>,
 }
 
 impl FeedState {
     fn reply(&self, since: u64) -> Value {
         let events: Vec<&AgentEvent> = self.events.iter().filter(|e| e.seq > since).collect();
         json!({ "seq": self.last_seq, "events": events })
+    }
+
+    /// A page is waiting on a long poll, or was a moment ago and is about to ask again.
+    fn is_connected(&self) -> bool {
+        self.in_flight > 0 || self.last_poll.is_some_and(|at| at.elapsed() < VIEWER_GRACE)
+    }
+
+    /// Keep `event` under the next `seq`, which is returned.
+    fn push(&mut self, mut event: AgentEvent) -> u64 {
+        // Numbered under the lock, so that calls ending together stay in the order of their numbers.
+        self.last_seq += 1;
+        event.seq = self.last_seq;
+        if self.events.len() == AGENT_FEED_CAP {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+        self.last_seq
+    }
+}
+
+/// One long poll of `/api/agent-events`, counted in [`FeedState`] from `new` until it is dropped:
+/// when the poll answers, or when the page goes away and its request is dropped unanswered.
+struct Polling<'a>(&'a AgentFeed);
+
+impl<'a> Polling<'a> {
+    fn new(feed: &'a AgentFeed) -> Self {
+        let mut state = feed.state();
+        state.in_flight += 1;
+        state.last_poll = Some(Instant::now());
+        Self(feed)
+    }
+}
+
+impl Drop for Polling<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.in_flight -= 1;
+        state.last_poll = Some(Instant::now());
     }
 }
 
@@ -587,17 +693,45 @@ impl AgentFeed {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn push(&self, mut event: AgentEvent) {
-        let mut state = self.state();
-        // Numbered under the lock, so that calls ending together stay in the order of their numbers.
-        state.last_seq += 1;
-        event.seq = state.last_seq;
-        if state.events.len() == AGENT_FEED_CAP {
-            state.events.pop_front();
-        }
-        state.events.push_back(event);
-        drop(state);
+    fn push(&self, event: AgentEvent) {
+        self.state().push(event);
         self.notify.notify_waiters();
+    }
+
+    /// Whether a page is watching the feed.
+    pub fn is_connected(&self) -> bool {
+        self.state().is_connected()
+    }
+
+    /// Tell the watching pages of the 3D camera of `action` and wait for the PNG that one of them
+    /// sends back. Fails at once when no page watches, and when none answers within
+    /// `CAPTURE_WAIT` or before [`AgentFeed::close`].
+    pub async fn capture(&self, action: AgentAction) -> McpResult<Vec<u8>> {
+        let (sender, frame) = oneshot::channel();
+        let seq = {
+            let mut state = self.state();
+            if state.closed || !state.is_connected() {
+                let message = "no browser viewer is currently connected to cad serve";
+                return Err(McpError::coded("no_viewer", message));
+            }
+            let seq = state.push(AgentEvent::unshown(action));
+            state.pending_captures.insert(seq, sender);
+            seq
+        };
+        self.notify.notify_waiters();
+        if let Ok(Ok(png)) = tokio::time::timeout(CAPTURE_WAIT, frame).await {
+            return Ok(png);
+        }
+        self.state().pending_captures.remove(&seq);
+        let message =
+            "browser viewer did not return a 3D frame within 10s (confirm a 3D tab is open)";
+        Err(McpError::coded("capture_timeout", message))
+    }
+
+    /// Hand `png` to the capture that waits for the event `seq`. `false` when none does.
+    pub fn resolve_capture(&self, seq: u64, png: Vec<u8>) -> bool {
+        let waiting = self.state().pending_captures.remove(&seq);
+        waiting.is_some_and(|sender| sender.send(png).is_ok())
     }
 
     /// `{ seq, events }` with the kept events after `since`: at once when there are some or the
@@ -605,6 +739,7 @@ impl AgentFeed {
     pub async fn wait_since(&self, since: u64, wait: Duration) -> Value {
         // Made before the state is read, so a push or a close in between still wakes this call.
         let notified = self.notify.notified();
+        let _polling = Polling::new(self);
         {
             let state = self.state();
             if state.closed || state.last_seq > since {
@@ -615,9 +750,13 @@ impl AgentFeed {
         self.state().reply(since)
     }
 
-    /// Answer every waiting and later [`AgentFeed::wait_since`] at once: the server is stopping.
+    /// Answer every waiting and later [`AgentFeed::wait_since`] at once, and fail every capture
+    /// that waits for its frame: the server is stopping.
     pub fn close(&self) {
-        self.state().closed = true;
+        let mut state = self.state();
+        state.closed = true;
+        state.pending_captures.clear();
+        drop(state);
         self.notify.notify_waiters();
     }
 }
@@ -978,6 +1117,43 @@ async fn get_agent_info(State(ws): State<Arc<Workspace>>) -> Json<Value> {
     Json(json!({ "read_only": !ws.mcp_allow_write }))
 }
 
+/// What a page has open, which `cad_viewer_state` answers with.
+#[derive(Debug, Deserialize)]
+struct ViewerState {
+    active_tab: Option<String>,
+    #[serde(default)]
+    tabs: Vec<Value>,
+}
+
+async fn post_agent_state(
+    State(ws): State<Arc<Workspace>>,
+    Json(ViewerState { active_tab, tabs }): Json<ViewerState>,
+) -> StatusCode {
+    let told = json!({ "active_tab": active_tab, "tabs": tabs });
+    let state = ws.viewer_state.write();
+    *state.unwrap_or_else(PoisonError::into_inner) = Some(told);
+    StatusCode::NO_CONTENT
+}
+
+/// The PNG of the 3D frame that the capture event `seq` asked a page for.
+async fn post_agent_capture(
+    State(ws): State<Arc<Workspace>>,
+    UrlPath(seq): UrlPath<u64>,
+    headers: HeaderMap,
+    png: Bytes,
+) -> Api<StatusCode> {
+    let is_png = headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|sent| sent == "image/png");
+    if !is_png || !png.starts_with(PNG_MAGIC) {
+        return Err(ApiError::bad_request("a capture is sent as an image/png"));
+    }
+    if !ws.agent_feed.resolve_capture(seq, png.to_vec()) {
+        return Err(ApiError::not_found(format!("no capture {seq} is waiting")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Open the drawing `file` below `--root` as a tab, or name the tab that already shows it. The
 /// page asks this for a drawing an agent looked at; a tool call on `/mcp` opens nothing.
 async fn post_agent_open(
@@ -1027,6 +1203,28 @@ async fn get_info(
     Query(TabParam { tab }): Query<TabParam>,
 ) -> Api<Json<Value>> {
     Ok(Json(ws.tab(tab.as_deref())?.core.info.clone()))
+}
+
+#[derive(Debug, Deserialize)]
+struct TableParams {
+    table: usize,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+/// The rows of one table of a tab, paged as `cad_tables` pages them.
+async fn get_table(
+    State(ws): State<Arc<Workspace>>,
+    Query(TabParam { tab }): Query<TabParam>,
+    Query(page): Query<TableParams>,
+) -> Api<Json<Value>> {
+    let tab = ws.tab(tab.as_deref())?;
+    let (offset, limit) = (
+        page.offset.unwrap_or(0),
+        page.limit.unwrap_or(TABLE_PAGE_ROWS),
+    );
+    let page = table_page_json(&tab.core.tables, page.table, offset, limit);
+    page.map(Json).map_err(ApiError::bad_request)
 }
 
 async fn get_viewport(

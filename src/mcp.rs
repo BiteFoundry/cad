@@ -1,9 +1,10 @@
 //! JSON-RPC 2.0 MCP server (`cad mcp` stdio + `cad serve` `/mcp`, read-only unless
 //! `--mcp-allow-write`) built on `bitefoundry-mcp v0.15.6` with `PathScope` boundary checks,
 //! pagination, and `ToolCallResponse::with_image("image/png", png_base64)`. `cad serve` also
-//! hears of every call that succeeds, as an [`AgentAction`].
+//! hears of every call that succeeds, as an [`AgentAction`], through its [`LiveViewerBridge`].
 //!
-//! Implemented by Wave 3B Worker 9 (`M5-Mcp`); the observer and `cad_focus` are v0.9.
+//! Implemented by Wave 3B Worker 9 (`M5-Mcp`); the observer and `cad_focus` are v0.9, and the
+//! bridge, `cad_viewer_state`, and the 3D camera of `cad_focus` v0.11.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -20,8 +21,8 @@ use bitefoundry_mcp::{
     ToolCallResponse,
 };
 use bitefoundry_runtime::{PathScope, write_atomic_no_follow};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::batch::collect_cad_files_in_scope;
@@ -33,7 +34,7 @@ use crate::load::load_drawing;
 use crate::markup::{
     Defect, DefectGeometry, append_defect, load_markup, lock_path_for, sidecar_path_for,
 };
-use crate::model::{Drawing, EntityKind, TableMerge, Unit};
+use crate::model::{Drawing, EntityKind, Unit};
 use crate::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use crate::render::{
     PngOptions, RenderTheme, render_diff_png, render_drawing_png, write_drawing_svg,
@@ -46,13 +47,11 @@ use crate::tables::{ExtractedTable, extract_tables, write_tables_xlsx};
 use crate::takeoff::{
     TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
 };
+use crate::workspace::table_page_json;
 
 const DEFAULT_LIMIT: usize = 50;
 /// Rows per detail list of `cad_diff`, largest changes first, so the lists fit one response together.
 const DIFF_ROWS: usize = 20;
-/// Characters of `grid` in one `cad_tables` answer, which leaves room below the response cap for
-/// the rest of it.
-const GRID_CHARS: usize = 24_000;
 const LEAF_TYPES: [&str; 9] = [
     "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
 ];
@@ -69,15 +68,101 @@ pub struct AgentAction {
     /// The markup sidecar of `file` changed.
     pub reload_markup: bool,
     pub summary: String,
+    /// How far `cad_focus` turns the 2D view clockwise, in degrees from 0 up to 360.
+    pub rotation: Option<f64>,
+    /// Where `cad_focus` puts the camera of a 3D model.
+    pub camera_3d: Option<Camera3d>,
+    /// The file name of the 3D tab `camera_3d` is for. Such a tab is open in the browser alone.
+    pub model_file: Option<String>,
+    /// `cad_focus` asks the viewer for the frame `camera_3d` sees.
+    pub capture: bool,
 }
 
-/// Called on the tool's blocking thread, after the tool and before its answer is sent.
-pub type AgentObserver = Arc<dyn Fn(AgentAction) + Send + Sync>;
+/// The camera `cad_focus` gives a 3D model. A field left out keeps what `preset` gives it, or
+/// else what the viewer has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Camera3d {
+    /// One of `CAMERA_PRESETS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Degrees, kept from 0 up to 360.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub azimuth: Option<f64>,
+    /// Degrees from -90 to 90.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<f64>,
+    /// Times the distance that fits the model, from 0.05 to 20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_factor: Option<f64>,
+    /// `[x, y, z]` in file coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+}
+
+const CAMERA_PRESETS: [&str; 7] = ["iso", "top", "bottom", "front", "back", "left", "right"];
+
+impl Camera3d {
+    /// This camera with its azimuth from 0 up to 360, or what is wrong with it.
+    fn checked(mut self) -> McpResult<Self> {
+        let refuse = |what: &str| Err(McpError::invalid_params(format!("'camera_3d': {what}")));
+        if let Some(preset) = &self.preset
+            && !CAMERA_PRESETS.contains(&preset.as_str())
+        {
+            return refuse(&format!(
+                "preset must be one of {}",
+                CAMERA_PRESETS.join(", ")
+            ));
+        }
+        let angles = [self.azimuth, self.elevation, self.distance_factor];
+        let mut numbers = angles
+            .into_iter()
+            .flatten()
+            .chain(self.target.into_iter().flatten());
+        if !numbers.all(f64::is_finite) {
+            return refuse("numbers must be finite");
+        }
+        if self.elevation.is_some_and(|e| !(-90.0..=90.0).contains(&e)) {
+            return refuse("elevation must be from -90 to 90");
+        }
+        if self
+            .distance_factor
+            .is_some_and(|d| !(0.05..=20.0).contains(&d))
+        {
+            return refuse("distance_factor must be from 0.05 to 20");
+        }
+        self.azimuth = self.azimuth.map(turn);
+        Ok(self)
+    }
+}
+
+/// `degrees` from 0 up to 360.
+fn turn(degrees: f64) -> f64 {
+    // A tiny negative angle rounds up to 360 itself.
+    degrees.rem_euclid(360.0) % 360.0
+}
+
+/// The viewer of `cad serve`, as its `/mcp` tools reach it. No method reads a drawing.
+pub trait LiveViewerBridge: Send + Sync {
+    /// Tell the watching pages of a tool call that succeeded, before its answer is sent.
+    fn on_action(&self, action: AgentAction);
+
+    /// `{ connected, active_tab, tabs }`: whether a page is watching, and the tabs it last told of.
+    fn viewer_state(&self) -> Value;
+
+    /// The PNG of the frame `action.camera_3d` sees, drawn by a watching page that is told of
+    /// `action` with this. Fails at once when no page watches.
+    fn capture_3d(&self, action: AgentAction) -> BoxFuture<'_, McpResult<Vec<u8>>>;
+}
 
 pub struct CadMcpHandler {
     scope: PathScope,
     tools: Vec<McpToolDef>,
-    observer: Option<AgentObserver>,
+    bridge: Option<Arc<dyn LiveViewerBridge>>,
 }
 
 impl CadMcpHandler {
@@ -85,16 +170,17 @@ impl CadMcpHandler {
         Ok(Self {
             scope: PathScope::new(&root, true)?,
             tools: tool_defs(false),
-            observer: None,
+            bridge: None,
         })
     }
 
-    /// The server of a viewer: `observer` hears of every call, and `cad_focus` is offered.
-    pub fn with_observer(root: PathBuf, observer: AgentObserver) -> Result<Self> {
+    /// The server of a viewer: `bridge` hears of every call, and `cad_focus` and
+    /// `cad_viewer_state` are offered.
+    pub fn with_live_bridge(root: PathBuf, bridge: Arc<dyn LiveViewerBridge>) -> Result<Self> {
         Ok(Self {
             scope: PathScope::new(&root, true)?,
             tools: tool_defs(true),
-            observer: Some(observer),
+            bridge: Some(bridge),
         })
     }
 
@@ -131,19 +217,33 @@ impl McpHandler for CadMcpHandler {
                 let known: Vec<&str> = known.keys().map(String::as_str).collect();
                 Args::new(&args)?.reject_unknown(&known)?;
             }
+            let bridge = self.bridge.as_deref();
+            if let (Some(bridge), "cad_viewer_state") = (bridge, name) {
+                let state = bridge.viewer_state();
+                let tabs = state["tabs"].as_array().map_or(0, Vec::len);
+                bridge.on_action(AgentAction {
+                    tool: name.to_owned(),
+                    summary: format!("{tabs} open tabs"),
+                    ..AgentAction::default()
+                });
+                return ToolCallOutput::json_structured(&state).map(Into::into);
+            }
             // Parsing and rendering are CPU-bound; `cad serve` answers other requests meanwhile.
             let (scope, tool_name) = (self.scope.clone(), tool.name.clone());
-            let observer = self.observer.clone();
-            let run = move || -> McpResult<ToolCallResponse> {
-                let (response, action) = run_tool(&scope, &tool_name, &args)?;
-                if let Some(observer) = observer {
-                    observer(action);
-                }
-                Ok(response)
+            let ran = tokio::task::spawn_blocking(move || run_tool(&scope, &tool_name, &args));
+            let ran = ran.await;
+            let (response, action) =
+                ran.map_err(|e| McpError::internal(format!("{name}: {e}")))??;
+            let Some(bridge) = bridge else {
+                return Ok(response);
             };
-            tokio::task::spawn_blocking(run)
-                .await
-                .map_err(|e| McpError::internal(format!("{name}: {e}")))?
+            // The page draws the frame, so the wait for it is not on a blocking thread.
+            if action.capture {
+                let png = bridge.capture_3d(action).await?;
+                return Ok(response.with_image("image/png", STANDARD.encode(png)));
+            }
+            bridge.on_action(action);
+            Ok(response)
         })
     }
 }
@@ -156,7 +256,8 @@ pub fn run_stdio(root: PathBuf, read_only: bool) -> Result<()> {
     Ok(())
 }
 
-/// The tools of `cad mcp`, and with `live` also `cad_focus`, which needs a viewer to show it.
+/// The tools of `cad mcp`, and with `live` also `cad_focus` and `cad_viewer_state`, which need a
+/// viewer.
 fn tool_defs(live: bool) -> Vec<McpToolDef> {
     let unit = || json!({ "type": "string", "enum": ["mm", "cm", "m", "in", "ft"] });
     let text = |about: &str| json!({ "type": "string", "description": about });
@@ -392,14 +493,47 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         tools.push(McpToolDef::read_only(
             "cad_focus",
             "Point the people watching the cad serve viewer at a drawing, and optionally at a \
-             layout and a region of it.",
+             layout, a region, and a clockwise rotation of it. Or, with camera_3d, turn the \
+             camera of a 3D model that is open in the viewer, and with capture also get the \
+             frame it sees as a PNG image.",
             schema(
-                &["file"],
+                &[],
                 json!({
-                    "file": file(), "layout": text("Model, or a Paper Space layout name"),
-                    "bbox": bbox(), "note": text("Shown in the viewer's activity list"),
+                    "file": text("DWG or DXF path inside the server root, which a 2D focus \
+                                  needs; with camera_3d, the file name of an open 3D tab \
+                                  (default: the 3D tab in view, else the newest one)"),
+                    "layout": text("Model, or a Paper Space layout name"),
+                    "bbox": bbox(),
+                    "rotation": number("Clockwise rotation of the 2D view in degrees"),
+                    "camera_3d": {
+                        "type": "object", "additionalProperties": false,
+                        "description": "Camera of a 3D model; not with layout, bbox, or rotation",
+                        "properties": {
+                            "preset": { "type": "string", "enum": CAMERA_PRESETS },
+                            "azimuth": number("Degrees around the vertical axis"),
+                            "elevation": { "type": "number", "minimum": -90, "maximum": 90 },
+                            "distance_factor": {
+                                "type": "number", "minimum": 0.05, "maximum": 20,
+                                "description": "Times the distance that fits the model",
+                            },
+                            "target": numbers(3, "[x, y, z] in file coordinates"),
+                            "edges": { "type": "boolean", "description": "Draw the edges" },
+                            "part_id": text("A part id from cad_viewer_state to look at"),
+                        },
+                    },
+                    "capture": {
+                        "type": "boolean",
+                        "description": "With camera_3d, return the 3D frame as a PNG image",
+                    },
+                    "note": text("Shown in the viewer's activity list"),
                 }),
             ),
+        ));
+        tools.push(McpToolDef::read_only(
+            "cad_viewer_state",
+            "Whether a browser is watching the cad serve viewer, and the 2D and 3D tabs open in \
+             it with the one in view.",
+            schema(&[], json!({})),
         ));
     }
     tools
@@ -946,39 +1080,11 @@ fn tables(call: &Call) -> McpResult<Value> {
             "tables": rows.collect::<Vec<_>>(),
         }));
     };
-    let Some(table) = report.tables.get(index) else {
-        return Err(McpError::invalid_params(format!(
-            "'table': {index} is not the index of one of the {total} tables of this drawing"
-        )));
-    };
-    let mut cells = vec![vec![""; table.cols]; table.rows];
-    for cell in &table.cells {
-        cells[cell.row][cell.col] = &cell.text;
-    }
-    // A page of long rows ends early: past the cap, rows would be cut without `has_more` saying so.
-    let mut grid = Vec::new();
-    let mut chars = 0;
-    for row in cells.iter().skip(offset).take(limit) {
-        chars += json!(row).to_string().chars().count();
-        if chars > GRID_CHARS && !grid.is_empty() {
-            break;
-        }
-        grid.push(row);
-    }
-    let end = offset + grid.len();
-    let on_page = |m: &&TableMerge| m.top_row < end && m.bottom_row >= offset;
-    let merges = table.merges.iter().filter(on_page);
-    let merges: Vec<_> = merges
-        .map(|m| [m.top_row, m.left_col, m.bottom_row, m.right_col])
-        .collect();
+    let page = table_page_json(&report, index, offset, limit).map_err(McpError::invalid_params)?;
+    let table = &report.tables[index];
     let seen = format!("table {index}: {} x {} cells", table.rows, table.cols);
     call.saw(Some(&file), &table.layout, Some(table.bbox), seen);
-    let mut output = describe(index, table);
-    output["offset"] = json!(offset);
-    output["has_more"] = json!(end < table.rows);
-    output["merges"] = json!(merges);
-    output["grid"] = json!(grid);
-    Ok(output)
+    Ok(page)
 }
 
 // ── Write tools ─────────────────────────────────────────────────────────────
@@ -1179,19 +1285,57 @@ fn sanitize(call: &Call) -> McpResult<Value> {
 // ── Viewer tool ─────────────────────────────────────────────────────────────
 
 fn focus(call: &Call) -> McpResult<Value> {
-    let name = call.args.required_str("file")?;
-    let file = call.confine(Path::new(&name))?;
-    let layout = call.args.optional_str("layout")?.unwrap_or_default();
+    let layout = call.args.optional_str("layout")?;
     let note = call.args.optional_str("note")?.unwrap_or_default();
     let bbox = call.bbox()?;
+    let rotation: Option<f64> = call.optional("rotation")?;
+    let capture = call.optional("capture")?.unwrap_or(false);
+    if let Some(camera) = call.optional::<Camera3d>("camera_3d")? {
+        if layout.is_some() || bbox.is_some() || rotation.is_some() {
+            return Err(McpError::invalid_params(
+                "'camera_3d': layout, bbox, and rotation are for a 2D drawing, not a 3D camera",
+            ));
+        }
+        let camera = camera.checked()?;
+        // A 3D model is open in the browser alone, so its name is no path below the root.
+        let model_file = call.args.optional_str("file")?;
+        let mut output = json!({ "focused": true, "camera_3d": camera, "note": note });
+        if let Some(name) = &model_file {
+            output["file"] = json!(name);
+        }
+        *call.seen.borrow_mut() = AgentAction {
+            camera_3d: Some(camera),
+            model_file,
+            capture,
+            summary: note,
+            ..AgentAction::default()
+        };
+        return Ok(output);
+    }
+    if capture {
+        return Err(McpError::invalid_params(
+            "capture is supported with camera_3d only; use cad_render_png for 2D",
+        ));
+    }
+    let name = call.args.required_str("file")?;
+    let file = call.confine(Path::new(&name))?;
     // `Aabb::new` takes the corners as given, and the viewer cannot fly to an inverted box.
     if bbox.is_some_and(Aabb::is_empty) {
         return Err(McpError::invalid_params(
             "'bbox': expected [min_x, min_y, max_x, max_y] with min_x <= max_x and min_y <= max_y",
         ));
     }
-    call.saw(Some(&file), &layout, bbox, note.clone());
-    Ok(json!({ "focused": true, "file": name, "note": note }))
+    if rotation.is_some_and(|degrees| !degrees.is_finite()) {
+        return Err(McpError::invalid_params("'rotation': must be finite"));
+    }
+    let rotation = rotation.map(turn);
+    call.saw(Some(&file), &layout.unwrap_or_default(), bbox, note.clone());
+    call.seen.borrow_mut().rotation = rotation;
+    let mut output = json!({ "focused": true, "file": name, "note": note });
+    if let Some(rotation) = rotation {
+        output["rotation"] = json!(rotation);
+    }
+    Ok(output)
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────────────

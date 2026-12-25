@@ -282,6 +282,60 @@ fn bbox_json(b: Aabb) -> Value {
     json!({ "min_x": b.min_x, "min_y": b.min_y, "max_x": b.max_x, "max_y": b.max_y })
 }
 
+/// Rows of one page of a table when the request names no `limit`.
+pub const TABLE_PAGE_ROWS: usize = 50;
+/// Characters of `grid` in one page of a table, which leaves room below the 32k response cap of
+/// `/mcp` for the rest of the answer.
+const GRID_CHARS: usize = 24_000;
+
+/// Up to `limit` rows from `offset` of the table `table_index` of `tables`, as `cad_tables`,
+/// `GET /api/table`, and the in-browser engine all answer: a merged cell holds its text at its
+/// top left and `""` elsewhere, and `merges` are `[top, left, bottom, right]` in rows and columns
+/// of the whole table. A page of long rows ends early, and `has_more` says so.
+pub fn table_page_json(
+    tables: &TableReport,
+    table_index: usize,
+    offset: usize,
+    limit: usize,
+) -> std::result::Result<Value, String> {
+    let total = tables.tables.len();
+    let Some(table) = tables.tables.get(table_index) else {
+        return Err(format!(
+            "'table': {table_index} is not the index of one of the {total} tables of this drawing"
+        ));
+    };
+    let mut cells = vec![vec![""; table.cols]; table.rows];
+    for cell in &table.cells {
+        cells[cell.row][cell.col] = &cell.text;
+    }
+    // Past the cap, rows would be cut without `has_more` saying so. A page holds a row at least.
+    let mut grid = Vec::new();
+    let mut chars = 0;
+    for row in cells.iter().skip(offset).take(limit.max(1)) {
+        chars += json!(row).to_string().chars().count();
+        if chars > GRID_CHARS && !grid.is_empty() {
+            break;
+        }
+        grid.push(row);
+    }
+    let end = offset + grid.len();
+    let merges = table.merges.iter();
+    let merges: Vec<_> = merges
+        .filter(|m| m.top_row < end && m.bottom_row >= offset)
+        .map(|m| [m.top_row, m.left_col, m.bottom_row, m.right_col])
+        .collect();
+    let b = table.bbox;
+    let mut page = json!({
+        "index": table_index, "layout": table.layout, "source": table.source,
+        "bbox": [b.min_x, b.min_y, b.max_x, b.max_y], "rows": table.rows, "cols": table.cols,
+        "offset": offset, "has_more": end < table.rows, "merges": merges, "grid": grid,
+    });
+    if let Some(handle) = &table.handle {
+        page["handle"] = json!(handle);
+    }
+    Ok(page)
+}
+
 /// The `CADV` payload of what `shown` shows of `tab` inside `view`: of the Paper Space `layout`
 /// when there is one, which is never drawn as a Diff.
 pub fn viewport_cadv(

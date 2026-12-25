@@ -124,8 +124,16 @@ fn png_of(result: &Value) -> Vec<u8> {
 #[tokio::test]
 async fn read_only_mode_hides_and_refuses_the_write_tools() {
     let root = root_with_pier("read_only");
-    let all = Server::new(&root, false).tool_names().await;
+    let stdio = Server::new(&root, false);
+    let all = stdio.tool_names().await;
     assert_eq!(all, [&READ_TOOLS[..], &WRITE_TOOLS[..]].concat());
+    // The tools that need the viewer of `cad serve` are neither listed nor answered.
+    for live in ["cad_focus", "cad_viewer_state"] {
+        let call = json!({ "name": live, "arguments": {} });
+        let refused = stdio.request("tools/call", call).await;
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("unknown tool"), "{live}: {refused}");
+    }
 
     let server = Server::new(&root, true);
     assert_eq!(server.tool_names().await, READ_TOOLS);

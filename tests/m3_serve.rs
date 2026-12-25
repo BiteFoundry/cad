@@ -240,6 +240,9 @@ fn api_and_mcp_need_the_token_and_a_local_origin() {
         ("GET", "/api/agent-events"),
         ("GET", "/api/agent-info"),
         ("POST", "/api/agent-open"),
+        ("POST", "/api/agent-state"),
+        ("POST", "/api/agent-capture/1"),
+        ("GET", "/api/table"),
         ("POST", "/mcp"),
     ] {
         assert_eq!(
