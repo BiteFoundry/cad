@@ -347,6 +347,8 @@ function paintGrid() {
   const { cam } = tab;
   $("rot-pill").hidden = cam.rot === 0;
   setText("rot-pill", `${num((cam.rot * 180) / Math.PI, 1)}° ×`);
+  $("compass-dial").style.transform = `rotate(${cam.rot}rad)`;
+  $("compass").classList.toggle("is-turned", cam.rot !== 0);
   const dpr = window.devicePixelRatio;
   const [width, height] = [Math.round(stage.clientWidth * dpr), Math.round(stage.clientHeight * dpr)];
   if (grid.width !== width || grid.height !== height) [grid.width, grid.height] = [width, height];
@@ -835,6 +837,7 @@ function renderTools() {
   const inDefect = DEFECT_TOOLS.includes(tool);
   stage.dataset.tool = tool;
   $("tools").hidden = !tab && !model;
+  $("compass").hidden = !tab;
   $("dock-2d").hidden = Boolean(model);
   $("dock-3d").hidden = !model;
   $("grid-toggle-3d").setAttribute("aria-pressed", gridOn);
@@ -2858,6 +2861,49 @@ $("view-3d").addEventListener("change", (e) => {
 });
 $("rotate").addEventListener("click", (e) => rotateBy(e.shiftKey ? -QUARTER_TURN : QUARTER_TURN));
 $("rot-pill").addEventListener("click", () => rotateBy(-cur().cam.rot));
+
+let compassDrag = null;
+const compassAngle = (e) => {
+  const box = $("compass").getBoundingClientRect();
+  return Math.atan2(e.clientY - (box.top + box.height / 2), e.clientX - (box.left + box.width / 2));
+};
+$("compass").addEventListener("pointerdown", (e) => {
+  if (!cur() || e.button !== 0) return;
+  e.preventDefault();
+  $("compass").setPointerCapture(e.pointerId);
+  compassDrag = { id: e.pointerId, startX: e.clientX, startY: e.clientY, angle: compassAngle(e), moved: false };
+});
+$("compass").addEventListener("pointermove", (e) => {
+  if (!compassDrag || compassDrag.id !== e.pointerId || !cur()) return;
+  const next = compassAngle(e);
+  if (!compassDrag.moved && Math.hypot(e.clientX - compassDrag.startX, e.clientY - compassDrag.startY) < CLICK_SLOP_PX) return;
+  if (!compassDrag.moved) {
+    compassDrag.moved = true;
+    $("compass").classList.add("is-dragging");
+  }
+  rotateBy(next - compassDrag.angle);
+  compassDrag.angle = next;
+});
+const endCompass = (e) => {
+  if (!compassDrag || compassDrag.id !== e.pointerId) return;
+  const { moved } = compassDrag;
+  compassDrag = null;
+  $("compass").classList.remove("is-dragging");
+  if (!moved && e.type === "pointerup" && cur()) {
+    const { rot } = cur().cam;
+    rotateBy(rot !== 0 ? -rot : (e.shiftKey ? -QUARTER_TURN : QUARTER_TURN));
+  }
+};
+$("compass").addEventListener("pointerup", endCompass);
+$("compass").addEventListener("pointercancel", endCompass);
+$("compass").addEventListener("lostpointercapture", endCompass);
+$("compass").addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && cur()) {
+    e.preventDefault();
+    const { rot } = cur().cam;
+    rotateBy(rot !== 0 ? -rot : (e.shiftKey ? -QUARTER_TURN : QUARTER_TURN));
+  }
+});
 $("save").addEventListener("click", () => run(() => save(cur())));
 $("reload").addEventListener("click", () => run(() => loadMarkup(cur())));
 $("layers-on").addEventListener("click", () => setAllLayers(true));
