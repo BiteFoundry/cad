@@ -2,16 +2,19 @@
 //! `bitefoundry-serve v0.15.6`: drawings open as tabs from the command line, a served folder, or a
 //! browser upload, with `CADV` binary viewport streaming, `/api/pick`, folder-wide attributes and
 //! text search, an ETag-protected markup sidecar API, multipart photo upload, exports, the embedded
-//! Canvas 2D + SVG SPA, and read-only `/mcp`.
+//! Canvas 2D + SVG SPA, `/mcp` (read-only unless `--mcp-allow-write`), and the feed of its tool
+//! calls that lets the page follow an agent.
 //!
-//! Implemented by Wave 3B Worker 8 (`M3-Serve-Web`); the tabbed workspace is v0.3.
+//! Implemented by Wave 3B Worker 8 (`M3-Serve-Web`); the tabbed workspace is v0.3, the agent
+//! feed v0.9.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::body::Bytes;
@@ -23,10 +26,11 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
 use bitefoundry_runtime::{PathScope, hex_encode};
 use bitefoundry_serve::{ApiError, HardenedServeConfig, ServeOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::attrs::{
@@ -39,7 +43,7 @@ use crate::markup::{
     MarkupFile, OwnershipError, SaveCondition, SaveError, load_markup, photos_dir_for,
     resolve_photo_path, save_markup, store_field_photo,
 };
-use crate::mcp;
+use crate::mcp::{self, AgentAction};
 use crate::model::Unit;
 use crate::report::{ReportLang, ReportOptions};
 use crate::spatial::{Aabb, Point};
@@ -71,6 +75,10 @@ const PHOTO_BODY_LIMIT: usize = 25 * 1024 * 1024;
 const OPEN_BODY_LIMIT: usize = 256 * 1024 * 1024;
 /// Must match `OVERSCAN` in `web/app.js`, which sizes its canvas by it.
 const OVERSCAN: f64 = 1.3;
+/// Tool calls `/api/agent-events` keeps for a page that opens later.
+const AGENT_FEED_CAP: usize = 64;
+/// How long `/api/agent-events?since=` waits for a tool call before it answers with none.
+const AGENT_POLL: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone)]
 pub struct ServeArgs {
@@ -81,6 +89,8 @@ pub struct ServeArgs {
     pub port: u16,
     pub open: bool,
     pub root: PathBuf,
+    /// Offer `cad_markup_add` and `cad_export` on `/mcp`, which is read-only without it.
+    pub mcp_allow_write: bool,
 }
 
 /// Start the local hardened CAD viewer HTTP server (`127.0.0.1:<port>`).
@@ -91,14 +101,24 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
         Some(dir) if dir.is_dir() => format!("folder {}", dir.display()),
         Some(file) => file.display().to_string(),
     };
+    let access = match args.mcp_allow_write {
+        true => "read-write",
+        false => "read-only",
+    };
     let server = Server::bind(args).await?;
     let origin = format!("http://{}", server.addr);
     println!("Serving {served} at {origin} (Ctrl+C to stop)");
+    println!("MCP: {origin}/mcp ({access})");
     if open && let Err(e) = bitefoundry_runtime::desktop::open_external_url(&origin) {
         eprintln!("warning: cannot open the browser: {e}");
     }
+    let ws = server.ws;
     axum::serve(server.listener, server.router)
-        .with_graceful_shutdown(bitefoundry_serve::shutdown_signal())
+        .with_graceful_shutdown(async move {
+            bitefoundry_serve::shutdown_signal().await;
+            // A page waiting on /api/agent-events would hold the shutdown for its whole poll.
+            ws.agent_feed.close();
+        })
         .await?;
     Ok(())
 }
@@ -120,6 +140,7 @@ struct Server {
     addr: SocketAddr,
     token: String,
     router: Router,
+    ws: Arc<Workspace>,
 }
 
 impl Server {
@@ -144,13 +165,18 @@ impl Server {
             .context("no session token")?
             .to_string();
 
+        let ws = Arc::new(Workspace::load(&args)?);
+        let watched = ws.clone();
+        let observer: mcp::AgentObserver = Arc::new(move |action| watched.observe(action));
         let mcp = bitefoundry_serve::mcp_router(
-            bitefoundry_serve::default_http_mcp_config("cad", env!("CARGO_PKG_VERSION")),
-            Arc::new(mcp::CadMcpHandler::new(args.root.clone())?),
+            bitefoundry_serve::default_http_mcp_config("cad", env!("CARGO_PKG_VERSION"))
+                .with_read_only(!args.mcp_allow_write),
+            Arc::new(mcp::CadMcpHandler::with_observer(
+                args.root.clone(),
+                observer,
+            )?),
         );
-        let api = api_routes()
-            .with_state(Arc::new(Workspace::load(&args)?))
-            .merge(mcp);
+        let api = api_routes().with_state(ws.clone()).merge(mcp);
         let router =
             bitefoundry_serve::harden_router(api, &config).merge(page_routes(&token, &config));
         Ok(Self {
@@ -158,6 +184,7 @@ impl Server {
             addr,
             token,
             router,
+            ws,
         })
     }
 }
@@ -253,6 +280,9 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/photos/{name}", get(get_photo))
         .route("/api/report", post(post_report))
         .route("/api/export", post(post_export))
+        .route("/api/agent-events", get(get_agent_events))
+        .route("/api/agent-info", get(get_agent_info))
+        .route("/api/agent-open", post(post_agent_open))
 }
 
 // ── Workspace ───────────────────────────────────────────────────────────────
@@ -261,6 +291,10 @@ fn api_routes() -> Router<Arc<Workspace>> {
 /// it means with `?tab=<id>`.
 struct Workspace {
     input_unit: Option<Unit>,
+    /// The `--root` that `/mcp` and `/api/agent-open` stay inside.
+    scope: PathScope,
+    mcp_allow_write: bool,
+    agent_feed: AgentFeed,
     session_tmp: SessionTempDir,
     state: RwLock<WorkspaceState>,
 }
@@ -277,6 +311,8 @@ struct TabEntry {
     /// `t1`, `t2`, ... given by [`WorkspaceState::insert`].
     id: String,
     path: PathBuf,
+    /// `path` as the file system names it, which is how `/mcp` names the drawings of its calls.
+    canonical_path: PathBuf,
     /// The older revision of a Diff tab.
     old_path: Option<PathBuf>,
     /// The unit the drawings were read in, when `--input-unit` or the page chose one.
@@ -358,9 +394,33 @@ impl Workspace {
         }
         Ok(Self {
             input_unit: args.input_unit,
+            scope: PathScope::new(&args.root, true)?,
+            mcp_allow_write: args.mcp_allow_write,
+            agent_feed: AgentFeed::default(),
             session_tmp: SessionTempDir::default(),
             state: RwLock::new(state),
         })
+    }
+
+    /// Tell the watching pages of a tool call on `/mcp`. This runs on the tool's thread and reads
+    /// no drawing: a file that no tab shows is opened when a page asks `/api/agent-open`.
+    fn observe(&self, action: AgentAction) {
+        let file = action.file.as_deref();
+        let tab_id = file.and_then(|file| Some(self.read().shown(file)?.id.clone()));
+        let below_root = |file: &Path| {
+            let relative = file.strip_prefix(self.scope.root()?).ok()?;
+            Some(relative.display().to_string().replace(MAIN_SEPARATOR, "/"))
+        };
+        self.agent_feed.push(AgentEvent {
+            seq: 0,
+            tool: action.tool,
+            tab_id,
+            file: file.and_then(below_root),
+            layout: action.layout,
+            bbox: action.bbox,
+            reload_markup: action.reload_markup,
+            summary: action.summary,
+        });
     }
 
     // Hold either guard only for a few field reads or one state change: never across an `.await`,
@@ -470,6 +530,91 @@ impl WorkspaceState {
         let is_plain = |tab: &&Arc<TabEntry>| tab.path == path && tab.old_path.is_none();
         self.tabs.iter().find(is_plain)
     }
+
+    /// The tab that shows the drawing at the canonical `path`.
+    fn shown(&self, path: &Path) -> Option<&Arc<TabEntry>> {
+        self.tabs.iter().find(|tab| tab.canonical_path == path)
+    }
+}
+
+// ── Agent feed ──────────────────────────────────────────────────────────────
+
+/// One tool call on `/mcp`, as `/api/agent-events` tells it to the page.
+#[derive(Debug, Clone, Serialize)]
+struct AgentEvent {
+    /// From 1, in the order the calls ended.
+    seq: u64,
+    tool: String,
+    /// The tab that shows `file`, when one does.
+    tab_id: Option<String>,
+    /// Below `--root`, with `/` separators.
+    file: Option<String>,
+    layout: Option<String>,
+    bbox: Option<Aabb>,
+    reload_markup: bool,
+    summary: String,
+}
+
+#[derive(Default)]
+struct FeedState {
+    /// The `seq` of the newest event, 0 before the first.
+    last_seq: u64,
+    closed: bool,
+    events: VecDeque<AgentEvent>,
+}
+
+impl FeedState {
+    fn reply(&self, since: u64) -> Value {
+        let events: Vec<&AgentEvent> = self.events.iter().filter(|e| e.seq > since).collect();
+        json!({ "seq": self.last_seq, "events": events })
+    }
+}
+
+/// The latest tool calls on `/mcp`, kept in memory for the pages that follow them.
+#[derive(Default)]
+pub struct AgentFeed {
+    state: Mutex<FeedState>,
+    notify: Notify,
+}
+
+impl AgentFeed {
+    fn state(&self) -> MutexGuard<'_, FeedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, mut event: AgentEvent) {
+        let mut state = self.state();
+        // Numbered under the lock, so that calls ending together stay in the order of their numbers.
+        state.last_seq += 1;
+        event.seq = state.last_seq;
+        if state.events.len() == AGENT_FEED_CAP {
+            state.events.pop_front();
+        }
+        state.events.push_back(event);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    /// `{ seq, events }` with the kept events after `since`: at once when there are some or the
+    /// server is stopping, else as soon as one arrives, and empty after `wait`.
+    pub async fn wait_since(&self, since: u64, wait: Duration) -> Value {
+        // Made before the state is read, so a push or a close in between still wakes this call.
+        let notified = self.notify.notified();
+        {
+            let state = self.state();
+            if state.closed || state.last_seq > since {
+                return state.reply(since);
+            }
+        }
+        let _ = tokio::time::timeout(wait, notified).await;
+        self.state().reply(since)
+    }
+
+    /// Answer every waiting and later [`AgentFeed::wait_since`] at once: the server is stopping.
+    pub fn close(&self) {
+        self.state().closed = true;
+        self.notify.notify_waiters();
+    }
 }
 
 /// Read a drawing, and the older revision it is compared with, into a tab that
@@ -494,6 +639,7 @@ fn load_tab(
     Ok(TabEntry {
         id: String::new(),
         path: path.to_path_buf(),
+        canonical_path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
         old_path: old_path.map(Path::to_path_buf),
         unit: input_unit,
         core: build_tab_core(drawing, old, uploaded),
@@ -795,6 +941,71 @@ async fn post_folder_open(
     let mut state = ws.write();
     // A double click sends this twice: the request that loaded second names the first one's tab.
     let tab_id = match state.plain_tab(&tab.path) {
+        Some(open) => open.id.clone(),
+        None => {
+            let end = state.tabs.len();
+            state.insert(end, tab)
+        }
+    };
+    Ok(Json(
+        json!({ "tab_id": tab_id, "workspace": workspace_json(&state) }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SinceParam {
+    since: Option<u64>,
+}
+
+/// The tool calls kept from `/mcp`: all of them at once, or with `since` a long poll for the
+/// ones after that `seq`.
+async fn get_agent_events(
+    State(ws): State<Arc<Workspace>>,
+    Query(SinceParam { since }): Query<SinceParam>,
+) -> Json<Value> {
+    let Some(since) = since else {
+        return Json(ws.agent_feed.state().reply(0));
+    };
+    Json(ws.agent_feed.wait_since(since, AGENT_POLL).await)
+}
+
+async fn get_agent_info(State(ws): State<Arc<Workspace>>) -> Json<Value> {
+    Json(json!({ "read_only": !ws.mcp_allow_write }))
+}
+
+/// Open the drawing `file` below `--root` as a tab, or name the tab that already shows it. The
+/// page asks this for a drawing an agent looked at; a tool call on `/mcp` opens nothing.
+async fn post_agent_open(
+    State(ws): State<Arc<Workspace>>,
+    Json(FolderOpen { file }): Json<FolderOpen>,
+) -> Api<Json<Value>> {
+    let loader = ws.clone();
+    // `Err` is the answer naming the tab that already shows the drawing.
+    let loaded = blocking(move || {
+        let path = loader.scope.resolve(Path::new(&file), true);
+        let path = path.map_err(|e| ApiError::forbidden(format!("{file}: {e}")))?;
+        if !is_cad_name(&file) {
+            let message = format!("{file} is not a .dwg or .dxf drawing");
+            return Err(ApiError::bad_request(message));
+        }
+        {
+            let state = loader.read();
+            if let Some(open) = state.shown(&path) {
+                let reply = json!({ "tab_id": open.id, "workspace": workspace_json(&state) });
+                return Ok(Err(reply));
+            }
+        }
+        let tab = load_tab(&path, None, false, loader.input_unit).map_err(bad_request)?;
+        Ok(Ok(tab))
+    })
+    .await?;
+    let tab = match loaded {
+        Ok(tab) => tab,
+        Err(reply) => return Ok(Json(reply)),
+    };
+    let mut state = ws.write();
+    // Two windows that follow the agent ask together: the second names the first one's tab.
+    let tab_id = match state.shown(&tab.canonical_path) {
         Some(open) => open.id.clone(),
         None => {
             let end = state.tabs.len();

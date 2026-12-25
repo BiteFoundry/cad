@@ -1,12 +1,15 @@
-//! JSON-RPC 2.0 MCP server (`cad mcp` stdio + `cad serve` read-only `/mcp`)
-//! built on `bitefoundry-mcp v0.15.6` with `PathScope` boundary checks, pagination,
-//! and `ToolCallResponse::with_image("image/png", png_base64)`.
+//! JSON-RPC 2.0 MCP server (`cad mcp` stdio + `cad serve` `/mcp`, read-only unless
+//! `--mcp-allow-write`) built on `bitefoundry-mcp v0.15.6` with `PathScope` boundary checks,
+//! pagination, and `ToolCallResponse::with_image("image/png", png_base64)`. `cad serve` also
+//! hears of every call that succeeds, as an [`AgentAction`].
 //!
-//! Implemented by Wave 3B Worker 9 (`M5-Mcp`).
+//! Implemented by Wave 3B Worker 9 (`M5-Mcp`); the observer and `cad_focus` are v0.9.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -49,16 +52,44 @@ const LEAF_TYPES: [&str; 9] = [
     "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
 ];
 
+/// What a tool call that succeeded looked at, for the people watching the `cad serve` viewer.
+#[derive(Debug, Clone, Default)]
+pub struct AgentAction {
+    pub tool: String,
+    /// The drawing, as its canonical path inside the root.
+    pub file: Option<PathBuf>,
+    /// `"Model"` or a Paper Space layout name, when the tool knows which one `bbox` is in.
+    pub layout: Option<String>,
+    pub bbox: Option<Aabb>,
+    /// The markup sidecar of `file` changed.
+    pub reload_markup: bool,
+    pub summary: String,
+}
+
+/// Called on the tool's blocking thread, after the tool and before its answer is sent.
+pub type AgentObserver = Arc<dyn Fn(AgentAction) + Send + Sync>;
+
 pub struct CadMcpHandler {
     scope: PathScope,
     tools: Vec<McpToolDef>,
+    observer: Option<AgentObserver>,
 }
 
 impl CadMcpHandler {
     pub fn new(root: PathBuf) -> Result<Self> {
         Ok(Self {
             scope: PathScope::new(&root, true)?,
-            tools: tool_defs(),
+            tools: tool_defs(false),
+            observer: None,
+        })
+    }
+
+    /// The server of a viewer: `observer` hears of every call, and `cad_focus` is offered.
+    pub fn with_observer(root: PathBuf, observer: AgentObserver) -> Result<Self> {
+        Ok(Self {
+            scope: PathScope::new(&root, true)?,
+            tools: tool_defs(true),
+            observer: Some(observer),
         })
     }
 
@@ -97,7 +128,15 @@ impl McpHandler for CadMcpHandler {
             }
             // Parsing and rendering are CPU-bound; `cad serve` answers other requests meanwhile.
             let (scope, tool_name) = (self.scope.clone(), tool.name.clone());
-            tokio::task::spawn_blocking(move || run_tool(&scope, &tool_name, &args))
+            let observer = self.observer.clone();
+            let run = move || -> McpResult<ToolCallResponse> {
+                let (response, action) = run_tool(&scope, &tool_name, &args)?;
+                if let Some(observer) = observer {
+                    observer(action);
+                }
+                Ok(response)
+            };
+            tokio::task::spawn_blocking(run)
                 .await
                 .map_err(|e| McpError::internal(format!("{name}: {e}")))?
         })
@@ -112,7 +151,8 @@ pub fn run_stdio(root: PathBuf, read_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn tool_defs() -> Vec<McpToolDef> {
+/// The tools of `cad mcp`, and with `live` also `cad_focus`, which needs a viewer to show it.
+fn tool_defs(live: bool) -> Vec<McpToolDef> {
     let unit = || json!({ "type": "string", "enum": ["mm", "cm", "m", "in", "ft"] });
     let text = |about: &str| json!({ "type": "string", "description": about });
     let number = |about: &str| json!({ "type": "number", "description": about });
@@ -135,7 +175,7 @@ fn tool_defs() -> Vec<McpToolDef> {
         })
     };
 
-    vec![
+    let mut tools = vec![
         McpToolDef::read_only(
             "cad_info",
             "Summarize a drawing: version, unit, entity counts, blocks, layers, and extents.",
@@ -300,31 +340,59 @@ fn tool_defs() -> Vec<McpToolDef> {
                 }),
             ),
         ),
-    ]
+    ];
+    if live {
+        tools.push(McpToolDef::read_only(
+            "cad_focus",
+            "Point the people watching the cad serve viewer at a drawing, and optionally at a \
+             layout and a region of it.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "layout": text("Model, or a Paper Space layout name"),
+                    "bbox": bbox(), "note": text("Shown in the viewer's activity list"),
+                }),
+            ),
+        ));
+    }
+    tools
 }
 
-fn run_tool(scope: &PathScope, name: &str, args: &Value) -> McpResult<ToolCallResponse> {
+fn run_tool(
+    scope: &PathScope,
+    name: &str,
+    args: &Value,
+) -> McpResult<(ToolCallResponse, AgentAction)> {
     let call = Call {
         scope,
         args: Args::new(args)?,
+        seen: RefCell::default(),
     };
+    let response = respond(&call, name)?;
+    let mut action = call.seen.into_inner();
+    action.tool = name.to_owned();
+    Ok((response, action))
+}
+
+fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
     let output = match name {
-        "cad_info" => info(&call)?,
-        "cad_query" => query(&call)?,
-        "cad_measure" => measure(&call)?,
-        "cad_diff" => diff(&call)?,
-        "cad_takeoff" => takeoff(&call)?,
+        "cad_info" => info(call)?,
+        "cad_query" => query(call)?,
+        "cad_measure" => measure(call)?,
+        "cad_diff" => diff(call)?,
+        "cad_takeoff" => takeoff(call)?,
         "cad_render_png" => {
-            let (output, png) = render(&call)?;
+            let (output, png) = render(call)?;
             let output = ToolCallOutput::json_structured(&output)?;
             return Ok(ToolCallResponse::from(output).with_image("image/png", STANDARD.encode(png)));
         }
-        "cad_markup_list" => markup_list(&call)?,
-        "cad_grep" => grep(&call)?,
-        "cad_lint" => lint(&call)?,
-        "cad_sheets" => sheets(&call)?,
-        "cad_markup_add" => markup_add(&call)?,
-        "cad_export" => export(&call)?,
+        "cad_markup_list" => markup_list(call)?,
+        "cad_grep" => grep(call)?,
+        "cad_lint" => lint(call)?,
+        "cad_sheets" => sheets(call)?,
+        "cad_markup_add" => markup_add(call)?,
+        "cad_export" => export(call)?,
+        "cad_focus" => focus(call)?,
         _ => return Err(McpError::unknown_tool(name)),
     };
     ToolCallOutput::json_structured(&output).map(Into::into)
@@ -339,9 +407,23 @@ fn failed(e: anyhow::Error) -> McpError {
 struct Call<'a> {
     scope: &'a PathScope,
     args: Args<'a>,
+    /// Noted by the tool once it has succeeded.
+    seen: RefCell<AgentAction>,
 }
 
 impl Call<'_> {
+    /// Note what this call looked at: the drawing, and the `bbox` to show of it in `layout`
+    /// (`""` when the tool does not know the layout).
+    fn saw(&self, file: Option<&Path>, layout: &str, bbox: Option<Aabb>, summary: String) {
+        *self.seen.borrow_mut() = AgentAction {
+            file: file.map(Path::to_path_buf),
+            layout: (!layout.is_empty()).then(|| layout.to_owned()),
+            bbox: bbox.filter(|b| !b.is_empty()),
+            summary,
+            ..AgentAction::default()
+        };
+    }
+
     fn optional<T: DeserializeOwned>(&self, key: &str) -> McpResult<Option<T>> {
         match self.args.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -426,11 +508,14 @@ fn missing(key: &str) -> McpError {
 // ── Read tools ──────────────────────────────────────────────────────────────
 
 fn info(call: &Call) -> McpResult<Value> {
-    let d = call.load(&call.path("file")?)?;
+    let file = call.path("file")?;
+    let d = call.load(&file)?;
     let mut entity_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for entity in &d.entities {
         *entity_counts.entry(entity.kind.type_name()).or_default() += 1;
     }
+    let seen = format!("{} entities on {} layers", d.entities.len(), d.layers.len());
+    call.saw(Some(&file), "", d.world_bbox, seen);
     Ok(json!({
         "file": d.source_path,
         "version": d.version,
@@ -454,10 +539,12 @@ fn query(call: &Call) -> McpResult<Value> {
     let needle = call.args.optional_str("text_contains")?;
     let needle = needle.map(|s| s.to_lowercase());
     let (limit, offset) = call.page()?;
-    let d = call.load(&call.path("file")?)?;
+    let file = call.path("file")?;
+    let d = call.load(&file)?;
 
     let mut total = 0;
     let mut entities = Vec::new();
+    let mut first = None;
     walk_filtered(&d, layer.as_deref(), call.bbox()?, &mut |leaf| {
         let kind = &leaf.entity.kind;
         let text = match kind {
@@ -472,6 +559,7 @@ fn query(call: &Call) -> McpResult<Value> {
             return;
         }
         if total >= offset && entities.len() < limit {
+            first.get_or_insert(leaf.world_bbox);
             let mut row = json!({
                 "handle": format!("{:X}", leaf.entity.handle),
                 "type": kind.type_name(),
@@ -485,6 +573,7 @@ fn query(call: &Call) -> McpResult<Value> {
         }
         total += 1;
     });
+    call.saw(Some(&file), "", first, format!("{total} entities matched"));
     Ok(json!({
         "unit": d.unit.short_name(),
         "total_matched": total,
@@ -500,7 +589,8 @@ fn measure(call: &Call) -> McpResult<Value> {
         (call.optional("point_a")?, call.optional("point_b")?);
     let layer = call.args.optional_str("layer")?;
     let bbox = call.bbox()?;
-    let d = call.load(&call.path("file")?)?;
+    let file = call.path("file")?;
+    let d = call.load(&file)?;
     let out_unit = call.unit("out_unit")?.unwrap_or(d.unit);
     let scale = d.unit.scale_to(out_unit);
 
@@ -526,6 +616,13 @@ fn measure(call: &Call) -> McpResult<Value> {
         output["closed_area"] = json!(area * scale * scale);
         output["area_unit"] = json!(format!("{}^2", out_unit.short_name()));
     }
+    let seen = match output["distance"].as_f64() {
+        Some(distance) => format!("distance {distance:.3} {}", out_unit.short_name()),
+        None => format!("{} entities measured", output["entity_count"]),
+    };
+    let ends = points.0.zip(points.1);
+    let span = ends.and_then(|(a, b)| Aabb::from_points([a, b].map(|[x, y]| Point::new(x, y))));
+    call.saw(Some(&file), "", bbox.or(span).or(d.world_bbox), seen);
     Ok(output)
 }
 
@@ -533,8 +630,17 @@ fn diff(call: &Call) -> McpResult<Value> {
     let tol = call.optional("tol")?;
     let out_unit = call.unit("out_unit")?;
     let old = call.load(&call.path("old_file")?)?;
-    let new = call.load(&call.path("new_file")?)?;
+    let new_file = call.path("new_file")?;
+    let new = call.load(&new_file)?;
     let mut report = diff_drawings(&old, &new, DiffOptions { tol });
+    let top = report.clusters.first();
+    let top = top.map(|c| Aabb::new(c.min_x, c.min_y, c.max_x, c.max_y));
+    let changed = &report.summary;
+    let seen = format!(
+        "{} added, {} removed, {} modified",
+        changed.added, changed.removed, changed.modified
+    );
+    call.saw(Some(&new_file), "", top.or(new.world_bbox), seen);
     let opts = TakeoffOptions { out_unit };
     let mut delta = diff_takeoff(&compute_takeoff(&old, opts), &compute_takeoff(&new, opts));
 
@@ -598,9 +704,16 @@ fn diff(call: &Call) -> McpResult<Value> {
 fn takeoff(call: &Call) -> McpResult<Value> {
     let (limit, offset) = call.page()?;
     let out_unit = call.unit("out_unit")?;
-    let d = call.load(&call.path("file")?)?;
+    let file = call.path("file")?;
+    let d = call.load(&file)?;
     let report = compute_takeoff(&d, TakeoffOptions { out_unit });
     let rows = report.blocks.len().max(report.layers.len());
+    let seen = format!(
+        "{} block instances, {} layers measured",
+        report.total_block_instances,
+        report.layers.len()
+    );
+    call.saw(Some(&file), "", d.world_bbox, seen);
     Ok(json!({
         "file": report.file,
         "input_unit": report.input_unit.short_name(),
@@ -622,9 +735,12 @@ fn render(call: &Call) -> McpResult<(Value, Vec<u8>)> {
     let mut opts = call.png_options(1024, 768)?;
     opts.bbox = call.bbox()?;
     let old = call.optional_path("diff_old")?;
-    let d = call.load(&call.path("file")?)?;
+    let file = call.path("file")?;
+    let d = call.load(&file)?;
     let old = old.map(|path| call.load(&path)).transpose()?;
     let png = draw_png(&d, old.as_ref(), None, &opts).map_err(failed)?;
+    let seen = format!("rendered {} x {} px", opts.width, opts.height);
+    call.saw(Some(&file), "", opts.bbox.or(d.world_bbox), seen);
     let output = json!({
         "file": d.source_path,
         "diff_old": old.map(|o| o.source_path),
@@ -644,6 +760,7 @@ fn markup_list(call: &Call) -> McpResult<Value> {
     let markup = load_markup(&file, d.unit).map_err(failed)?;
     let defects = page_of(&markup.file.defects, offset, limit);
     let total = markup.file.defects.len();
+    call.saw(Some(&file), "", d.world_bbox, format!("{total} defects"));
     Ok(json!({
         "etag": markup.etag,
         "unit": markup.file.unit.short_name(),
@@ -661,13 +778,24 @@ fn grep(call: &Call) -> McpResult<Value> {
     let input_unit = call.unit("input_unit")?;
     let files = collect_cad_files_in_scope(&call.path("path")?, call.scope).map_err(failed)?;
     let report = grep_files(&files, call.scope.root(), &query, input_unit);
+    let matches = page_of(&report.matches, offset, limit);
+    let seen = format!("{} matches for \"{query}\"", report.matches.len());
+    match matches.first() {
+        Some(first) => {
+            // The match is named below the root, which is where its drawing is.
+            let file = call.scope.root().unwrap_or(Path::new("")).join(&first.file);
+            let at = Aabb::from_point(Point::new(first.x, first.y));
+            call.saw(Some(&file), &first.layout, Some(at), seen);
+        }
+        None => call.saw(None, "", None, seen),
+    }
     Ok(json!({
         "query": report.query,
         "files_scanned": report.files_scanned,
         "total_matches": report.matches.len(),
         "offset": offset,
         "limit": limit,
-        "matches": page_of(&report.matches, offset, limit),
+        "matches": matches,
         "errors": report.errors,
     }))
 }
@@ -677,8 +805,20 @@ fn lint(call: &Call) -> McpResult<Value> {
     let rules = call.optional_path("rules")?;
     let rules = rules.map(|path| load_lint_rules(&path)).transpose();
     let rules = rules.map_err(failed)?;
-    let d = call.load(&call.path("file")?)?;
+    let file = call.path("file")?;
+    let d = call.load(&file)?;
     let report = lint_drawing(&d, &LintOptions { rules });
+    let findings = page_of(&report.findings, offset, limit);
+    let count = report.summary;
+    let seen = format!(
+        "{} findings ({} errors, {} warnings, {} info)",
+        count.total, count.errors, count.warnings, count.infos
+    );
+    // A finding about the whole drawing has no place to show.
+    match findings.iter().find(|finding| finding.bbox.is_some()) {
+        Some(placed) => call.saw(Some(&file), &placed.layout, placed.bbox, seen),
+        None => call.saw(Some(&file), "", d.world_bbox, seen),
+    }
     Ok(json!({
         "file": report.file,
         "unit": report.unit.short_name(),
@@ -686,7 +826,7 @@ fn lint(call: &Call) -> McpResult<Value> {
         "by_rule": report.by_rule,
         "offset": offset,
         "has_more": has_more(offset, limit, report.findings.len()),
-        "findings": page_of(&report.findings, offset, limit),
+        "findings": findings,
     }))
 }
 
@@ -695,6 +835,22 @@ fn sheets(call: &Call) -> McpResult<Value> {
     let input_unit = call.unit("input_unit")?;
     let files = collect_cad_files_in_scope(&call.path("path")?, call.scope).map_err(failed)?;
     let report = detect_sheets_in_files(&files, call.scope.root(), input_unit);
+    let seen = format!(
+        "{} sheets in {} drawings",
+        report.rows.len(),
+        report.files_scanned
+    );
+    match (files.as_slice(), report.rows.first()) {
+        // One drawing: its sheets on the layout of the first one. A folder is only listed.
+        ([file], Some(first)) => {
+            let layout = &first.sheet.layout;
+            let on_layout = report.rows.iter().filter(|row| row.sheet.layout == *layout);
+            let around = on_layout.fold(Aabb::EMPTY, |all, row| all.union(row.sheet.bbox));
+            call.saw(Some(file), layout, Some(around), seen);
+        }
+        ([file], None) => call.saw(Some(file), "", None, seen),
+        _ => call.saw(None, "", None, seen),
+    }
     Ok(json!({
         "files_scanned": report.files_scanned,
         "total_sheets": report.rows.len(),
@@ -742,7 +898,11 @@ fn markup_add(call: &Call) -> McpResult<Value> {
     call.confine_sidecar(&file)?;
     let d = call.load(&file)?;
     let id = defect.id.clone();
+    let around = Aabb::from_points(defect.points.iter().map(|&[x, y]| Point::new(x, y)));
+    let seen = format!("defect {} added", defect.code);
     let etag = append_defect(&file, d.unit, defect).map_err(failed)?;
+    call.saw(Some(&file), "", around, seen);
+    call.seen.borrow_mut().reload_markup = true;
     Ok(json!({ "id": id, "etag": etag }))
 }
 
@@ -859,7 +1019,28 @@ fn export(call: &Call) -> McpResult<Value> {
         (ExportKind::SheetsXlsx, _) => write_sheets_xlsx(&detect_sheets(&d).into(), &output),
     };
     let bytes = written.and_then(|()| Ok(std::fs::metadata(&output)?.len()));
-    Ok(json!({ "output": output, "bytes": bytes.map_err(failed)? }))
+    let bytes = bytes.map_err(failed)?;
+    let name = output.file_name().unwrap_or_default().to_string_lossy();
+    call.saw(Some(&file), "", None, format!("exported {name}"));
+    Ok(json!({ "output": output, "bytes": bytes }))
+}
+
+// ── Viewer tool ─────────────────────────────────────────────────────────────
+
+fn focus(call: &Call) -> McpResult<Value> {
+    let name = call.args.required_str("file")?;
+    let file = call.confine(Path::new(&name))?;
+    let layout = call.args.optional_str("layout")?.unwrap_or_default();
+    let note = call.args.optional_str("note")?.unwrap_or_default();
+    let bbox = call.bbox()?;
+    // `Aabb::new` takes the corners as given, and the viewer cannot fly to an inverted box.
+    if bbox.is_some_and(Aabb::is_empty) {
+        return Err(McpError::invalid_params(
+            "'bbox': expected [min_x, min_y, max_x, max_y] with min_x <= max_x and min_y <= max_y",
+        ));
+    }
+    call.saw(Some(&file), &layout, bbox, note.clone());
+    Ok(json!({ "focused": true, "file": name, "note": note }))
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────────────

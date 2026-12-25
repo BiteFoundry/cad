@@ -141,7 +141,8 @@ enum Command {
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
     },
-    /// Serve the local Canvas 2D browser viewer, markup API, and read-only HTTP /mcp endpoint.
+    /// Serve the local Canvas 2D browser viewer, markup API, and HTTP /mcp endpoint, which the
+    /// viewer follows live and which is read-only unless --mcp-allow-write is given.
     Serve {
         /// DWG/DXF drawing or folder of drawings to open; without one the workspace starts empty.
         file: Option<PathBuf>,
@@ -161,6 +162,10 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
+        /// Also offer cad_markup_add and cad_export on HTTP /mcp. cad_export replaces a file of
+        /// the same extension inside --root.
+        #[arg(long)]
+        mcp_allow_write: bool,
     },
     /// Extract block attributes (including title blocks) across a drawing or folder into Excel.
     Attrs {
@@ -313,7 +318,7 @@ fn check_output_collisions(inputs: &[&Path], outputs: &[&Path]) -> Result<()> {
 
 fn main() -> Result<()> {
     let Some(cmd) = Cli::parse().cmd else {
-        return run_serve(None, None, 0, true, None, None);
+        return run_serve(None, None, 0, true, None, None, false);
     };
     match cmd {
         Command::Info {
@@ -396,7 +401,8 @@ fn main() -> Result<()> {
             open,
             root,
             input_unit,
-        } => run_serve(file, diff, port, open, root, input_unit),
+            mcp_allow_write,
+        } => run_serve(file, diff, port, open, root, input_unit, mcp_allow_write),
         Command::Attrs {
             path,
             xlsx,
@@ -459,6 +465,7 @@ fn run_serve(
     open: bool,
     root: Option<PathBuf>,
     input_unit: Option<Unit>,
+    mcp_allow_write: bool,
 ) -> Result<()> {
     let root = match (root, &file) {
         (Some(root), _) => root,
@@ -478,6 +485,7 @@ fn run_serve(
         port,
         open,
         root,
+        mcp_allow_write,
     }))
 }
 

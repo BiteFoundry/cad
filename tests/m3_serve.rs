@@ -52,6 +52,7 @@ impl Server {
             port: 0,
             open: false,
             root: file.parent().unwrap().to_path_buf(),
+            mcp_allow_write: false,
         };
         let (addr, token, _task) = runtime.block_on(start_test_server(args)).unwrap();
         assert!(addr.ip().is_loopback() && addr.port() != 0);
@@ -236,6 +237,9 @@ fn api_and_mcp_need_the_token_and_a_local_origin() {
         ("GET", "/api/attrs"),
         ("GET", "/api/grep"),
         ("POST", "/api/export"),
+        ("GET", "/api/agent-events"),
+        ("GET", "/api/agent-info"),
+        ("POST", "/api/agent-open"),
         ("POST", "/mcp"),
     ] {
         assert_eq!(

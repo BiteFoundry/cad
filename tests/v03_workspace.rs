@@ -56,6 +56,7 @@ fn serve_args(file: Option<&Path>, diff_old: Option<&Path>) -> ServeArgs {
         port: 0,
         open: false,
         root: Path::new(env!("CARGO_TARGET_TMPDIR")).to_path_buf(),
+        mcp_allow_write: false,
     }
 }
 
