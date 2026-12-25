@@ -210,3 +210,101 @@ test("drawCadv draws Paper Space fills, segments, and texts strictly after Model
   const firstRedFillIdx = ops.findIndex(([op, c]) => op === "fill" && c === "red");
   assert.deepEqual(ops[firstRedFillIdx - 1], ["xform", 1, 0, 0, 1, 0, 0]);
 });
+
+/** A viewport of six styles, each with a hatch, a text and as many segments as its index plus one. */
+function diffViewport(states, paperStyleStart = 0) {
+  const w = writer();
+  const segments = states.flatMap((_, style) => Array.from({ length: style + 1 }, (_, n) => [style * 10 + n, style, style * 10 + n + 0.5, style, style]));
+  header(w, { counts: [states.length, segments.length, states.length, states.length], paperStyleStart });
+  for (const state of states) {
+    w.u32(0x0000_00ff);
+    w.f32(1.0);
+    w.u8(0);
+    w.u8(state);
+    w.u16(0);
+  }
+  for (const [x0, y0, x1, y1, style] of segments) {
+    [x0, y0, x1, y1].forEach(w.f32);
+    w.u32(style);
+  }
+  states.forEach((_, style) => {
+    w.u32(style);
+    w.u32(1);
+    w.u32(3);
+    for (const v of [0, 0, 1, 0, 1, 1]) w.f32(v);
+  });
+  states.forEach((_, style) => {
+    [style, 0, 1, 0].forEach(w.f32);
+    w.u32(style);
+    w.raw([0, 0, 0, 0]);
+    w.u32(1);
+    w.raw(new TextEncoder().encode(String(style)));
+  });
+  return parseCadv(w.buffer());
+}
+
+/** What drawCadv draws of `cadv` by style name: hatches, texts, and of each stroke the x where every segment starts. */
+function drawnBy(cadv, diffFilter) {
+  const drawn = { fills: [], strokes: [], texts: [] };
+  let starts = [];
+  const ctx = {
+    setLineDash() {},
+    setTransform() {},
+    beginPath() { starts = []; },
+    moveTo(x) { starts.push(x); },
+    lineTo() {},
+    fill() { drawn.fills.push(this.fillStyle); },
+    stroke() { drawn.strokes.push([this.strokeStyle, starts]); },
+    fillText() { drawn.texts.push(this.fillStyle); },
+  };
+  const options = {
+    width: 100, height: 100, k: 1, left: 0, bottom: 100, dpr: 1, colors: cadv.styles.map((_, i) => `s${i}`), dashes: [[]],
+    font: "sans-serif", capHeightEm: 0.72, descender: 0.35, linePitch: 5 / 3,
+    createPath: () => ({ moveTo() {}, lineTo() {}, closePath() {} }),
+  };
+  drawCadv(ctx, cadv, diffFilter === undefined ? options : { ...options, diffFilter });
+  return drawn;
+}
+/** The stroke of style `i` of diffViewport: i + 1 segments that start at 10i, 10i + 1, … */
+const run = (i) => [`s${i}`, Array.from({ length: i + 1 }, (_, n) => i * 10 + n)];
+
+test("drawCadv draws every diff status when no filter is given", () => {
+  // unchanged, added, removed, modified, layer changed, and unchanged again after them.
+  const cadv = diffViewport([0, 1, 2, 3, 4, 0]);
+  const all = ["s0", "s1", "s2", "s3", "s4", "s5"];
+  for (const filter of [undefined, null, new Set(["added", "removed", "modified", "layer_changed"])]) {
+    const drawn = drawnBy(cadv, filter);
+    assert.deepEqual([drawn.fills, drawn.texts], [all, all]);
+    assert.deepEqual(drawn.strokes, [0, 1, 2, 3, 4, 5].map(run));
+  }
+});
+
+test("drawCadv skips the hatches, segments and texts of a hidden diff status and keeps later segments in step", () => {
+  const cadv = diffViewport([0, 1, 2, 3, 4, 0]);
+  const cases = [
+    [["added", "modified"], [0, 1, 3, 5]],
+    [["removed", "layer_changed"], [0, 2, 4, 5]],
+    [["added", "removed", "modified"], [0, 1, 2, 3, 5]],
+    [["layer_changed"], [0, 4, 5]],
+    // Nothing of a change is shown: what is unchanged is drawn all the same.
+    [[], [0, 5]],
+  ];
+  for (const [shown, styles] of cases) {
+    const drawn = drawnBy(cadv, new Set(shown));
+    const names = styles.map((i) => `s${i}`);
+    assert.deepEqual([drawn.fills, drawn.texts], [names, names], `${shown}`);
+    // Each stroke holds the segments of its own style and no other.
+    assert.deepEqual(drawn.strokes, styles.map(run), `${shown}`);
+  }
+});
+
+test("drawCadv ends cleanly on a hidden last style and filters each side of the Paper Space split", () => {
+  const last = drawnBy(diffViewport([0, 3, 2]), new Set(["modified"]));
+  assert.deepEqual(last.strokes, [run(0), run(1)]);
+  assert.deepEqual([last.fills, last.texts], [["s0", "s1"], ["s0", "s1"]]);
+
+  // Styles 0 to 2 are of Model Space and 3 to 5 of Paper Space: a hidden run ends the first pass and starts the second.
+  const split = drawnBy(diffViewport([0, 1, 2, 2, 1, 0], 3), new Set(["added"]));
+  assert.deepEqual(split.strokes, [run(0), run(1), run(4), run(5)]);
+  assert.deepEqual([split.fills, split.texts], [["s0", "s1", "s4", "s5"], ["s0", "s1", "s4", "s5"]]);
+});

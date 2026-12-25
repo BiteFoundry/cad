@@ -596,15 +596,17 @@ input[type="checkbox"] { accent-color: var(--accent-signal); width: 13px; height
 #diff-counts {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  margin-right: 4px;
+  margin-left: -4px;
   font: 600 11.5px/1 var(--mono);
 }
+/* Each count shows or hides its changes. With its border, a count takes the room it had as plain text 8px apart. */
+#diff-counts button { padding: 4px 3px; border-radius: 5px; }
+#diff-counts button[aria-pressed="false"] { color: var(--muted); font-weight: 500; text-decoration: line-through; }
 #diff-counts .added { color: var(--added); }
 #diff-counts .removed { color: var(--removed); }
 #diff-counts .modified { color: var(--modified); }
 #diff-counts .layer_changed { color: var(--layer-changed); }
-#diff-counts .none { color: var(--muted); font-weight: 500; }
+#diff-counts .none { padding: 0 4px; color: var(--muted); font-weight: 500; }
 
 /* ── Main Split Workspace ─────────────────────────────────────────────────── */
 
@@ -664,7 +666,8 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 .count { font: 500 11px/1 var(--mono); color: var(--muted); }
 
 #side-compare section + section { border-top: 1px solid var(--rule); }
-#sheets { border-bottom: 1px solid var(--rule); }
+#sheets, #tables { border-bottom: 1px solid var(--rule); }
+#tables .pane-actions { grid-template-columns: 1fr; }
 .lint-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .lint-chip {
   padding: 3px 7px;
@@ -1000,7 +1003,7 @@ summary:hover { color: var(--text); }
 .badge { font-size: 12px; font-weight: 600; fill: #fff; stroke: var(--kind); stroke-width: 6; paint-order: stroke; }
 .draft { fill: rgb(209 52 56 / 0.14); stroke: #d13438; stroke-width: 2; stroke-dasharray: 6 4; }
 .pick { fill: var(--pick-fill); stroke: var(--accent-signal); stroke-width: 1.5; }
-.cluster { fill: none; stroke: var(--modified); stroke-width: 1.5; stroke-dasharray: 8 5; }
+.cluster { fill: none; stroke: var(--modified); stroke-width: 1.5; }
 .diff-pin { cursor: pointer; }
 .diff-pin circle { fill: var(--panel); stroke: var(--modified); stroke-width: 1.75; }
 .diff-pin text { fill: var(--modified); font: 700 11px/1 var(--mono); text-anchor: middle; dominant-baseline: central; pointer-events: none; }

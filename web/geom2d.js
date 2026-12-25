@@ -47,6 +47,38 @@ export function gridStepForScale(scale) {
 }
 
 /**
+ * SVG path data of a revision cloud around `corners`, the screen points of a box in either winding:
+ * each edge is cut into at most 200 arcs, each at most `chord` long, that bulge a quarter of their
+ * length away from the centroid. "" when no edge has a length.
+ */
+export function cloudPath(corners, chord = 12) {
+  const cx = corners.reduce((sum, p) => sum + p[0], 0) / corners.length;
+  const cy = corners.reduce((sum, p) => sum + p[1], 0) / corners.length;
+  const at = (x, y) => `${Math.round(x * 100) / 100},${Math.round(y * 100) / 100}`;
+  let d = "";
+  corners.forEach(([ax, ay], i) => {
+    const [bx, by] = corners[(i + 1) % corners.length];
+    const len = Math.hypot(bx - ax, by - ay);
+    if (!(len > 1e-3)) return;
+    const count = Math.min(200, Math.max(1, Math.ceil(len / chord)));
+    const step = len / count;
+    const [ux, uy] = [(bx - ax) / len, (by - ay) / len];
+    // Of the two normals of the edge, the one that points away from the centroid.
+    const out = -uy * ((ax + bx) / 2 - cx) + ux * ((ay + by) / 2 - cy) > 0 ? 1 : -1;
+    const [nx, ny] = [-uy * out, ux * out];
+    const k = (5 * step) / 12;
+    if (!d) d = `M${at(ax, ay)}`;
+    for (let j = 0; j < count; j++) {
+      const [x0, y0] = [ax + ux * step * j, ay + uy * step * j];
+      const [x3, y3] = [ax + ux * step * (j + 1), ay + uy * step * (j + 1)];
+      d += `C${at(x0 + k * (0.6 * ux + 0.8 * nx), y0 + k * (0.6 * uy + 0.8 * ny))} `
+        + `${at(x3 - k * (0.6 * ux - 0.8 * nx), y3 - k * (0.6 * uy - 0.8 * ny))} ${at(x3, y3)}`;
+    }
+  });
+  return d && `${d}Z`;
+}
+
+/**
  * The end or the middle of a segment of the viewport `cadv` nearest to `worldPt` and within
  * `tolWorld` of it, as `{ point, kind: "end" | "mid" }`, or null. An end is taken unless a
  * middle is more than `endPriorityWorld` nearer. Curves count as the segments they were drawn with.

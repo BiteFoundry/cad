@@ -217,6 +217,13 @@
             <button id="sheets-xlsx" class="subtle-btn" data-i18n="sheetsRegisterXlsx">Register Excel</button>
           </div>
         </section>
+        <section id="tables" hidden>
+          <div class="pane-head"><h2 id="tables-title">Tables</h2></div>
+          <ul class="jump-list" id="table-list"></ul>
+          <div class="pane-actions">
+            <button id="tables-export" class="subtle-btn" data-i18n="tablesExcel">Tables Excel</button>
+          </div>
+        </section>
         <div class="pane-head"><h2 data-i18n="paneAttrs">Block Attributes</h2></div>
         <div class="pane-body">
           <div class="scope" id="attr-scope">
@@ -352,8 +359,10 @@
 <div id="export-menu" popover role="menu" aria-label="Export" data-i18n-aria="exportMenuAria">
   <button role="menuitem" data-kind="diff_pdf" data-i18n="expDiffPdf">Diff Overlay PDF</button>
   <button role="menuitem" data-kind="diff_xlsx" data-i18n="expDiffXlsx">Diff &amp; Takeoff Excel (6 sheets)</button>
+  <button role="menuitem" data-kind="diff_docx" data-i18n="expDiffDocx">Revision Summary DOCX</button>
   <button role="menuitem" data-kind="takeoff_xlsx" data-i18n="expTakeoffXlsx">Quantity Takeoff Excel</button>
   <button role="menuitem" data-kind="attrs_xlsx" data-i18n="expAttrsXlsx">Block Attributes Excel</button>
+  <button role="menuitem" data-kind="tables_xlsx" data-i18n="expTablesXlsx">Tables Excel</button>
   <button role="menuitem" data-kind="drawing_pdf" data-i18n="expDrawingPdf">Vector Drawing PDF</button>
   <button role="menuitem" data-kind="lint_xlsx" data-i18n="expLintXlsx">Lint Report Excel</button>
   <button role="menuitem" data-kind="sheets_pdf" data-i18n="expSheetsPdf">Split Sheets PDF</button>

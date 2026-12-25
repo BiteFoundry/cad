@@ -1,6 +1,6 @@
 import { drawCadv, parseCadv } from "./cadv.js";
 import {
-  adjustCadColor, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
+  adjustCadColor, cloudPath, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, lintMessage, lintTitle, locale, setLang, t } from "./i18n.js";
@@ -432,6 +432,7 @@ function draw(cadv, view, dpr) {
   canvas.style.width = `${width / dpr}px`;
   canvas.style.height = `${height / dpr}px`;
   const ctx = canvas.getContext("2d");
+  const tab = cur();
   // Payload coordinates start at the lower left corner of the view without its overscan.
   drawCadv(ctx, cadv, {
     width,
@@ -446,6 +447,8 @@ function draw(cadv, view, dpr) {
     capHeightEm: CAP_HEIGHT_EM,
     descender: DESCENDER,
     linePitch: LINE_PITCH,
+    // The status chips of the diff bar hide changes of what was fetched already.
+    diffFilter: tab.mode === "diff" ? tab.diffStatuses : null,
   });
 }
 
@@ -462,17 +465,23 @@ function paintOverlay() {
   const { cam } = tab;
   const nodes = [];
   const path = (points) => points.map((p) => toScreen(p).join(",")).join(" ");
-  const rect = (box, name) => {
+  const corners = (box) => {
     const pad = 3 / cam.scale;
     const [x0, y0, x1, y1] = [box.min_x - pad, box.min_y - pad, box.max_x + pad, box.max_y + pad];
-    nodes.push(svg("polygon", { points: path([[x0, y1], [x1, y1], [x1, y0], [x0, y0]]), class: name }));
+    return [[x0, y1], [x1, y1], [x1, y0], [x0, y0]];
   };
+  const rect = (box, name) => nodes.push(svg("polygon", { points: path(corners(box)), class: name }));
 
   // Defects, revision callout pins, and diff clusters are of Model Space.
   const inModel = tab.layout === "Model";
-  if (inModel && tab.mode === "diff" && tab.cluster >= 0) rect(tab.info.clusters[tab.cluster], "cluster");
+  const cluster = inModel && tab.mode === "diff" && tab.cluster >= 0 ? tab.info.clusters[tab.cluster] : null;
+  // The chosen area of changes wears a revision cloud, as it does in the Diff PDF.
+  if (cluster && clusterShown(tab, cluster)) {
+    nodes.push(svg("path", { d: cloudPath(corners(cluster).map(toScreen), 12), class: "cluster" }));
+  }
   if (inModel && tab.info.diff_mode && tab.mode === "diff" && tab.info.text_changes?.length) {
     tab.info.text_changes.forEach((c, i) => {
+      if (!tab.diffStatuses.has(textChangeStatus(c))) return;
       const anchor = c.bbox ? [c.bbox.min_x, c.bbox.max_y] : [c.x, c.y];
       const [sx, sy] = toScreen(anchor);
       if (sx < -24 || sy < -24 || sx > stage.clientWidth + 24 || sy > stage.clientHeight + 24) return;
@@ -1349,6 +1358,7 @@ const EXPORTS = {
   diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
   drawing_pdf: ".pdf", report_docx: "-report.docx", report_pdf: "-report.pdf",
   lint_xlsx: "-lint.xlsx", sheets_pdf: "-sheets.pdf", sheets_xlsx: "-sheets.xlsx",
+  tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx",
 };
 
 async function exportFile(kind) {
@@ -1821,29 +1831,41 @@ function focusTextChange(tab, index) {
   tab.selectedChangeIdx = index;
   setLayout(tab, "Model");
   flyTo(tab, textChangeBox(tab.info, c));
-  const buttons = $("change-list").querySelectorAll("button");
-  buttons.forEach((b, idx) => b.classList.toggle("is-selected-item", idx === index));
+  // A row is the change it names, whichever rows the status chips leave around it.
+  for (const b of $("change-list").querySelectorAll("button")) {
+    b.classList.toggle("is-selected-item", Number(b.dataset.change) === index);
+  }
   requestPaint();
 }
 
+/** The statuses of a change that the chips of the diff bar show or hide: see toggleDiffStatus. */
+const DIFF_STATUSES = ["added", "removed", "modified", "layer_changed"];
+const textChangeStatus = (c) => (c.old_text === null ? "added" : c.new_text === null ? "removed" : "modified");
+/** Whether a cluster has a change of a status that is shown. */
+const clusterShown = (tab, c) => DIFF_STATUSES.some((status) => tab.diffStatuses.has(status) && c[status] > 0);
+
+/** The changed texts and the areas of changes that the status chips show, each under the number it has among all of them. */
 function renderCompare(tab) {
   const { text_changes: changes = [], clusters = [] } = tab?.info ?? {};
+  const shownChanges = changes.map((c, i) => [c, i]).filter(([c]) => tab.diffStatuses.has(textChangeStatus(c)));
+  const shownClusters = clusters.map((c, i) => [c, i]).filter(([c]) => clusterShown(tab, c));
   $("compare-empty").hidden = tab?.info.diff_mode ?? false;
   $("changes").hidden = !changes.length;
   $("zones").hidden = !clusters.length;
   const value = ({ old_text, new_text }) =>
     old_text === null ? `+${new_text}` : new_text === null ? `-${old_text}` : `${old_text} → ${new_text}`;
-  $("change-count").textContent = t("countUnit", { n: num(changes.length, 0) });
-  $("change-list").replaceChildren(...changes.map((c, i) => {
+  $("change-count").textContent = t("countUnit", { n: num(shownChanges.length, 0) });
+  $("change-list").replaceChildren(...shownChanges.map(([c, i]) => {
     const li = jumpItem([
       el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
       el("span", { className: "layer", textContent: c.layer }),
     ], value(c), () => focusTextChange(tab, i), i + 1);
-    if (tab?.selectedChangeIdx === i) li.querySelector("button")?.classList.add("is-selected-item");
+    li.firstChild.dataset.change = i;
+    li.firstChild.classList.toggle("is-selected-item", tab.selectedChangeIdx === i);
     return li;
   }));
-  $("zone-count").textContent = t("zoneCountUnit", { n: num(clusters.length, 0) });
-  $("zone-list").replaceChildren(...clusters.map((c, i) =>
+  $("zone-count").textContent = t("zoneCountUnit", { n: num(shownClusters.length, 0) });
+  $("zone-list").replaceChildren(...shownClusters.map(([c, i]) =>
     jumpItem([c.item_count === 1 ? t("zoneChangeOne") : t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
 }
 
@@ -1893,6 +1915,21 @@ function renderSheets(tab) {
     })));
 }
 
+/** The tables found in the drawing in front, table objects and drawn grids alike: each goes to where it is. */
+function renderTables(tab) {
+  const tables = tab?.info.tables ?? [];
+  $("tables").hidden = !tables.length;
+  $("tables-title").textContent = t("tablesTitle", { n: num(tables.length, 0) });
+  $("table-list").replaceChildren(...tables.map((table, i) => jumpItem(
+    [[`${table.rows}×${table.cols}`, table.layout !== "Model" && table.layout,
+      t(table.source === "native" ? "tableSourceNative" : "tableSourceGrid")].filter(Boolean).join(" · ")],
+    table.title || t("tableUntitled", { n: i + 1 }),
+    () => {
+      if (table.layout !== tab.layout) setLayout(tab, table.layout, table.bbox);
+      else flyTo(tab, table.bbox);
+    })));
+}
+
 function renderDiffBar(tab) {
   const diff = tab?.info.diff_mode ?? false;
   $("diff-group").hidden = !diff;
@@ -1902,12 +1939,20 @@ function renderDiffBar(tab) {
     return;
   }
   const { diff_summary: summary, clusters } = tab.info;
-  const total = ["added", "removed", "modified", "layer_changed"].reduce((acc, k) => acc + (summary[k] ?? 0), 0);
+  const total = DIFF_STATUSES.reduce((acc, k) => acc + (summary[k] ?? 0), 0);
   wfDiff.textContent = num(total, 0);
   wfDiff.hidden = total === 0;
-  const counts = ["added", "removed", "modified", "layer_changed"]
-    .filter((status) => summary[status] > 0)
-    .map((status) => el("span", { className: status, textContent: `${diffLabel(status)} ${num(summary[status])}` }));
+  const counts = DIFF_STATUSES.filter((status) => summary[status] > 0).map((status) => {
+    const chip = el("button", {
+      type: "button",
+      className: status,
+      title: t("diffFilterTitle"),
+      textContent: `${diffLabel(status)} ${num(summary[status])}`,
+      onclick: () => toggleDiffStatus(tab, status),
+    });
+    chip.setAttribute("aria-pressed", tab.diffStatuses.has(status));
+    return chip;
+  });
   if (!counts.length) counts.push(el("span", { className: "none", textContent: t("noChanges") }));
   $("diff-counts").replaceChildren(...counts);
   $("diff-toggle").disabled = !tab.info.world_bbox;
@@ -1915,6 +1960,17 @@ function renderDiffBar(tab) {
   $("cluster-label").textContent = `${tab.cluster < 0 ? "–" : tab.cluster + 1} / ${clusters.length}`;
   $("cluster-prev").disabled = $("cluster-next").disabled = clusters.length === 0;
   $("swap").disabled = Boolean(tab.locked);
+}
+
+/** Show or hide the changes of one status on the canvas, among the pins and in the lists, from what was drawn last. */
+function toggleDiffStatus(tab, status) {
+  if (!tab.diffStatuses.delete(status)) tab.diffStatuses.add(status);
+  renderDiffBar(tab);
+  // The chip was made again: the keyboard stays on it.
+  $("diff-counts").querySelector(`.${status}`)?.focus();
+  renderCompare(tab);
+  if (lastCadv && frame) draw(lastCadv, frame, window.devicePixelRatio);
+  requestPaint();
 }
 
 function showCluster(tab, index) {
@@ -1956,6 +2012,8 @@ function createTabState(id, info) {
     mode: info.diff_mode ? "diff" : "normal",
     cluster: -1,
     selectedChangeIdx: -1,
+    /** The statuses of changes that are shown: see toggleDiffStatus. */
+    diffStatuses: new Set(DIFF_STATUSES),
     tool: "select",
     defectKind: "C",
     markup: { etag: null, file: { defects: [] } },
@@ -2242,6 +2300,7 @@ function renderActiveTab() {
   renderTakeoff(tab);
   renderLint(tab);
   renderSheets(tab);
+  renderTables(tab);
   renderCompare(tab);
   renderInspector();
   renderScopes();
@@ -2930,6 +2989,7 @@ const COMMANDS = [
   { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
   { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { openWorkflow("lint"); } },
   { alias: "SHEETS", labelKey: "cmdSHEETS", mode: "2d", run: () => { openWorkflow("attrs"); $("sidebar").scrollTop = 0; } },
+  { alias: "TABLES", labelKey: "cmdTABLES", mode: "2d", run: () => { openWorkflow("attrs"); $("tables").scrollIntoView({ block: "start" }); } },
   { alias: "DIFF", labelKey: "cmdDIFF", mode: "not3d", run: () => { openWorkflow("compare"); } },
   { alias: "START", labelKey: "cmdSTART", mode: "any", run: () => { showingStart = true; renderActiveTab(); } },
   { alias: "LAYISO", labelKey: "cmdLAYISO", mode: "2d", run: isolatePicked },
@@ -3043,9 +3103,9 @@ async function showAgentEvent(event) {
   const box = pad > 0
     ? { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad }
     : nearBox(world, tab.info.unit_to_m, bbox.min_x, bbox.min_y, layout !== "Model");
+  tab.agentFocus = { box: bbox, layout, expiresAt: performance.now() + AGENT_FOCUS_MS };
   if (layout !== tab.layout) setLayout(tab, layout, box);
   else flyTo(tab, box);
-  tab.agentFocus = { box: bbox, layout, expiresAt: performance.now() + AGENT_FOCUS_MS };
   // The paint after its time takes the mark away.
   setTimeout(requestPaint, AGENT_FOCUS_MS + 50);
 }
@@ -3315,6 +3375,7 @@ $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xl
 $("lint-export").addEventListener("click", () => run(() => exportFile("lint_xlsx")));
 $("sheets-pdf").addEventListener("click", () => run(() => exportFile("sheets_pdf")));
 $("sheets-xlsx").addEventListener("click", () => run(() => exportFile("sheets_xlsx")));
+$("tables-export").addEventListener("click", () => run(() => exportFile("tables_xlsx")));
 $("search-form").addEventListener("submit", (e) => {
   e.preventDefault();
   query = $("search-q").value.trim();
@@ -3329,7 +3390,8 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   for (const item of e.target.querySelectorAll("[data-kind]")) {
     const { kind } = item.dataset;
     item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode
-      : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount : tab);
+      : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount
+      : kind === "tables_xlsx" ? tab?.info.tables?.length : tab);
     if (kind === "sheets_pdf") item.textContent = t("expSheetsPdf") + (sheetCount ? ` (${num(sheetCount, 0)})` : "");
   }
   const editable = canEditMarkup(tab);

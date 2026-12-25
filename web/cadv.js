@@ -3,6 +3,8 @@
 const HEADER_BYTES = 48;
 const STYLE_BYTES = 12;
 const SEGMENT_BYTES = 20;
+/** The status that `diffState` of a style stands for: see DiffStatus in src/render.rs. 0 is unchanged. */
+const DIFF_STATUSES = [null, "added", "removed", "modified", "layer_changed"];
 
 /**
  * Coordinates are relative to (originX, originY), Y up, in drawing units.
@@ -90,10 +92,12 @@ export function parseCadv(buffer) {
  * Draw a parsed CADV payload onto a 2D canvas context. When `paperStyleStart` splits Model Space
  * viewports/frames from direct Paper Space entities, each pass draws fills → segments → texts so
  * opaque Paper Space hatches sit cleanly on top of Model Space lines and texts.
+ *
+ * `diffFilter`, when given, is the Set of the diff statuses to draw: what is unchanged is always drawn.
  */
 export function drawCadv(ctx, cadv, {
   width, height, k, left, bottom, dpr, colors, dashes, font, capHeightEm, descender, linePitch,
-  createPath = () => new Path2D(),
+  createPath = () => new Path2D(), diffFilter = null,
 }) {
   const split = cadv.paperStyleStart > 0 && cadv.paperStyleStart < cadv.styles.length
     ? cadv.paperStyleStart
@@ -101,10 +105,12 @@ export function drawCadv(ctx, cadv, {
   const passes = split ? [[0, split], [split, cadv.styles.length]] : [[0, cadv.styles.length]];
   const { segF32: xy, segU32: ids } = cadv;
   let segAt = 0;
+  const hidden = cadv.styles.map(({ diffState }) =>
+    Boolean(diffFilter && DIFF_STATUSES[diffState] && !diffFilter.has(DIFF_STATUSES[diffState])));
 
   for (const [lo, hi] of passes) {
     for (const { styleId, loops } of cadv.fills) {
-      if (styleId < lo || styleId >= hi) continue;
+      if (styleId < lo || styleId >= hi || hidden[styleId]) continue;
       const path = createPath();
       for (const loop of loops) {
         path.moveTo(left + loop[0] * k, bottom - loop[1] * k);
@@ -118,6 +124,11 @@ export function drawCadv(ctx, cadv, {
     ctx.lineJoin = "round";
     while (segAt < ids.length && ids[segAt + 4] < hi) {
       const id = ids[segAt + 4];
+      if (hidden[id]) {
+        // Segments are one run by style: the styles after a hidden one start where its run ends.
+        while (segAt < ids.length && ids[segAt + 4] === id) segAt += 5;
+        continue;
+      }
       const style = cadv.styles[id];
       const dashed = style.dash > 0;
       ctx.strokeStyle = colors[id];
@@ -146,7 +157,7 @@ export function drawCadv(ctx, cadv, {
     }
 
     for (const text of cadv.texts) {
-      if (text.styleId < lo || text.styleId >= hi) continue;
+      if (text.styleId < lo || text.styleId >= hi || hidden[text.styleId]) continue;
       const size = text.height * k;
       const lines = text.text.split("\n");
       const below = (lines.length - 1) * linePitch;

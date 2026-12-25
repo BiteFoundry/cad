@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  adjustCadColor, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
+  adjustCadColor, cloudPath, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 
@@ -185,4 +185,92 @@ test("adjustCadColor gives whole channels within 0..255 for every color", () => 
     assert.equal(out.length, 3);
     assert.ok(out.every((c) => Number.isInteger(c) && c >= 0 && c <= 255), `${[r, g, b]} gave ${out}`);
   }
+});
+
+/** The arcs of a cloud path as [p0, p1, p2, p3], and whether it is one closed loop. */
+function cloudArcs(d) {
+  const [, start, rest] = d.match(/^M(\S+?)(C.*)Z$/);
+  const point = (s) => s.split(",").map(Number);
+  let at = point(start);
+  const arcs = rest.slice(1).split("C").map((arc) => {
+    const [p1, p2, p3] = arc.split(" ").map(point);
+    const from = at;
+    at = p3;
+    return [from, p1, p2, p3];
+  });
+  return { arcs, closed: at[0] === point(start)[0] && at[1] === point(start)[1] };
+}
+/** The point of a cubic Bézier arc at its middle. */
+const arcMid = ([p0, p1, p2, p3]) => [0, 1].map((i) => (p0[i] + 3 * p1[i] + 3 * p2[i] + p3[i]) / 8);
+const turn = ([x, y], rad) => [x * Math.cos(rad) - y * Math.sin(rad), x * Math.sin(rad) + y * Math.cos(rad)];
+/** A 120 by 60 box about the origin, as screen corners. */
+const BOX = [[-60, -30], [60, -30], [60, 30], [-60, 30]];
+/** How far outside that box a point is: negative when inside. */
+const outsideBox = ([x, y]) => Math.max(Math.abs(x) - 60, Math.abs(y) - 30);
+
+test("cloudPath scallops every edge of a box away from its inside", () => {
+  for (const corners of [BOX, [...BOX].reverse()]) {
+    const d = cloudPath(corners);
+    assert.equal(d.match(/M/g).length, 1);
+    const { arcs, closed } = cloudArcs(d);
+    assert.ok(closed, "the last arc ends where the first starts");
+    // ceil(120 / 12) and ceil(60 / 12) arcs, twice.
+    assert.equal(arcs.length, 30);
+    for (const arc of arcs) {
+      const [p0, p1, p2, p3] = arc;
+      near([Math.hypot(p3[0] - p0[0], p3[1] - p0[1])], [12], 0.02);
+      near([outsideBox(p0), outsideBox(p3)], [0, 0], 0.02);
+      // Both handles and the middle of the arc are out of the box, the middle by a quarter of the chord.
+      assert.ok(outsideBox(p1) > 3.9 && outsideBox(p2) > 3.9, `handles of ${arc} point inward`);
+      near([outsideBox(arcMid(arc))], [3], 0.02);
+    }
+  }
+});
+
+test("cloudPath bulges outward at any turn of the view, in either winding", () => {
+  // The sides are no multiple of this chord, so the count of arcs does not hang on a rounding error of a turned length.
+  const flat = cloudArcs(cloudPath(BOX, 13)).arcs;
+  assert.equal(flat.length, 30);
+  for (const rad of [0.3, Math.PI / 4, QUARTER, 2.4, Math.PI, 4, 5.9]) {
+    const move = (p) => turn(p, rad).map((v, i) => v + [400, 300][i]);
+    const back = ([x, y]) => turn([x - 400, y - 300], -rad);
+    const turned = cloudArcs(cloudPath(BOX.map(move), 13));
+    assert.ok(turned.closed);
+    assert.equal(turned.arcs.length, 30);
+    turned.arcs.forEach((arc, i) => {
+      near([outsideBox(back(arcMid(arc)))], [3], 0.03);
+      // The cloud turns with its box: no edge flips to the inside.
+      arc.forEach((p, k) => near(back(p), flat[i][k], 0.03));
+    });
+    for (const arc of cloudArcs(cloudPath(BOX.map(move).reverse(), 13)).arcs) near([outsideBox(back(arcMid(arc)))], [3], 0.03);
+  }
+});
+
+test("cloudPath takes the chord as the longest arc and gives an edge at least one", () => {
+  assert.equal(cloudArcs(cloudPath(BOX, 24)).arcs.length, 16);
+  // 125 is not a multiple of 12: eleven arcs, each shorter than the chord.
+  const uneven = cloudArcs(cloudPath([[0, 0], [125, 0], [125, 5], [0, 5]]));
+  assert.equal(uneven.arcs.length, 11 + 1 + 11 + 1);
+  near([uneven.arcs[0][3][0]], [125 / 11], 0.01);
+  assert.ok(uneven.closed);
+});
+
+test("cloudPath of a box without a size is empty, and a line still closes", () => {
+  assert.equal(cloudPath([[5, 5], [5, 5], [5, 5], [5, 5]]), "");
+  assert.equal(cloudPath([[5, 5], [5.0005, 5], [5.0005, 5.0005], [5, 5.0005]]), "");
+  // Two of the edges have no length: the other two bulge to either side of the line.
+  const line = cloudArcs(cloudPath([[0, 0], [24, 0], [24, 0], [0, 0]]));
+  assert.ok(line.closed);
+  assert.deepEqual(line.arcs.map((arc) => Math.sign(arcMid(arc)[1])), [-1, -1, 1, 1]);
+});
+
+test("cloudPath caps a huge box at 200 arcs an edge", () => {
+  const d = cloudPath([[-1e6, -5e5], [1e6, -5e5], [1e6, 5e5], [-1e6, 5e5]]);
+  const { arcs, closed } = cloudArcs(d);
+  assert.equal(arcs.length, 800);
+  assert.ok(closed);
+  assert.ok(!/NaN|Infinity/.test(d));
+  // A box that needs 201 arcs a side at the default chord gets 200.
+  assert.equal(cloudArcs(cloudPath([[0, 0], [2412, 0], [2412, 2412], [0, 2412]])).arcs.length, 800);
+  assert.equal(cloudArcs(cloudPath([[0, 0], [2388, 0], [2388, 2388], [0, 2388]])).arcs.length, 796);
 });
