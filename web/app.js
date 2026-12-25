@@ -3208,7 +3208,8 @@ const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitiz
 const isMutationEvent = (event) => Boolean(event?.mutated || event?.reload_markup || AGENT_MUTATE_TOOLS.has(event?.tool));
 /** What a step of the agent means, as its colour: a look, a change, findings, or a clean audit. A step that names none is a look or a change. */
 const AGENT_TONES = ["inspect", "edit", "warn", "pass"];
-const TONE_COLORS = { edit: "#ea580c", warn: "#dc2626", pass: "#059669" };
+const TONE_VARS = { edit: "--modified", warn: "--removed", pass: "--pass" };
+const toneColor = (tone, fallback) => (TONE_VARS[tone] ? getComputedStyle(document.documentElement).getPropertyValue(TONE_VARS[tone]).trim() || fallback : fallback);
 const eventTone = (event) => (AGENT_TONES.includes(event?.tone) ? event.tone : isMutationEvent(event) ? "edit" : "inspect");
 function setToneClasses(node, tone) {
   node.classList.toggle("is-mutated", tone === "edit");
@@ -3415,7 +3416,7 @@ async function pipAgent2d(event) {
   if (event.bbox) {
     // Where the agent looked or edited, matching the main stage indicator.
     const b = event.bbox;
-    ctx.strokeStyle = TONE_COLORS[tone] ?? getComputedStyle(pip).color;
+    ctx.strokeStyle = toneColor(tone, getComputedStyle(pip).color);
     ctx.lineWidth = 2 * dpr;
     ctx.setLineDash([7 * dpr, 4 * dpr]);
     ctx.strokeRect((b.min_x - cam.x) * k, (cam.y - b.max_y) * k, (b.max_x - b.min_x) * k, (b.max_y - b.min_y) * k);
@@ -3972,13 +3973,15 @@ async function byokTool(name, args) {
 }
 
 /** One turn: the prompt goes out with what was said before, and the answer and the tools on its way are listed. */
-async function sendByok() {
-  const [provider, apiKey, text] = [$("byok-provider").value, $("byok-key").value.trim(), $("byok-prompt").value.trim()];
+async function sendByok(promptOverride, displayText) {
+  const rawPrompt = typeof promptOverride === "string" ? promptOverride : $("byok-prompt").value;
+  const [provider, apiKey, text] = [$("byok-provider").value, $("byok-key").value.trim(), rawPrompt.trim()];
   if (!apiKey || !text || byokStop) return;
   byok.saveByokKey(provider, apiKey);
   byokMessages.push({ role: "user", text });
-  byokSay("user", text);
-  $("byok-prompt").value = "";
+  $("byok-drawer").classList.add("has-history");
+  byokSay("user", displayText || text);
+  if (typeof promptOverride !== "string") $("byok-prompt").value = "";
   byokStop = new AbortController();
   $("byok-send").hidden = true;
   $("byok-stop").hidden = false;

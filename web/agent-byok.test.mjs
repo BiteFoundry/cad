@@ -708,3 +708,28 @@ test("markdown parser splits headings, lists, fenced code, paragraphs, and inlin
     { type: "strong", children: [{ type: "code", text: "file.dxf" }, { type: "text", text: " check" }] },
   ]);
 });
+
+test("markdown parser parses GFM tables, horizontal rules, and blockquotes cleanly", () => {
+  const md = [
+    "Summary:",
+    "| Element | Dimensions |",
+    "| :--- | ---: |",
+    "| **Deck** | `130 × 12 m` |",
+    "| Pylons | 48 m |",
+    "---",
+    "> Verified `0` lint findings.",
+  ].join("\n");
+  assert.deepEqual(parseMarkdownBlocks(md), [
+    { type: "p", text: "Summary:" },
+    {
+      type: "table",
+      headers: ["Element", "Dimensions"],
+      rows: [
+        ["**Deck**", "`130 × 12 m`"],
+        ["Pylons", "48 m"],
+      ],
+    },
+    { type: "hr" },
+    { type: "quote", text: "Verified `0` lint findings." },
+  ]);
+});

@@ -560,11 +560,29 @@ export function parseInlineMarkdown(text) {
   return tokens;
 }
 
-/** Parse block markdown (fenced code, headings, ul/ol lists, paragraphs) into structured blocks. */
+const splitTableRow = (line) =>
+  line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.replace(/\\\|/g, "|").trim());
+
+const isTableSep = (line) => /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(line);
+const isHr = (line) => /^\s*(?:[-*_]\s*){3,}$/.test(line);
+
+/** Parse block markdown (fenced code, GFM tables, hr, blockquotes, headings, ul/ol lists, paragraphs) into structured blocks. */
 export function parseMarkdownBlocks(text) {
   const blocks = [];
   const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
+  const startsBlock = (idx) => {
+    const ln = lines[idx];
+    if (!ln || !ln.trim()) return true;
+    if (ln.trimStart().startsWith("```") || isHr(ln) || /^\s*>\s?/.test(ln)) return true;
+    if (/^\s*(?:#{1,6}|[-*•]|\d+\.)\s+/.test(ln)) return true;
+    return ln.includes("|") && idx + 1 < lines.length && isTableSep(lines[idx + 1]);
+  };
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) {
@@ -577,6 +595,28 @@ export function parseMarkdownBlocks(text) {
       while (i < lines.length && !lines[i].trimStart().startsWith("```")) code.push(lines[i++]);
       if (i < lines.length) i += 1;
       blocks.push({ type: "codeblock", text: code.join("\n") });
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|") && !lines[i].trimStart().startsWith("```")) {
+        const cells = splitTableRow(lines[i++]);
+        rows.push(headers.map((_, col) => cells[col] ?? ""));
+      }
+      blocks.push({ type: "table", headers, rows });
+      continue;
+    }
+    if (isHr(line)) {
+      blocks.push({ type: "hr" });
+      i += 1;
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      const quoted = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) quoted.push(lines[i++].replace(/^\s*>\s?/, ""));
+      blocks.push({ type: "quote", text: quoted.join("\n") });
       continue;
     }
     const heading = line.match(/^\s*#{1,6}\s+(.+)$/);
@@ -602,12 +642,7 @@ export function parseMarkdownBlocks(text) {
       continue;
     }
     const para = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !lines[i].trimStart().startsWith("```") &&
-      !/^\s*(?:#{1,6}|[-*•]|\d+\.)\s+/.test(lines[i])
-    ) {
+    while (i < lines.length && !startsBlock(i)) {
       para.push(lines[i++]);
     }
     blocks.push({ type: "p", text: para.join("\n") });
@@ -650,6 +685,44 @@ export function renderMarkdown(text, doc = document) {
       code.textContent = block.text;
       pre.appendChild(code);
       frag.appendChild(pre);
+    } else if (block.type === "table") {
+      const wrap = doc.createElement("div");
+      wrap.className = "md-table-wrap";
+      const table = doc.createElement("table");
+      table.className = "md-table";
+      const thead = doc.createElement("thead");
+      const headRow = doc.createElement("tr");
+      for (const cell of block.headers) {
+        const th = doc.createElement("th");
+        appendInline(th, cell);
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      if (block.rows.length) {
+        const tbody = doc.createElement("tbody");
+        for (const row of block.rows) {
+          const tr = doc.createElement("tr");
+          for (const cell of row) {
+            const td = doc.createElement("td");
+            appendInline(td, cell);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+      }
+      wrap.appendChild(table);
+      frag.appendChild(wrap);
+    } else if (block.type === "hr") {
+      const hr = doc.createElement("hr");
+      hr.className = "md-hr";
+      frag.appendChild(hr);
+    } else if (block.type === "quote") {
+      const bq = doc.createElement("blockquote");
+      bq.className = "md-quote";
+      appendInline(bq, block.text);
+      frag.appendChild(bq);
     } else if (block.type === "heading") {
       const p = doc.createElement("p");
       p.className = "md-h";
