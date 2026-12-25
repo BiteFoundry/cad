@@ -1014,7 +1014,11 @@ summary:hover { color: var(--text); }
 .agent-focus { fill: var(--accent-tint); stroke: var(--accent-signal); stroke-width: 2; stroke-dasharray: 7 4; pointer-events: none; }
 .agent-focus-frame { fill: none; stroke: var(--accent-signal); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.55; pointer-events: none; }
 .agent-focus-frame.is-mutated { stroke: #ea580c; }
+.agent-focus-frame.is-warn { stroke: #dc2626; }
+.agent-focus-frame.is-pass { stroke: #059669; }
 .agent-focus.is-mutated { fill: rgba(234, 88, 12, 0.14); stroke: #ea580c; stroke-width: 2.5; stroke-dasharray: none; }
+.agent-focus.is-warn { fill: rgba(220, 38, 38, 0.12); stroke: #dc2626; stroke-width: 2.5; }
+.agent-focus.is-pass { fill: rgba(5, 150, 105, 0.12); stroke: #059669; stroke-width: 2.5; stroke-dasharray: none; }
 .agent-focus-halo { fill: none; stroke: #ea580c; stroke-width: 6; opacity: 0.35; pointer-events: none; animation: agentPulse 1.4s ease-out infinite; }
 .agent-box3d { fill: rgba(37, 99, 235, 0.06); stroke: var(--accent-signal); stroke-width: 1.5; stroke-dasharray: 6 4; pointer-events: none; }
 .agent-box3d.is-mutated { fill: rgba(234, 88, 12, 0.12); stroke: #ea580c; stroke-dasharray: none; }
@@ -1028,6 +1032,15 @@ summary:hover { color: var(--text); }
 .agent-target3d.is-mutated { stroke: #ea580c; }
 .agent-badge-bg { fill: var(--accent-signal); pointer-events: none; }
 .agent-badge-bg.is-mutated { fill: #ea580c; }
+.agent-badge-bg.is-warn { fill: #dc2626; }
+.agent-badge-bg.is-pass { fill: #059669; }
+/* What the agent just made, played again: the strokes of a drawing under its pen (#overlay), and the part of a model that arrives (#overlay3d). */
+.replay-layer { pointer-events: none; }
+.replay-done { fill: none; stroke: var(--text); stroke-width: 1.5; }
+.replay-active { fill: none; stroke: #ea580c; stroke-width: 2.25; }
+.replay-crosshair, .build-crosshair { fill: none; stroke: #ea580c; stroke-width: 1.25; pointer-events: none; }
+.replay-badge-bg, .build-badge-bg { fill: #ea580c; pointer-events: none; }
+.replay-badge-text, .build-badge-text { fill: #ffffff; font: 600 10.5px/1 var(--mono); pointer-events: none; }
 .agent-badge-text { fill: #ffffff; font: 600 10.5px/1 var(--mono); pointer-events: none; }
 .defect-agent-ring { fill: rgba(234, 88, 12, 0.16); stroke: #ea580c; stroke-width: 2; pointer-events: none; animation: agentPulse 1.2s ease-out infinite; }
 @keyframes agentPulse { 0% { opacity: 0.85; } 50% { opacity: 0.25; } 100% { opacity: 0.85; } }
@@ -1230,6 +1243,10 @@ body.is-wasm .http-only { display: none !important; }
 #agent-pip { right: 12px; width: 320px; height: 200px; }
 #agent-pip.is-mutated { border-color: #ea580c; }
 #agent-pip.is-mutated .agent-dot { background: #ea580c; }
+#agent-pip.is-warn { border-color: #dc2626; }
+#agent-pip.is-warn .agent-dot { background: #dc2626; }
+#agent-pip.is-pass { border-color: #059669; }
+#agent-pip.is-pass .agent-dot { background: #059669; }
 #agent-log .is-mutated .meta { color: #ea580c; }
 #agent-pip header, #byok-drawer header, #byok-form { display: flex; align-items: center; gap: 6px; }
 #agent-pip header { padding: 3px 4px 3px 9px; }
@@ -1275,8 +1292,21 @@ body.is-wasm .http-only { display: none !important; }
 #byok-log .is-assistant pre { margin: 4px 0 6px; padding: 6px 8px; border-radius: 6px; background: var(--surface); border: 1px solid var(--rule); overflow-x: auto; }
 #byok-log .is-assistant pre code { padding: 0; background: transparent; white-space: pre; }
 #byok-log .is-user { font-weight: 600; }
-#byok-log .is-tool { font: 500 11px/1.35 var(--mono); color: var(--muted); }
 #byok-log .is-error { color: var(--danger-text); }
+/* A step of the agent: a dot while its tool runs, then a badge in the colour of what it did. */
+#byok-log .is-step { display: flex; align-items: baseline; gap: 6px; white-space: normal; font: 500 11px/1.45 var(--mono); color: var(--secondary); }
+#byok-log .is-step.is-running { color: var(--muted); }
+#byok-log .step-text { flex: 1; min-width: 0; }
+#byok-log .step-dot { flex: none; align-self: center; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-signal); animation: agent-pulse 1.2s ease-in-out infinite; }
+#byok-log .step-badge { flex: none; padding: 1px 6px; border-radius: 4px; background: #2563eb; color: #ffffff; font-weight: 700; text-transform: uppercase; }
+#byok-log .step-badge.is-edit { background: #ea580c; }
+#byok-log .step-badge.is-warn { background: #dc2626; }
+#byok-log .step-badge.is-pass { background: #059669; }
+@media (prefers-reduced-motion: reduce) {
+  #byok-log .step-dot { animation: none; }
+}
+#byok-speed { padding: 2px 8px; border-color: var(--rule); border-radius: 999px; font: 600 11px/1.3 var(--mono); }
+#byok-speed[aria-pressed="true"] { background: var(--accent-tint); border-color: var(--accent-tint-bd); color: var(--accent-signal); }
 #agent-menu h2 { margin: 3px 0 0; font-size: 12px; font-weight: 600; }
 #agent-log { padding: 0; }
 #agent-log button:disabled { opacity: 1; }

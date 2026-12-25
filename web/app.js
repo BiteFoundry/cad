@@ -531,7 +531,7 @@ function paintOverlay() {
       [drawBox.min_x - padMin, drawBox.min_y - padMin],
     ];
     const screenPts = boxPts.map(toScreen);
-    const mutCls = agentFocus.mutated ? " is-mutated" : "";
+    const mutCls = { edit: " is-mutated", warn: " is-warn", pass: " is-pass" }[agentFocus.tone] ?? "";
     if (agentFocus.pipQuad) {
       nodes.push(svg("polygon", { points: path(agentFocus.pipQuad), class: `agent-focus-frame${mutCls}` }));
     }
@@ -623,7 +623,81 @@ function paintOverlay() {
       svg("text", { x: x + 10, y: y + 18, class: "snap-label" }, snap.kind.toUpperCase()),
     );
   }
+  if (replay2d?.tabId === tab.id && inModel) nodes.push(replayLayer());
   overlay.replaceChildren(...nodes);
+}
+
+/** What the agent just drew, drawn again stroke by stroke over the dimmed drawing: see playReplay2d. */
+let replay2d = null;
+
+/** The strokes done as one path, the one under the pen as another, and the crosshair of the pen with its layer and count. */
+function replayLayer() {
+  const { strokes, ends, progress } = replay2d;
+  const at = progress * ends.at(-1);
+  const reached = ends.findIndex((end) => end > at);
+  const done = reached < 0 ? strokes.length : reached;
+  const active = strokes[Math.min(done, strokes.length - 1)];
+  const part = reached < 0 ? 1 : (at - (ends[done - 1] ?? 0)) / active.len;
+  // An arc goes by chords of 10° at most, each through the camera, so a turned view and a whole circle come out right.
+  const points = (s, f = 1) => {
+    if (s.kind === "text") return [[s.x, s.y]];
+    if (s.kind === "seg") return [[s.x1, s.y1], [s.x1 + (s.x2 - s.x1) * f, s.y1 + (s.y2 - s.y1) * f]];
+    const chords = Math.max(4, Math.ceil((s.endDeg - s.startDeg) / 10));
+    return Array.from({ length: chords + 1 }, (_, i) => {
+      const a = (s.startDeg + ((s.endDeg - s.startDeg) * f * i) / chords) * RAD;
+      return [s.cx + s.r * Math.cos(a), s.cy + s.r * Math.sin(a)];
+    });
+  };
+  const d = (pts) => (pts.length < 2 ? "" : `M${pts.map((p) => toScreen(p).map((v) => v.toFixed(1)).join(",")).join("L")}`);
+  const tip = points(active, part);
+  const [px, py] = toScreen(tip.at(-1));
+  const label = `${active.layer} · ${done}/${strokes.length}`;
+  const estW = label.length * 6.8 + 16;
+  const lx = Math.min(Math.max(8, px + 12), Math.max(8, stage.clientWidth - estW - 8));
+  const ly = Math.min(Math.max(18, py - 12), Math.max(18, stage.clientHeight - 8));
+  const layer = svg("g", { class: "replay-layer" });
+  layer.append(
+    svg("path", { d: strokes.slice(0, done).map((s) => d(points(s))).join(""), class: "replay-done" }),
+    svg("path", { d: d(tip), class: "replay-active" }),
+    svg("path", { d: `M${px - 28},${py}H${px + 28}M${px},${py - 28}V${py + 28}`, class: "replay-crosshair" }),
+    svg("rect", { x: lx, y: ly - 13, width: estW, height: 18, rx: 4, class: "replay-badge-bg" }),
+    svg("text", { x: lx + 8, y: ly, class: "replay-badge-text" }, label),
+  );
+  return layer;
+}
+
+/** End the replay: the drawing comes back at full strength, and whoever waited for the replay goes on. */
+function stopReplay2d() {
+  if (!replay2d) return;
+  const { timer, raf, signal, resolve } = replay2d;
+  replay2d = null;
+  clearTimeout(timer);
+  cancelAnimationFrame(raf);
+  signal?.removeEventListener("abort", stopReplay2d);
+  canvas.style.opacity = "";
+  requestPaint();
+  resolve();
+}
+
+/** Draw `strokes` (see buildStrokes2d of cad-gen.js) over `tab`, each for the share of the time its length is of them all. The timer ends it, so a hidden page ends it too. */
+function playReplay2d(tab, strokes, signal) {
+  stopReplay2d();
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const durationMs = Math.min(2400, Math.max(700, strokes.length * 45));
+    const startMs = performance.now();
+    let sum = 0;
+    const ends = strokes.map((s) => (sum += s.len));
+    const tick = () => {
+      replay2d.progress = Math.min(1, (performance.now() - startMs) / durationMs);
+      requestPaint();
+      replay2d.raf = requestAnimationFrame(tick);
+    };
+    replay2d = { tabId: tab.id, strokes, ends, progress: 0, signal, resolve, raf: 0, timer: setTimeout(stopReplay2d, durationMs) };
+    signal?.addEventListener("abort", stopReplay2d);
+    canvas.style.opacity = "0.18";
+    tick();
+  });
 }
 
 /** The measured chain with the pointer as its next point while it is open. */
@@ -2136,6 +2210,7 @@ async function openTab(id) {
 
 /** Put the tab `id`, or no tab, in front. What the last one left on the stage goes first. */
 function activateTab(id, fitInitial = false) {
+  stopReplay2d();
   viewer3d.unmount();
   request?.abort();
   clearTimeout(settleTimer);
@@ -3131,6 +3206,15 @@ const AGENT_GLIDE_MS = 280;
 const AGENT_QUEUE_MAX = 8;
 const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize"]);
 const isMutationEvent = (event) => Boolean(event?.mutated || event?.reload_markup || AGENT_MUTATE_TOOLS.has(event?.tool));
+/** What a step of the agent means, as its colour: a look, a change, findings, or a clean audit. A step that names none is a look or a change. */
+const AGENT_TONES = ["inspect", "edit", "warn", "pass"];
+const TONE_COLORS = { edit: "#ea580c", warn: "#dc2626", pass: "#059669" };
+const eventTone = (event) => (AGENT_TONES.includes(event?.tone) ? event.tone : isMutationEvent(event) ? "edit" : "inspect");
+function setToneClasses(node, tone) {
+  node.classList.toggle("is-mutated", tone === "edit");
+  node.classList.toggle("is-warn", tone === "warn");
+  node.classList.toggle("is-pass", tone === "pass");
+}
 
 function agentBadgeLabel(event, extra = "") {
   const prefix = t(isMutationEvent(event) ? "agentBadgeEdited" : "agentBadgeInspect");
@@ -3177,6 +3261,7 @@ function setTabAgentFocus(tab, box, layout, event, pipQuad = null) {
     rotation: event.rotation ?? 0,
     pipQuad,
     mutated: isMutationEvent(event),
+    tone: eventTone(event),
     label: agentBadgeLabel(event, extra),
     fromBox: !reduced && prev ? prev : null,
     animStart: !reduced && prev ? performance.now() : 0,
@@ -3306,7 +3391,8 @@ async function pipAgent2d(event) {
   viewer3d.setAgentView(null);
   const pipBox = $("agent-pip");
   pipBox.hidden = false;
-  pipBox.classList.toggle("is-mutated", mutated);
+  const tone = eventTone(event);
+  setToneClasses(pipBox, tone);
   const pip = $("agent-pip-canvas");
   const [w, h, dpr] = [pip.clientWidth, pip.clientHeight, window.devicePixelRatio || 1];
   const rot = normalizeRot((event.rotation ?? 0) * RAD);
@@ -3326,7 +3412,7 @@ async function pipAgent2d(event) {
   if (event.bbox) {
     // Where the agent looked or edited, matching the main stage indicator.
     const b = event.bbox;
-    ctx.strokeStyle = mutated ? "#ea580c" : getComputedStyle(pip).color;
+    ctx.strokeStyle = TONE_COLORS[tone] ?? getComputedStyle(pip).color;
     ctx.lineWidth = 2 * dpr;
     ctx.setLineDash([7 * dpr, 4 * dpr]);
     ctx.strokeRect((b.min_x - cam.x) * k, (cam.y - b.max_y) * k, (b.max_x - b.min_x) * k, (b.max_y - b.min_y) * k);
@@ -3367,7 +3453,7 @@ async function pipAgent3d(event) {
   if (!model) return;
   const pipBox = $("agent-pip");
   pipBox.hidden = false;
-  pipBox.classList.toggle("is-mutated", isMutationEvent(event));
+  setToneClasses(pipBox, eventTone(event));
   const pip = $("agent-pip-canvas");
   const dpr = window.devicePixelRatio || 1;
   [pip.width, pip.height] = [Math.round(pip.clientWidth * dpr), Math.round(pip.clientHeight * dpr)];
@@ -3422,7 +3508,7 @@ function setAgentViewMode(mode) {
   $("agent-pov").hidden = mode !== "pov";
   // The PiP comes back with the first view shown on it.
   $("agent-pip").hidden = true;
-  $("agent-pip").classList.remove("is-mutated");
+  setToneClasses($("agent-pip"), "inspect");
   stopAgentOrbit();
   if (mode === "off") {
     viewer3d.setAgentView(null);
@@ -3556,6 +3642,9 @@ let byok = null;
 let cadGen = null;
 const byokMessages = [];
 let byokStop = null;
+/** Whether what the agent drafts and builds is played stroke by stroke and part by part ("live") or shown at once ("instant"). Each page load starts live. */
+let choreoSpeed = "live";
+const choreoLive = () => choreoSpeed === "live" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function byokSay(kind, text) {
   const line = el("li", { className: `is-${kind}` });
@@ -3563,6 +3652,59 @@ function byokSay(kind, text) {
   else line.textContent = text;
   $("byok-log").append(line);
   line.scrollIntoView({ block: "nearest" });
+}
+
+/** Where a cad_focus looks, in a few words: the preset or the angles of its camera, else its drawing. */
+function focusText(args) {
+  const cam = args?.camera_3d;
+  const angles = [["Az", cam?.azimuth], ["El", cam?.elevation]].filter(([, deg]) => Number.isFinite(deg)).map(([axis, deg]) => `${axis} ${Math.round(deg)}°`).join(" ");
+  return cam?.preset || angles || args?.file || "";
+}
+
+/** What a step card says while its tool runs. The arguments are the model's own, so nothing of them is taken for granted. */
+function safeFormatStart(name, args) {
+  const steps = {
+    cad_create_3d: ["stepStartBuild", args?.file],
+    cad_create_2d: ["stepStartDraft", args?.file],
+    cad_lint: ["stepStartLint", args?.file],
+    cad_markup_add: ["stepStartMarkup", args?.kind],
+    cad_focus: ["stepStartView", focusText(args)],
+  };
+  const [key, detail] = Object.hasOwn(steps, name) ? steps[name] : ["stepStartInspect", [name, args?.file || args?.query].filter(Boolean).join(" · ")];
+  return [t(key), detail].filter(Boolean).join(" · ");
+}
+
+/** What a step card says of a tool that answered: its tone, its badge, and the outcome in a few words, never the size of the answer. */
+function safeFormatDone(name, args, res) {
+  const json = res?.json;
+  if (name === "cad_create_3d") {
+    const text = t("stepBuildDone", { file: json?.file, added: json?.added_parts?.length ?? 0, total: json?.stats?.parts ?? 0 });
+    return { tone: "edit", badge: t("stepBadgeBuild"), text };
+  }
+  if (name === "cad_create_2d") {
+    return { tone: "edit", badge: t("stepBadgeDraft"), text: t("stepDraftDone", { file: json?.file, n: json?.entity_count ?? 0 }) };
+  }
+  if (name === "cad_lint") {
+    const total = json?.summary?.total ?? json?.findings?.length ?? 0;
+    return total > 0
+      ? { tone: "warn", badge: t("stepBadgeWarn"), text: t("stepLintWarn", { n: total }) }
+      : { tone: "pass", badge: t("stepBadgePass"), text: t("stepLintPass") };
+  }
+  if (name === "cad_markup_add") {
+    return { tone: "edit", badge: t("stepBadgeEdit"), text: [json?.code ?? args?.kind, args?.note].filter(Boolean).join(" · ") };
+  }
+  if (name === "cad_focus") {
+    return { tone: "inspect", badge: t("stepBadgeView"), text: [focusText(args), res?.pngBase64 && t("stepCaptured")].filter(Boolean).join(" · ") };
+  }
+  return { tone: "inspect", badge: t("stepBadgeInspect"), text: [name, args?.file || args?.query].filter(Boolean).join(" · ") };
+}
+
+/** A step card as it ends: its badge and its text in place of what it showed while it ran. Text nodes alone, for a file or a note is the model's. */
+function endStep(li, { tone, badge, text }) {
+  li.classList.remove("is-running");
+  li.classList.add(`is-${tone}`);
+  li.replaceChildren(el("span", { className: `step-badge is-${tone}`, textContent: badge }), el("span", { className: "step-text", textContent: text }));
+  li.scrollIntoView({ block: "nearest" });
 }
 
 /** The model and the key of the provider chosen. The key is kept by agent-byok.js, in sessionStorage alone. */
@@ -3706,6 +3848,9 @@ async function create2dByok(args) {
     applyWorkspace(closed.workspace);
   }
   renderScopes();
+  // What this call added is drawn again stroke by stroke before the agent is heard, so its next step waits for the pen.
+  const strokes = choreoLive() ? cadGen.buildStrokes2d(args.entities, spec.unit) : [];
+  if (strokes.length && cur() === tab) await playReplay2d(tab, strokes, byokStop?.signal);
   const bbox = spaceBbox(tab, "Model");
   const summary = `${tab.info.file} (${built.entityCount} entities)`;
   await heardAgent([{ tool: "cad_create_2d", file: tab.info.file, tab_id: tab.id, layout: "Model", bbox, summary, mutated: true }]);
@@ -3755,6 +3900,11 @@ async function create3dByok(args) {
     renderTabs();
   }
   renderScopes();
+  // The parts this call added come in one by one, after those that were there.
+  const fromCount = args.append ? old.parts.length : 0;
+  const addedCount = model.parts.length - fromCount;
+  const durationMs = Math.min(2400, Math.max(650, addedCount * 95));
+  if (choreoLive() && cur3d() === entry && addedCount > 0) await viewer3d.startReveal(fromCount, durationMs, byokStop?.signal);
   const summary = `${target} (${model.stats.parts} parts, ${model.stats.triangles} tris)`;
   await heardAgent([{ tool: "cad_create_3d", model_file: target, camera_3d: { preset: "iso" }, summary, mutated: true }]);
   const added = model.parts.slice(-args.parts.length);
@@ -3776,7 +3926,7 @@ async function byokTool(name, args) {
   const tab = await drawingNamed(args.file);
   // Each of these has a tool of its own, so cad_info leaves them out.
   const { takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], tables = [], ...info } = tab.info;
-  const syncRead = (bbox, summary = "") => heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: tab.layout, bbox, summary }]);
+  const syncRead = (bbox, summary = "", tone) => heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: tab.layout, bbox, summary, tone }]);
   if (name === "cad_info") {
     await syncRead(undefined, tab.info.file);
     return { json: { ...info, tables: tables.length } };
@@ -3787,7 +3937,9 @@ async function byokTool(name, args) {
   }
   if (name === "cad_lint") {
     const firstBox = lint?.findings?.find((f) => f.bbox)?.bbox;
-    await syncRead(firstBox, `${lint?.findings?.length ?? 0} findings`);
+    // The list holds at most 100 findings of a rule: the summary counts them all.
+    const total = lint?.summary?.total ?? lint?.findings?.length ?? 0;
+    await syncRead(firstBox, total > 0 ? t("stepLintWarn", { n: total }) : t("stepLintPass"), total > 0 ? "warn" : "pass");
     return { json: lint };
   }
   if (name === "cad_diff") {
@@ -3829,15 +3981,37 @@ async function sendByok() {
   $("byok-stop").hidden = false;
   let said = "";
   let errored = false;
+  // The step card of the tool under way, and what that tool was asked and answered: a tool_end tells only the size of the answer.
+  let activeStepLi = null;
+  let lastStep = null;
   try {
     const answer = await byok.runByokAgent({
       provider, apiKey, messages: byokMessages, signal: byokStop.signal,
       model: $("byok-model").value.trim() || undefined,
       // Let agent-byok.js catch tool errors so it logs them and marks Anthropic tool_result is_error.
-      executeTool: (name, args) => byokTool(name, args ?? {}),
+      executeTool: async (name, args) => {
+        const res = await byokTool(name, args ?? {});
+        lastStep = { name, args: args ?? {}, res };
+        return res;
+      },
       onEvent: (ev) => {
-        if (ev.type === "tool_end") byokSay("tool", `${ev.name} · ${ev.summary}`);
-        else if (ev.type === "text") byokSay("assistant", (said = ev.text));
+        if (ev.type === "tool_start") {
+          lastStep = null;
+          activeStepLi = el("li", { className: "is-step is-running" }, el("span", { className: "step-dot" }), el("span", { className: "step-text", textContent: safeFormatStart(ev.name, ev.args) }));
+          activeStepLi.dataset.tool = ev.name;
+          $("byok-log").append(activeStepLi);
+          activeStepLi.scrollIntoView({ block: "nearest" });
+        } else if (ev.type === "tool_end") {
+          const summary = String(ev.summary ?? "");
+          // A tool that failed left no answer, and the one before it is not its own.
+          const step = summary.startsWith("error:")
+            ? { tone: "warn", badge: t("stepBadgeError"), text: summary.slice(6).trim() || ev.name }
+            : safeFormatDone(lastStep?.name ?? ev.name, lastStep?.args, lastStep?.res);
+          activeStepLi ??= $("byok-log").appendChild(el("li", { className: "is-step" }));
+          endStep(activeStepLi, step);
+          activeStepLi = null;
+          lastStep = null;
+        } else if (ev.type === "text") byokSay("assistant", (said = ev.text));
         else if (ev.type === "error") {
           errored = true;
           byokSay("error", ev.message);
@@ -3849,6 +4023,9 @@ async function sendByok() {
   } catch (e) {
     if (!errored && e.name !== "AbortError") byokSay("error", e.message);
   } finally {
+    // A turn stopped in the middle of a tool hears no tool_end for it.
+    if (activeStepLi) endStep(activeStepLi, { tone: "warn", badge: t("stepBadgeStopped"), text: activeStepLi.lastChild.textContent });
+    activeStepLi = null;
     byokStop = null;
     $("byok-send").hidden = false;
     $("byok-stop").hidden = true;
@@ -4133,6 +4310,17 @@ for (const type of ["pointerdown", "wheel"]) {
 }
 $("byok-open").addEventListener("click", () => run(openByok));
 $("byok-close").addEventListener("click", () => ($("byok-drawer").hidden = true));
+$("byok-speed").addEventListener("click", () => {
+  choreoSpeed = choreoSpeed === "live" ? "instant" : "live";
+  const button = $("byok-speed");
+  button.setAttribute("aria-pressed", String(choreoSpeed === "live"));
+  button.dataset.i18n = choreoSpeed === "live" ? "byokSpeedLive" : "byokSpeedInstant";
+  button.textContent = t(button.dataset.i18n);
+  if (choreoSpeed === "instant") {
+    stopReplay2d();
+    viewer3d.stopReveal();
+  }
+});
 $("byok-provider").addEventListener("change", syncByokProvider);
 $("byok-stop").addEventListener("click", () => byokStop?.abort());
 $("byok-form").addEventListener("submit", (e) => {
