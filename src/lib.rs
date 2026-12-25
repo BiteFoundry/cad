@@ -15,10 +15,13 @@ pub mod pdf;
 pub mod render;
 pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod sanitize;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
 pub mod sheets;
 pub mod spatial;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spike;
+pub mod tables;
 pub mod takeoff;
 pub mod workspace;
