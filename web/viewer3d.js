@@ -415,7 +415,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
         if (agentView.label) {
           const labelY = minY > 26 ? minY - 6 : minY + 16;
           const estW = agentView.label.length * 6.5 + 14;
-          const lx = Math.min(Math.max(6, minX), Math.max(6, canvas.clientWidth - estW - 6));
+          const lx = Math.min(Math.max(6, maxX - estW), Math.max(6, canvas.clientWidth - estW - 6));
           shapes.push(
             node("rect", { class: `agent-badge-bg${cls}`, x: lx, y: labelY - 13, width: estW, height: 18, rx: 4 }),
             node("text", { class: `agent-badge-text${cls}`, x: lx + 7, y: labelY }, agentView.label),

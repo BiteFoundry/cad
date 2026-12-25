@@ -539,12 +539,12 @@ function paintOverlay() {
       nodes.push(svg("polygon", { points: screenPts.map((p) => p.join(",")).join(" "), class: "agent-focus-halo" }));
     }
     nodes.push(svg("polygon", { points: screenPts.map((p) => p.join(",")).join(" "), class: `agent-focus${mutCls}` }));
-    // Floating live label anchored above the box so the user sees both what the agent inspects and when it edits.
-    const topX = Math.min(...screenPts.map((p) => p[0]));
+    // Floating live label anchored at top-right of the box so the left-side AI drawer never hides it.
+    const rightX = Math.max(...screenPts.map((p) => p[0]));
     const topY = Math.min(...screenPts.map((p) => p[1]));
     if (agentFocus.label) {
       const estW = agentFocus.label.length * 6.8 + 16;
-      const lx = Math.min(Math.max(8, topX), Math.max(8, stage.clientWidth - estW - 8));
+      const lx = Math.min(Math.max(8, rightX - estW), Math.max(8, stage.clientWidth - estW - 8));
       const ly = topY > 28 ? topY - 6 : topY + 18;
       nodes.push(
         svg("rect", { x: lx, y: ly - 13, width: estW, height: 18, rx: 4, class: `agent-badge-bg${mutCls}` }),
@@ -3159,6 +3159,8 @@ let stopAgentOrbit = () => {};
 let agentQueue = [];
 let agentDraining = false;
 let agentEpoch = 0;
+let lastAgentMutationAt = 0;
+let lastAgentMutationTab = null;
 /** The frame an MCP client is sent, and the agent's 2D viewport before it is turned onto the PiP. */
 const captureCanvas = Object.assign(document.createElement("canvas"), { width: 1024, height: 640 });
 const agentBitmap = document.createElement("canvas");
@@ -3487,11 +3489,22 @@ async function heardAgent(events) {
     }
   }
   const latest = events.at(-1);
-  if (isMutationEvent(latest) && latest.summary) toast(t("agentAppliedChange", { summary: latest.summary }));
+  if (isMutationEvent(latest)) {
+    lastAgentMutationAt = performance.now();
+    lastAgentMutationTab = latest.tab_id ?? latest.file ?? null;
+    if (latest.summary) toast(t("agentAppliedChange", { summary: latest.summary }));
+  }
   // A shape or a measurement under way is not taken from the hand. The view is not waited for: the next frame may be asked for meanwhile.
   const drawing = draft.length > 0 || (ruler.points.length > 0 && !ruler.finished);
   if (!drawing) {
-    for (const event of events) showAgentView(event);
+    for (const event of events) {
+      const carryMutation =
+        event.tool === "cad_focus" &&
+        !isMutationEvent(event) &&
+        performance.now() - lastAgentMutationAt < 4000 &&
+        (event.tab_id ?? event.file ?? null) === lastAgentMutationTab;
+      showAgentView(carryMutation ? { ...event, mutated: true } : event);
+    }
   }
 }
 

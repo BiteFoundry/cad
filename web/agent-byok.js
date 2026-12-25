@@ -440,7 +440,7 @@ export function saveByokKey(provider, key, storage = sessionStore()) {
   }
 }
 
-/** Parse inline markdown (`code`, **bold**, *italic*) into safe `{ type, text }` tokens. */
+/** Parse inline markdown (`code`, **bold** including nested `code`, *italic*) into safe tokens. */
 export function parseInlineMarkdown(text) {
   const tokens = [];
   const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
@@ -448,8 +448,18 @@ export function parseInlineMarkdown(text) {
   for (const m of String(text ?? "").matchAll(re)) {
     if (m.index > last) tokens.push({ type: "text", text: text.slice(last, m.index) });
     if (m[1] !== undefined) tokens.push({ type: "code", text: m[1] });
-    else if (m[2] !== undefined) tokens.push({ type: "strong", text: m[2] });
-    else tokens.push({ type: "em", text: m[3] });
+    else if (m[2] !== undefined) {
+      const inner = [];
+      const codeRe = /`([^`\n]+)`/g;
+      let cLast = 0;
+      for (const cm of m[2].matchAll(codeRe)) {
+        if (cm.index > cLast) inner.push({ type: "text", text: m[2].slice(cLast, cm.index) });
+        inner.push({ type: "code", text: cm[1] });
+        cLast = cm.index + cm[0].length;
+      }
+      if (cLast < m[2].length) inner.push({ type: "text", text: m[2].slice(cLast) });
+      tokens.push(inner.length === 1 && inner[0].type === "text" ? { type: "strong", text: m[2] } : { type: "strong", children: inner });
+    } else tokens.push({ type: "em", text: m[3] });
     last = m.index + m[0].length;
   }
   if (last < text.length) tokens.push({ type: "text", text: text.slice(last) });
@@ -522,7 +532,18 @@ export function renderMarkdown(text, doc = document) {
         if (tok.type === "text") parent.appendChild(doc.createTextNode(tok.text));
         else {
           const node = doc.createElement(tok.type);
-          node.textContent = tok.text;
+          if (tok.children) {
+            for (const ch of tok.children) {
+              if (ch.type === "text") node.appendChild(doc.createTextNode(ch.text));
+              else {
+                const sub = doc.createElement(ch.type);
+                sub.textContent = ch.text;
+                node.appendChild(sub);
+              }
+            }
+          } else {
+            node.textContent = tok.text;
+          }
           parent.appendChild(node);
         }
       }

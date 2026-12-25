@@ -596,11 +596,13 @@ test("markdown parser splits headings, lists, fenced code, paragraphs, and inlin
     { type: "ol", items: ["First", "Second"] },
     { type: "codeblock", text: "<script>alert(1)</script>" },
   ]);
-  assert.deepEqual(parseInlineMarkdown("**bold** and `**code**` and *em*"), [
+  assert.deepEqual(parseInlineMarkdown("**bold** and `**code**` and *em* and **`file.dxf` check**"), [
     { type: "strong", text: "bold" },
     { type: "text", text: " and " },
     { type: "code", text: "**code**" },
     { type: "text", text: " and " },
     { type: "em", text: "em" },
+    { type: "text", text: " and " },
+    { type: "strong", children: [{ type: "code", text: "file.dxf" }, { type: "text", text: " check" }] },
   ]);
 });
