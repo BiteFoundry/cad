@@ -154,7 +154,7 @@ fn every_open_fixture_matches_itself() {
 fn dwg_and_dxf_of_the_same_drawing() {
     let old = load("fixtures/open/acadsharp-mit/sample_AC1032.dwg");
     let new = load("fixtures/open/acadsharp-mit/sample_AC1032_ascii.dxf");
-    assert_eq!(counts(&diff(&old, &new)), [252, 0, 0, 0, 0]);
+    assert_eq!(counts(&diff(&old, &new)), [253, 0, 0, 0, 0]);
 }
 
 // ── Matching ────────────────────────────────────────────────────────────────
@@ -563,6 +563,13 @@ fn edited_text_is_listed_with_both_values() {
         assert_eq!(c.layer, "T");
         let cluster = &r.clusters[c.cluster_id.unwrap() - 1];
         assert!(cluster.min_x <= 40.0 && cluster.max_x >= 40.0);
+        // The box holds the old and the new text whole, not only the point `(x, y)`.
+        let box_of = |d: &Drawing| cad::geom::entity_bbox(&d.entities[0].kind, Affine2d::IDENTITY);
+        let both = box_of(&old).unwrap().union(box_of(&new).unwrap());
+        assert_eq!(c.bbox, Some(both));
+        assert!(both.min_x <= 0.0 && both.max_x > 40.0 && both.height() > 0.0);
+        let json = serde_json::to_value(c).unwrap();
+        assert_eq!(json["bbox"]["max_x"], both.max_x);
     }
 }
 
@@ -619,6 +626,18 @@ fn added_and_removed_texts_have_one_value() {
             ("TXT", Some("A"), None, 0.0, 0.0),
         ]
     );
+    // A text on one side only has the box of that text.
+    let boxes: Vec<_> = r.text_changes.iter().map(|c| c.bbox.unwrap()).collect();
+    assert!(
+        boxes
+            .iter()
+            .all(|b| b.width() > 0.0 && b.width() < 10_000.0)
+    );
+    // A change saved before the box was added still reads.
+    let mut json = serde_json::to_value(&r.text_changes[0]).unwrap();
+    json.as_object_mut().unwrap().remove("bbox");
+    let read: cad::diff::TextChange = serde_json::from_value(json).unwrap();
+    assert_eq!(read.bbox, None);
 }
 
 /// Re-created texts that only moved are no edits, and do not steal the partner of one.

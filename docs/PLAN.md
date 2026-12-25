@@ -174,12 +174,12 @@ C:\Users\user\source\cad\
   - **블록 수량**: 지연 `Insert`/`MInsert` 재귀 순회로 `(block_name, effective_layer)`별 실제 배치 수 집계.
   - **레이어별 총연장**: `Line`, `Polyline`(bulge 원호 길이 `r·|θ|`), `Arc`, `Circle`, `Ellipse`, `Spline` 합산 (비균등 축척 변환 반영).
   - **면적**:
-    - 닫힌 `Polyline`: 로컬 좌표(`p − p0`) shoelace + bulge 활꼴 × `|det(A)|`.
+    - 닫힌 `Polyline`: 로컬 좌표(`p − p0`) shoelace + bulge 활꼴 × `|det(A)|`. 해치 없는 닫힌 도형은 레이어별 최외곽(`depth == 0`)만 합산해 중첩 외곽선을 이중 집계하지 않음(`geom::outermost_closed_area`).
     - `Hatch`: **`HatchStyle` (`Normal` / `Outer` / `Ignore`)**을 반영한 공용 루프 면적 계산 사용(`Outer`는 최외곽+1단 구멍만 차감, `Normal`은 포함 깊이 홀짝 교대, `Ignore`는 최외곽만 합산). `acadrust::entities::Hatch::area()`와 회귀 테스트로 교차 검증.
 - **`bitefoundry-xlsx v0.20.3` 3단계 분리 호출** (`patch.rs` O(N²) 재파싱 회피):
-  - `XlsxWorkbook::create_blank()` 생성 시 기본 존재하는 `Sheet1`을 `Summary`로 Rename한 뒤 나머지 시트(`Blocks`, `Layers_Length_Area`, Diff 시 `Summary_Delta`)를 추가해 정확히 3~4개 시트 구성.
+  - `XlsxWorkbook::create_blank()` 생성 시 기본 존재하는 `Sheet1`을 `Summary`로 Rename한 뒤 나머지 시트(`Blocks`, `Layers_Length_Area`, Diff 시 단일 표 시트 `Block_Delta`·`Layer_Delta`, `cad diff --xlsx`는 `Changes`까지)를 추가해 3·5·6개 시트 구성.
   - **1단계 (`apply_in_memory`)**: 시트 Rename + `XlsxEdit::Sheet(SheetEdit::Add { sheet_id, .. })` 구조 편집.
-  - **2단계 (`apply_in_memory`)**: 순수 `XlsxEdit::Set` 전용 배치 — 헤더·데이터·합계 행을 Rust 계산 확정 값(`EditValue::Text` / `EditValue::Number`)으로 기록 (`ironcalc` 미사용).
+  - **2단계 (`apply_in_memory`)**: 순수 `XlsxEdit::Set` 전용 배치 — 헤더·데이터 행을 Rust 계산 확정 값(`EditValue::Text` / `EditValue::Number`)으로 기록 (`ironcalc` 미사용). 데이터 행이 1개 이상인 합계 행은 `EditValue::Formula("=SUM(...)")` + `CalcDiff`의 캐시 값(`CalcCellUpdate`, `FormulaWriteMode::PreserveExisting`)으로 기록하고, 데이터가 없으면 리터럴 `0`.
   - **3단계 (`apply_edits_save(dst, edits, opts)`)**: 범위 `XlsxEdit::Format`(헤더 강조, `#,##0.000`, 테두리) + `XlsxEdit::Columns(AxisEdit::Resize { .. })` + `XlsxEdit::Freeze(PaneEdit::Freeze { .. })` 일괄 저장.
   - 검증: 테스트에서 `XlsxWorkbook::open()` 재파싱으로 시트 수·값·합계 검증.
 

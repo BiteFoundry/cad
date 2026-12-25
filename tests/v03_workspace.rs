@@ -339,6 +339,7 @@ fn a_served_folder_answers_attributes_and_search_and_opens_its_drawings() {
     let folder = json!({
         "label": "v03_folder",
         "uploaded": false,
+        "has_attrs": true,
         "files": ["A-101.dxf", "broken.dwg", "sub/A-102.dxf"],
     });
     let workspace = server.get("/api/workspace").json();
@@ -554,6 +555,77 @@ fn uploads_open_tabs_that_can_be_swapped_and_closed() {
 }
 
 #[test]
+fn a_tab_is_read_again_in_another_unit_under_the_same_id() {
+    let server = Server::start(None, None);
+    let (old, new) = (lines_dxf(&[0, 40]), lines_dxf(&[0, 90]));
+    server.open(&[("file", Some("plan.dxf"), &new)]);
+    server.open(&[
+        ("old", Some("old.dxf"), &old),
+        ("new", Some("plan.dxf"), &new),
+    ]);
+    let set_unit = |tab: &str, body: &str| {
+        let headers = [("Content-Type", "application/json")];
+        let path = format!("/api/tabs/{tab}/unit");
+        server.send("POST", &path, &headers, body.as_bytes())
+    };
+    let before = server.get("/api/info?tab=t1").json();
+    assert_eq!(
+        (&before["unit"], &before["unit_to_m"]),
+        (&json!("mm"), &json!(0.001))
+    );
+    assert_eq!(
+        (&before["has_attrs"], &before["paper_space_only"]),
+        (&json!(false), &json!(false))
+    );
+    mark_up_and_report(&server, "t1", "plan.dxf");
+
+    let reply = set_unit("t1", r#"{"unit":"m"}"#);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_no_session_path("the info of the tab", &reply.body);
+    let info = reply.json();
+    assert_eq!(
+        (&info["unit"], &info["unit_to_m"]),
+        (&json!("m"), &json!(1.0))
+    );
+    assert_eq!(
+        (&info["tab_id"], &info["uploaded"]),
+        (&json!("t1"), &json!(true))
+    );
+    assert_eq!(info["takeoff"]["out_unit"], "meters");
+    assert_eq!(
+        info["takeoff"]["total_length"],
+        before["takeoff"]["total_length"]
+    );
+    assert_eq!(server.get("/api/info?tab=t1").json(), info);
+    assert_eq!(server.tab_ids(), ["t1", "t2"]);
+    // The tab still has the markup that was saved before.
+    let kept = server.get("/api/markup?tab=t1").json();
+    assert_eq!(kept["file"]["defects"][0]["code"], "C-01");
+
+    // Both revisions of a Diff tab are read in the unit, and a swap keeps it.
+    let info = set_unit("t2", r#"{"unit":"in"}"#).json();
+    assert_eq!(
+        (&info["unit"], &info["diff_mode"]),
+        (&json!("in"), &json!(true))
+    );
+    assert_eq!(info["diff_summary"]["added"], 1);
+    let swapped = server.post("/api/tabs/t2/swap").json();
+    assert_eq!(swapped["tab_id"], "t3");
+    let after = server.get("/api/info?tab=t3").json();
+    assert_eq!(
+        (&after["unit"], &after["file"]),
+        (&json!("in"), &json!("old.dxf"))
+    );
+
+    for refused in [r#"{"unit":"furlong"}"#, r#"{"unit":7}"#, "{}"] {
+        assert_eq!(set_unit("t1", refused).status, 400, "{refused}");
+    }
+    assert_eq!(set_unit("t9", r#"{"unit":"m"}"#).status, 404);
+    // A refused unit leaves the tab as it was.
+    assert_eq!(server.get("/api/info?tab=t1").json()["unit"], "m");
+}
+
+#[test]
 fn an_uploaded_folder_keeps_each_drawing_and_its_markup_apart() {
     let server = Server::start(None, None);
     let (plan, dwg) = (lines_dxf(&[0, 10]), fs::read(LEVEL_2).unwrap());
@@ -582,6 +654,7 @@ fn an_uploaded_folder_keeps_each_drawing_and_its_markup_apart() {
     let folder = json!({
         "label": "현장",
         "uploaded": true,
+        "has_attrs": false,
         "files": [
             "site/A/plan.dwg",
             "site/A/plan.dxf",

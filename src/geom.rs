@@ -8,7 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::model::{CadEntity, EntityKind, HatchEdge, HatchLoop, HatchStyle, TextAlign};
-use crate::spatial::{Aabb, Affine2d, Point};
+use crate::spatial::{Aabb, Affine2d, FlatBvh, Point};
 
 /// Bulges below this are straight: the sagitta is under `1e-9` of the chord.
 const MIN_BULGE: f64 = 1e-9;
@@ -702,6 +702,50 @@ pub fn entity_closed_area(kind: &EntityKind, xform: Affine2d) -> f64 {
     let mut segs = Vec::new();
     for_each_seg(kind, Affine2d::IDENTITY, &mut |s| segs.push(s));
     signed_area(segs).abs() * xform.det().abs()
+}
+
+/// World area of the closed shapes among `items` (closed polylines and splines, circles, full
+/// ellipses) that lie inside no larger one: nested outlines of one layer count once, as their
+/// outermost shape. Loose closed curves carry no hole topology, so nothing is subtracted; a
+/// region with holes is a `Hatch`, which is left out here and measured by [`hatch_area`].
+pub fn outermost_closed_area(items: &[(&EntityKind, Affine2d)]) -> f64 {
+    let mut loops: Vec<Vec<Seg>> = Vec::new();
+    let mut areas: Vec<f64> = Vec::new();
+    let mut boxes: Vec<Aabb> = Vec::new();
+    for &(kind, xform) in items {
+        let area = match kind {
+            EntityKind::Hatch { .. } => 0.0,
+            _ => entity_closed_area(kind, xform),
+        };
+        let mut segs = Vec::new();
+        if area > 0.0 {
+            for_each_seg(kind, xform, &mut |s| segs.push(s));
+        }
+        if let Some(bbox) = segs_bbox(&segs) {
+            loops.push(segs);
+            areas.push(area);
+            boxes.push(bbox);
+        }
+    }
+    let bvh = FlatBvh::build(&boxes);
+    (0..loops.len())
+        .filter(|&i| {
+            let Some(p) = interior_point(&loops[i]) else {
+                return true;
+            };
+            let at = Aabb::from_point(p);
+            let mut is_nested = false;
+            bvh.query(at, 0.0, &mut |j| {
+                let j = j as usize;
+                is_nested = is_nested
+                    || ((areas[j], i) > (areas[i], j)
+                        && boxes[j].intersects(at)
+                        && contains(&loops[j], p));
+            });
+            !is_nested
+        })
+        .map(|i| areas[i])
+        .sum()
 }
 
 /// Exact length and closed area (computed in local `p - p0` coordinates) of a polyline with bulge.

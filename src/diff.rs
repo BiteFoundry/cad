@@ -101,6 +101,9 @@ pub struct TextChange {
     pub new_text: Option<SmolStr>,
     pub x: f64,
     pub y: f64,
+    /// Box around the old and the new text, to show the whole change at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<Aabb>,
 }
 
 #[derive(Debug, Clone)]
@@ -510,6 +513,9 @@ fn extract_text_changes(
             new_text: new.map(|t| t.content.clone()),
             x,
             y,
+            bbox: (old.into_iter().chain(new))
+                .map(|t| t.leaf.world_bbox)
+                .reduce(Aabb::union),
         }
     };
 

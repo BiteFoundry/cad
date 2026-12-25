@@ -203,6 +203,7 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/open", post(post_open).layer(open_limit))
         .route("/api/tabs/{id}", delete(delete_tab))
         .route("/api/tabs/{id}/swap", post(post_swap))
+        .route("/api/tabs/{id}/unit", post(post_unit))
         .route("/api/folder/open", post(post_folder_open))
         .route("/api/info", get(get_info))
         .route("/api/viewport", get(get_viewport))
@@ -240,6 +241,8 @@ struct TabEntry {
     path: PathBuf,
     /// The older revision of a Diff tab.
     old_path: Option<PathBuf>,
+    /// The unit the drawings were read in, when `--input-unit` or the page chose one.
+    unit: Option<Unit>,
     core: TabCore,
 }
 
@@ -454,6 +457,7 @@ fn load_tab(
         id: String::new(),
         path: path.to_path_buf(),
         old_path: old_path.map(Path::to_path_buf),
+        unit: input_unit,
         core: build_tab_core(drawing, old, uploaded),
     })
 }
@@ -521,6 +525,7 @@ fn workspace_json(state: &WorkspaceState) -> Value {
         json!({
             "label": folder.label,
             "uploaded": folder.uploaded,
+            "has_attrs": !folder.attrs.sheets.is_empty(),
             "files": folder.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
         })
     };
@@ -677,10 +682,9 @@ async fn post_swap(
             "this tab does not compare two drawings",
         ));
     };
-    let input_unit = ws.input_unit;
     let swapped = blocking(move || {
         let (new, old) = (old_path, &original.path);
-        load_tab(&new, Some(old), original.core.uploaded, input_unit).map_err(bad_request)
+        load_tab(&new, Some(old), original.core.uploaded, original.unit).map_err(bad_request)
     })
     .await?;
     let mut state = ws.write();
@@ -693,6 +697,34 @@ async fn post_swap(
     Ok(Json(
         json!({ "tab_id": tab_id, "workspace": workspace_json(&state) }),
     ))
+}
+
+/// Read the drawings of a tab again as drawn in the `unit` of the JSON body (`mm`, `cm`, `m`,
+/// `in`, or `ft`), and answer its new `/api/info`. The tab keeps its id, and with it its markup.
+async fn post_unit(
+    State(ws): State<Arc<Workspace>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<Value>,
+) -> Api<Json<Value>> {
+    let Some(unit) = body["unit"].as_str().and_then(Unit::from_cli_str) else {
+        return Err(ApiError::bad_request("unit must be mm, cm, m, in, or ft"));
+    };
+    let original = ws.tab(Some(&id))?;
+    let mut tab = blocking(move || {
+        let old = original.old_path.as_deref();
+        load_tab(&original.path, old, original.core.uploaded, Some(unit)).map_err(bad_request)
+    })
+    .await?;
+    let mut state = ws.write();
+    // The tab may have been closed while its drawings were read again.
+    let Some(at) = state.tabs.iter().position(|tab| tab.id == id) else {
+        return Err(ApiError::not_found(format!("no tab {id}")));
+    };
+    tab.core.info["tab_id"] = json!(id);
+    tab.id = id;
+    let info = tab.core.info.clone();
+    state.tabs[at] = Arc::new(tab);
+    Ok(Json(info))
 }
 
 #[derive(Debug, Deserialize)]

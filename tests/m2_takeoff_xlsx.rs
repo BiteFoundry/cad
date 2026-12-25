@@ -8,16 +8,18 @@ use cad::load::load_drawing;
 use cad::model::{
     BlockDef, CadEntity, Drawing, EntityKind, HatchEdge, HatchLoop, HatchStyle, RawStyle, Unit,
 };
+use cad::report::ReportLang;
 use cad::spatial::{Affine2d, Point, index_drawing};
 use cad::takeoff::{
-    LayerTakeoffRow, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff, write_diff_xlsx,
-    write_takeoff_xlsx,
+    LayerTakeoffRow, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff,
+    diff_xlsx_bytes_with_lang, takeoff_xlsx_bytes_with_lang, write_diff_xlsx, write_takeoff_xlsx,
 };
 use smol_str::SmolStr;
 
 const PIER: &str = "fixtures/local/sample-bridge-pier.dxf";
 const GROUND: &str = "fixtures/open/contoso-cc0/Ground.dwg";
 const LEVEL_2: &str = "fixtures/open/contoso-cc0/Level_2.dwg";
+const OFFICE: &str = "fixtures/local/demo-office-rev2.dxf";
 
 fn takeoff_in(path: &str, out_unit: Option<Unit>) -> TakeoffReport {
     let drawing = load_drawing(Path::new(path), None).unwrap();
@@ -647,6 +649,78 @@ fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
     assert_close(layer(&r4, "C").total_area, 100.0 * PI, 1e-6);
 }
 
+fn square(handle: u64, layer: &str, at: f64, side: f64) -> CadEntity {
+    let (lo, hi) = (at, at + side);
+    let corners = [(lo, lo, 0.0), (hi, lo, 0.0), (hi, hi, 0.0), (lo, hi, 0.0)];
+    entity(handle, layer, poly(&corners, true))
+}
+
+#[test]
+fn nested_closed_shapes_count_as_their_outermost_shape_only() {
+    let circle = |handle, layer, x: f64, radius| {
+        let center = Point::new(x, 50.0);
+        entity(handle, layer, EntityKind::Circle { center, radius })
+    };
+    let r = synthetic(
+        vec![(
+            "ROOM",
+            vec![square(20, "0", 0.0, 10.0), square(21, "0", 2.0, 4.0)],
+        )],
+        vec![
+            // Three rings, listed from the inside out: only the outermost one counts.
+            square(1, "A", 40.0, 20.0),
+            square(2, "A", 20.0, 60.0),
+            square(3, "A", 0.0, 100.0),
+            // Beside the rings, and overlapping no other shape.
+            square(4, "A", 200.0, 10.0),
+            // Another layer is measured on its own, also inside the rings of `A`.
+            circle(5, "B", 50.0, 10.0),
+            circle(6, "B", 50.0, 3.0),
+            // An open outline around everything has no area and nests nothing.
+            entity(
+                7,
+                "A",
+                poly(
+                    &[(-9.0, -9.0, 0.0), (900.0, -9.0, 0.0), (900.0, 900.0, 0.0)],
+                    false,
+                ),
+            ),
+            // Each placement of a block nests on its own.
+            insert_at(8, "C", 0, 1000.0),
+            insert_at(9, "C", 0, 2000.0),
+        ],
+    );
+    let a = layer(&r, "A");
+    assert_close(a.closed_polyline_area, 100.0 * 100.0 + 10.0 * 10.0, 1e-9);
+    assert_eq!((a.entity_count, a.total_area), (5, a.closed_polyline_area));
+    // Every outline still adds its length.
+    assert_close(
+        a.total_length,
+        4.0 * (20.0 + 60.0 + 100.0 + 10.0) + 909.0 * 2.0,
+        1e-9,
+    );
+    assert_close(
+        layer(&r, "B").closed_polyline_area,
+        100.0 * std::f64::consts::PI,
+        1e-9,
+    );
+    assert_close(layer(&r, "C").closed_polyline_area, 2.0 * 10.0 * 10.0, 1e-9);
+}
+
+#[test]
+fn real_drawings_count_nested_outlines_once() {
+    // Walls drawn as an outer 12 m x 8 m outline with the room outlines inside it.
+    let office = takeoff_in(OFFICE, Some(Unit::Meters));
+    let walls = layer(&office, "A-WALL");
+    assert_close(walls.closed_polyline_area, 96.0, 1e-9);
+    assert_close(walls.total_area, 96.0, 1e-9);
+    // Two concentric gross boundaries: the outer one, not both and not their difference.
+    let ground = takeoff(GROUND);
+    let gross = layer(&ground, "GROS$");
+    assert_eq!(gross.entity_count, 2);
+    assert_close(gross.closed_polyline_area, 4_297_978.4, 0.1);
+}
+
 #[test]
 fn dimension_and_table_graphics_are_left_out() {
     let arrow = || entity(20, "DIM", poly(&D_SHAPE, true));
@@ -726,7 +800,7 @@ fn single_takeoff_xlsx_round_trips() {
             "Layer",
             "Entities",
             "Length (m)",
-            "Polyline/Shape Area (m^2)",
+            "Closed Shape Area — Outermost (m^2)",
             "Hatch Area (m^2)",
             "Total Area (m^2)"
         ]
@@ -743,6 +817,13 @@ fn single_takeoff_xlsx_round_trips() {
     assert_eq!(total, layers.max_row);
     assert_eq!(number(&layers, total, 3), report.total_length);
     assert_eq!(number(&layers, total, 6), report.total_area);
+    // Every total is a formula over its data rows, saved with the sum computed here.
+    let formula = |sheet: &SheetGridData, row, col| sheet.cells[&(row, col)].formula.clone();
+    for (col, letter) in (2..=6).zip(["B", "C", "D", "E", "F"]) {
+        let sum = format!("SUM({letter}2:{letter}{})", total - 1);
+        assert_eq!(formula(&layers, total, col), Some(sum));
+    }
+    assert_eq!(formula(&layers, outline, 3), None);
 
     let style = |row, col| {
         let coord = CellCoord::new(row, col).unwrap();
@@ -753,11 +834,68 @@ fn single_takeoff_xlsx_round_trips() {
     assert_eq!(style(outline, 2).num_fmt.as_deref(), Some("#,##0"));
     assert_eq!(style(total, 3).num_fmt.as_deref(), Some("#,##0.000"));
 
+    // The pier places no block: a total without data rows stays a plain 0, not `=SUM(C2:C1)`.
     let blocks = wb.read_sheet("Blocks").unwrap();
+    let block_total = row_of(&blocks, 1, "TOTAL");
+    assert_eq!((block_total, report.total_block_instances), (2, 0));
+    assert_eq!(number(&blocks, block_total, 3), 0.0);
+    assert_eq!(formula(&blocks, block_total, 3), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn workbooks_are_labelled_in_the_language_asked_for() {
+    let dir = out_dir("lang");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (old, new) = (takeoff(GROUND), takeoff(LEVEL_2));
+    let delta = diff_takeoff(&old, &new);
+    let open = |name: &str, bytes: Vec<u8>| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        XlsxWorkbook::open(&path).unwrap()
+    };
+    let english = takeoff_xlsx_bytes_with_lang(&new, None, ReportLang::En).unwrap();
+    let english = open("en.xlsx", english);
+    let korean = diff_xlsx_bytes_with_lang(&new, &delta, &[], ReportLang::Ko).unwrap();
+    let korean = open("ko.xlsx", korean);
+    // Sheet names are the same in both languages.
     assert_eq!(
-        number(&blocks, row_of(&blocks, 1, "TOTAL"), 3),
-        report.total_block_instances as f64
+        korean.sheet_names(),
+        [
+            "Summary",
+            "Blocks",
+            "Layers_Length_Area",
+            "Block_Delta",
+            "Layer_Delta",
+            "Changes"
+        ]
     );
+    let header = |wb: &XlsxWorkbook, sheet: &str, col| {
+        let sheet = wb.read_sheet(sheet).unwrap();
+        string(&sheet, 1, col).to_owned()
+    };
+    let layers = "Layers_Length_Area";
+    assert_eq!(
+        header(&english, layers, 4),
+        "Closed Shape Area — Outermost (mm^2)"
+    );
+    assert_eq!(header(&korean, layers, 4), "닫힌 도형 면적(최외곽, mm^2)");
+    assert_eq!(header(&korean, layers, 5), "해치 면적 (mm^2)");
+    assert_eq!(header(&korean, "Block_Delta", 5), "증감");
+    assert_eq!(header(&korean, "Layer_Delta", 7), "면적 증감 (mm^2)");
+    assert_eq!(header(&korean, "Changes", 1), "변경 영역");
+
+    let blocks = korean.read_sheet("Block_Delta").unwrap();
+    let total = row_of(&blocks, 1, "합계");
+    assert_eq!(total as usize, delta.blocks.len() + 2);
+    assert_eq!(
+        number(&blocks, total, 5),
+        delta.delta_block_instances as f64
+    );
+    let sum = format!("SUM(E2:E{})", total - 1);
+    assert_eq!(blocks.cells[&(total, 5)].formula, Some(sum));
+    let summary = korean.read_sheet("Summary").unwrap();
+    assert_eq!(string(&summary, row_of(&summary, 1, "단위 가정"), 2), "예");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -772,30 +910,47 @@ fn delta_xlsx_round_trips() {
     let wb = XlsxWorkbook::open(&path).unwrap();
     assert_eq!(
         wb.sheet_names(),
-        ["Summary", "Blocks", "Layers_Length_Area", "Summary_Delta"]
+        [
+            "Summary",
+            "Blocks",
+            "Layers_Length_Area",
+            "Block_Delta",
+            "Layer_Delta"
+        ]
     );
-    let sheet = wb.read_sheet("Summary_Delta").unwrap();
+    // Each delta is the only table of its sheet, from column A, so Excel can filter and sort it.
+    let blocks = wb.read_sheet("Block_Delta").unwrap();
+    let layers = wb.read_sheet("Layer_Delta").unwrap();
+    assert_eq!((blocks.max_col, layers.max_col), (5, 7));
     assert!(!delta.blocks.is_empty() && !delta.layers.is_empty());
     for (row, b) in (2..).zip(&delta.blocks) {
-        assert_eq!(string(&sheet, row, 1), b.block_name);
-        assert_eq!(string(&sheet, row, 2), b.layer);
-        assert_eq!(number(&sheet, row, 5), b.delta as f64);
+        assert_eq!(string(&blocks, row, 1), b.block_name);
+        assert_eq!(string(&blocks, row, 2), b.layer);
+        assert_eq!(number(&blocks, row, 5), b.delta as f64);
     }
     for (row, l) in (2..).zip(&delta.layers) {
-        assert_eq!(string(&sheet, row, 7), l.layer);
-        assert_eq!(number(&sheet, row, 10), l.delta_length);
-        assert_eq!(number(&sheet, row, 13), l.delta_area);
+        assert_eq!(string(&layers, row, 1), l.layer);
+        assert_eq!(number(&layers, row, 4), l.delta_length);
+        assert_eq!(number(&layers, row, 7), l.delta_area);
     }
-    let block_total = row_of(&sheet, 1, "TOTAL");
+    let block_total = row_of(&blocks, 1, "TOTAL");
     assert_eq!(block_total as usize, delta.blocks.len() + 2);
     assert_eq!(
-        number(&sheet, block_total, 5),
+        number(&blocks, block_total, 5),
         delta.delta_block_instances as f64
     );
-    let layer_total = row_of(&sheet, 7, "TOTAL");
+    let layer_total = row_of(&layers, 1, "TOTAL");
     assert_eq!(layer_total as usize, delta.layers.len() + 2);
-    assert_eq!(number(&sheet, layer_total, 10), delta.delta_length);
-    assert_eq!(number(&sheet, layer_total, 13), delta.delta_area);
+    assert_eq!(number(&layers, layer_total, 4), delta.delta_length);
+    assert_eq!(number(&layers, layer_total, 7), delta.delta_area);
+    // Every sheet that was made has its header row frozen.
+    let view = wb.view_meta();
+    let frozen = |s: &bitefoundry_xlsx::SheetViewMeta| s.freeze.map(|pane| (pane.rows, pane.cols));
+    let header = Some((1, 0));
+    assert_eq!(
+        view.sheets.iter().map(frozen).collect::<Vec<_>>(),
+        [None, header, header, header, header]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -812,6 +967,7 @@ fn diff_xlsx_lists_text_changes() {
         new_text: new.map(SmolStr::new),
         x: 1600.5,
         y: -20.0,
+        bbox: None,
     };
     let changes = [
         change("DIM", Some(2), Some("3000"), Some("3200")),
@@ -826,7 +982,8 @@ fn diff_xlsx_lists_text_changes() {
             "Summary",
             "Blocks",
             "Layers_Length_Area",
-            "Summary_Delta",
+            "Block_Delta",
+            "Layer_Delta",
             "Changes"
         ]
     );

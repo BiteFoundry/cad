@@ -360,6 +360,9 @@ fn docx_report_reopens_with_tables_and_undistorted_images() {
         .map(|rest| rest.split("/>").next().unwrap())
         .collect();
     assert_eq!(extents.len(), 1 + 3 + 2);
+    // The time of an inspection reads to the minute.
+    assert!(xml.contains("점검자 2026-12-24 10:00"), "{xml}");
+    assert!(!xml.contains("10:00:00"));
     assert_eq!(extents[2], r#"cx="2880000" cy="1440000""#);
     assert_eq!(extents[4], r#"cx="1080000" cy="2160000""#);
     let rels = doc.read_part_bytes("word/_rels/document.xml.rels").unwrap();

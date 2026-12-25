@@ -443,7 +443,8 @@ fn cli_attrs_grep_and_diff_changes_end_to_end() {
             "Summary",
             "Blocks",
             "Layers_Length_Area",
-            "Summary_Delta",
+            "Block_Delta",
+            "Layer_Delta",
             "Changes"
         ]
     );

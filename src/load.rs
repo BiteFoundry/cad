@@ -381,7 +381,12 @@ impl Translator<'_> {
                     values: i
                         .attributes
                         .iter()
-                        .map(|a| (SmolStr::new(&a.tag), SmolStr::new(&a.value)))
+                        .map(|a| {
+                            (
+                                SmolStr::new(&a.tag),
+                                SmolStr::new(decode_cad_text(&a.value)),
+                            )
+                        })
                         .collect(),
                 });
             }
@@ -531,19 +536,39 @@ impl Translator<'_> {
                 content: SmolStr::new(parse_mtext(&m.context.text_string, true).to_plain_text()),
                 is_mtext: true,
             },
-            // Corners are stored in bow-tie order.
-            EntityType::Solid(s) => EntityKind::Polyline {
-                verts: map_vertices(
-                    ocs(s.normal, s.first_corner.z),
-                    [
-                        s.first_corner,
-                        s.second_corner,
-                        s.fourth_corner,
-                        s.third_corner,
-                    ]
-                    .into_iter()
-                    .map(|c| (xy(c), 0.0)),
-                    true,
+            // A filled face. Corners are stored in bow-tie order.
+            EntityType::Solid(s) => EntityKind::Hatch {
+                style: HatchStyle::Ignore,
+                loops: vec![HatchLoop {
+                    is_external: true,
+                    is_outermost: true,
+                    polyline: Some(face_outline(
+                        ocs(s.normal, s.first_corner.z),
+                        vec![
+                            s.first_corner,
+                            s.second_corner,
+                            s.fourth_corner,
+                            s.third_corner,
+                        ],
+                    )),
+                    edges: Vec::new().into(),
+                    closed: true,
+                }]
+                .into(),
+                solid: true,
+                pattern: SmolStr::new_static("SOLID"),
+                acadrust_area: None,
+            },
+            // One outline per face keeps one entity per handle; hidden edges are drawn too.
+            EntityType::Face3D(f) => EntityKind::Polyline {
+                verts: face_outline(
+                    Affine2d::IDENTITY,
+                    vec![
+                        f.first_corner,
+                        f.second_corner,
+                        f.third_corner,
+                        f.fourth_corner,
+                    ],
                 ),
                 closed: true,
             },
@@ -664,6 +689,51 @@ fn is_spline_frame(vertex_flags: i32) -> bool {
     vertex_flags & 16 != 0
 }
 
+/// Plan outline of a face of three or four corners; a triangle repeats its last corner.
+fn face_outline(m: Affine2d, mut corners: Vec<Vector3>) -> Box<[(Point, f64)]> {
+    corners.dedup();
+    map_vertices(m, corners.into_iter().map(|c| (xy(c), 0.0)), true)
+}
+
+/// The text of a `TEXT` or `ATTRIB` with AutoCAD's control codes decoded: `%%c` Ø, `%%d` °,
+/// `%%p` ±, `%%%` %, `%%nnn` the printable ASCII character `nnn`, and `\U+XXXX` the Unicode
+/// one. The under- and overline toggles `%%u` and `%%o` are dropped. Anything else stays as it
+/// is, a backslash too: `D:\proj\plan.dwg` is a path here, not MTEXT formatting. MTEXT,
+/// dimensions, and multileaders are decoded by `parse_mtext` instead, never by both.
+pub fn decode_cad_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(first) = rest.chars().next() {
+        // The decoded character, or none for a toggle, and the bytes of its code.
+        let percent = rest.strip_prefix("%%").and_then(|code| {
+            Some(match code.bytes().next()? {
+                b'c' | b'C' => (Some('Ø'), 3),
+                b'd' | b'D' => (Some('°'), 3),
+                b'p' | b'P' => (Some('±'), 3),
+                b'%' => (Some('%'), 3),
+                b'u' | b'U' | b'o' | b'O' => (None, 3),
+                _ => {
+                    let digits = code.get(..3)?;
+                    let is_number = digits.bytes().all(|b| b.is_ascii_digit());
+                    let ascii = digits.parse::<u8>().ok().filter(|_| is_number)?;
+                    let printable = (32..=126).contains(&ascii).then_some(ascii)?;
+                    (Some(char::from(printable)), 5)
+                }
+            })
+        });
+        let code = percent.or_else(|| {
+            let hex = rest.strip_prefix("\\U+")?.get(..4)?;
+            let is_hex = hex.bytes().all(|b| b.is_ascii_hexdigit());
+            let scalar = u32::from_str_radix(hex, 16).ok().filter(|_| is_hex)?;
+            Some((Some(char::from_u32(scalar)?), 7))
+        });
+        let (decoded, len) = code.unwrap_or((Some(first), first.len_utf8()));
+        out.extend(decoded);
+        rest = &rest[len..];
+    }
+    out
+}
+
 fn text_kind(t: &Text) -> EntityKind {
     use TextHorizontalAlignment as H;
     use TextVerticalAlignment as V;
@@ -694,7 +764,7 @@ fn text_kind(t: &Text) -> EntityKind {
         linear(m, Point::new(cos, sin)),
         det(m) < 0.0,
         TextAlign { h_align, v_align },
-        SmolStr::new(&t.value),
+        SmolStr::new(decode_cad_text(&t.value)),
         false,
     )
 }

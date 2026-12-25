@@ -10,7 +10,11 @@ use cad::model::{
     CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchLoop, HatchStyle, LeafKey,
     RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
 };
-use cad::pdf::{Orientation, PageFit, PaperSize, PdfOptions, write_diff_pdf, write_drawing_pdf};
+use cad::pdf::{
+    Orientation, PageFit, PaperSize, PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, write_diff_pdf,
+    write_drawing_pdf,
+};
+use cad::report::ReportLang;
 use cad::spatial::{Aabb, Affine2d, Point, index_drawing};
 use smol_str::SmolStr;
 
@@ -279,6 +283,48 @@ fn white_prints_as_dark_ink_on_paper() {
 }
 
 #[test]
+fn bright_hues_print_darker_and_stay_apart() {
+    let colors = [
+        Rgba::rgb(0, 255, 255),
+        Rgba::rgb(200, 200, 200),
+        Rgba::rgb(255, 255, 0),
+        Rgba::rgb(0, 0, 255),
+    ];
+    let lines = (0..4).map(|i| line(0.0, f64::from(i), 100.0, f64::from(i) + 50.0));
+    let mut drawing = drawing_of(lines.collect());
+    for (entity, color) in drawing.entities.iter_mut().zip(colors) {
+        entity.style.color = ColorSpec::Fixed(color);
+    }
+    let printed = stroke_colors(&page_tokens(&export_drawing("paper_ink", &drawing)));
+    // Strokes are written in the order of their color: blue as it is, cyan, grey as ink, yellow.
+    assert_eq!(
+        printed[..4],
+        [
+            [0, 0, 255],
+            [0, 159, 159],
+            [0x11, 0x18, 0x27],
+            [135, 135, 0]
+        ]
+    );
+}
+
+#[test]
+fn pdf_labels_are_english_unless_korean_is_asked_for() {
+    assert_eq!(PdfOptions::default().lang, ReportLang::En);
+    let with = |lang| PdfOptions {
+        lang,
+        ..PdfOptions::default()
+    };
+    let drawing = drawing_of(vec![line(0.0, 0.0, 100.0, 50.0)]);
+    let page = |opts: &PdfOptions| page_tokens(&drawing_pdf_bytes(&drawing, opts).unwrap());
+    assert_eq!(page(&PdfOptions::default()), page(&with(ReportLang::En)));
+    assert_ne!(page(&with(ReportLang::Ko)), page(&with(ReportLang::En)));
+    let diff = |opts: &PdfOptions| page_tokens(&diff_pdf_bytes(&diff_report(), opts).unwrap());
+    assert_eq!(diff(&PdfOptions::default()), diff(&with(ReportLang::En)));
+    assert_ne!(diff(&with(ReportLang::Ko)), diff(&with(ReportLang::En)));
+}
+
+#[test]
 fn empty_and_degenerate_drawings_export() {
     export_drawing("empty", &drawing_of(Vec::new()));
     export_drawing("horizontal", &drawing_of(vec![line(5.0, 5.0, 90.0, 5.0)]));
@@ -286,6 +332,7 @@ fn empty_and_degenerate_drawings_export() {
     let tiny = PdfOptions {
         fit: PageFit::parse("20x10mm").unwrap(),
         title: Some(KOREAN.into()),
+        ..PdfOptions::default()
     };
     export("tiny_page", |dst| {
         write_drawing_pdf(&drawing_of(vec![line(0.0, 0.0, 9.0, 9.0)]), &tiny, dst)
@@ -382,6 +429,7 @@ fn diff_draws_every_status_in_z_order_with_korean_text() {
     let opts = PdfOptions {
         fit: PageFit::parse("a4:landscape").unwrap(),
         title: Some(KOREAN.into()),
+        ..PdfOptions::default()
     };
     let pdf = export("diff", |dst| write_diff_pdf(&diff_report(), &opts, dst));
     let tokens = page_tokens(&pdf);

@@ -12,8 +12,9 @@ use std::path::Path;
 use anyhow::Context;
 use anyhow::Result;
 use bitefoundry_xlsx::{
-    AxisEdit, BorderEdge, BorderLineStyle, CalcDiff, CellCoord, CellRange, EditOptions, EditValue,
-    PaneEdit, PatchField, SheetEdit, StyleColor, StylePatch, XlsxEdit, XlsxWorkbook,
+    AxisEdit, BorderEdge, BorderLineStyle, CalcCellUpdate, CalcDiff, CellCoord, CellRange,
+    CellValue, EditOptions, EditValue, FormulaWriteMode, PaneEdit, PatchField, SheetEdit,
+    StyleColor, StylePatch, XlsxEdit, XlsxWorkbook,
 };
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use smol_str::SmolStr;
 use crate::diff::{self, TextChange};
 use crate::geom;
 use crate::model::{Drawing, EntityKind, HatchEdge, Unit};
+use crate::report::ReportLang;
 use crate::spatial::{Affine2d, Point, walk_all_inserts, walk_all_leaves};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub struct LayerTakeoffRow {
     pub layer: SmolStr,
     pub entity_count: usize,
     pub total_length: f64,
+    /// Area of the outermost unhatched closed shapes; shapes nested in a larger one add nothing.
     pub closed_polyline_area: f64,
     pub hatch_area: f64,
     pub total_area: f64,
@@ -97,6 +100,8 @@ pub struct TakeoffDiff {
 ///
 /// Dimension and table graphics are left out. Geometry drawn twice in one place on a layer counts
 /// once, and the outline of a hatch on its own layer adds its length but not its area again.
+/// Unhatched closed shapes of one layer count as their outermost shapes only
+/// ([`geom::outermost_closed_area`]), so an outline drawn inside another adds no area twice.
 pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport {
     let out_unit = opts.out_unit.unwrap_or(drawing.unit);
     let lin_scale = drawing.unit.scale_to(out_unit);
@@ -135,10 +140,13 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
         leaves.push((leaf, keys));
     });
 
-    let mut by_layer: BTreeMap<SmolStr, LayerTakeoffRow> = BTreeMap::new();
+    // Each row with the unhatched shapes of its layer.
+    type Closed<'a> = Vec<(&'a EntityKind, Affine2d)>;
+    let mut by_layer: BTreeMap<SmolStr, (LayerTakeoffRow, Closed)> = BTreeMap::new();
     let mut seen = HashSet::new();
     for (leaf, keys) in leaves {
-        let kind = &leaf.entity.kind;
+        let entity = leaf.entity;
+        let kind = &entity.kind;
         let is_hatch = matches!(kind, EntityKind::Hatch { .. });
         let fills_again = !is_hatch
             && (hatched.get(&leaf.style.layer))
@@ -147,29 +155,35 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
         if !keys.is_empty() && !seen.insert((leaf.style.layer.clone(), is_hatch, keys)) {
             continue;
         }
-        let row = by_layer
+        let (row, closed) = by_layer
             .entry(leaf.style.layer)
-            .or_insert_with_key(|layer| LayerTakeoffRow {
-                layer: layer.clone(),
-                entity_count: 0,
-                total_length: 0.0,
-                closed_polyline_area: 0.0,
-                hatch_area: 0.0,
-                total_area: 0.0,
+            .or_insert_with_key(|layer| {
+                let row = LayerTakeoffRow {
+                    layer: layer.clone(),
+                    entity_count: 0,
+                    total_length: 0.0,
+                    closed_polyline_area: 0.0,
+                    hatch_area: 0.0,
+                    total_area: 0.0,
+                };
+                (row, Vec::new())
             });
         row.entity_count += 1;
         row.total_length += geom::entity_length(kind, leaf.xform) * lin_scale;
-        let area = geom::entity_closed_area(kind, leaf.xform) * area_scale;
         if is_hatch {
-            row.hatch_area += area;
+            row.hatch_area += geom::entity_closed_area(kind, leaf.xform) * area_scale;
         } else if !fills_again {
-            row.closed_polyline_area += area;
+            closed.push((kind, leaf.xform));
         }
     }
-    let mut layers: Vec<LayerTakeoffRow> = by_layer.into_values().collect();
-    for row in &mut layers {
-        row.total_area = row.closed_polyline_area + row.hatch_area;
-    }
+    let layers: Vec<LayerTakeoffRow> = by_layer
+        .into_values()
+        .map(|(mut row, closed)| {
+            row.closed_polyline_area = geom::outermost_closed_area(&closed) * area_scale;
+            row.total_area = row.closed_polyline_area + row.hatch_area;
+            row
+        })
+        .collect();
 
     TakeoffReport {
         file: drawing.source_path.display().to_string(),
@@ -546,8 +560,9 @@ pub fn diff_takeoff(old: &TakeoffReport, new: &TakeoffReport) -> TakeoffDiff {
 const SUMMARY_ID: u32 = 1;
 const BLOCKS_ID: u32 = 2;
 const LAYERS_ID: u32 = 3;
-const DELTA_ID: u32 = 4;
-const CHANGES_ID: u32 = 5;
+const BLOCK_DELTA_ID: u32 = 4;
+const LAYER_DELTA_ID: u32 = 5;
+const CHANGES_ID: u32 = 6;
 
 const COUNT_FMT: &str = "#,##0";
 const QUANTITY_FMT: &str = "#,##0.000";
@@ -615,17 +630,37 @@ impl Table {
         self.first_col + self.cols.len() as u32 - 1
     }
 
-    fn push_values(self, edits: &mut Vec<XlsxEdit>) {
+    /// A TOTAL below at least one data row is written as `=SUM(...)` of its column, with the sum
+    /// computed here as its cached value in `cached`; a table without data keeps its literal 0.
+    fn push_values(self, edits: &mut Vec<XlsxEdit>, cached: &mut Vec<CalcCellUpdate>) {
+        let sheet_id = self.sheet_id;
+        let total_row = (self.has_total && self.rows.len() >= 2).then(|| self.last_row());
         let header = self
             .cols
             .into_iter()
             .map(|c| EditValue::Text(c.header))
             .collect();
         for (row, values) in (1..).zip(std::iter::once(header).chain(self.rows)) {
-            for (col, value) in (self.first_col..).zip(values) {
+            for (col, mut value) in (self.first_col..).zip(values) {
+                let coord = CellCoord { row, col };
+                if let EditValue::Number(sum) = value
+                    && total_row == Some(row)
+                {
+                    let (from, to) = (CellCoord { row: 2, col }, CellCoord { row: row - 1, col });
+                    value = EditValue::Formula(format!("=SUM({}:{})", from.to_a1(), to.to_a1()));
+                    cached.push(CalcCellUpdate {
+                        sheet_id,
+                        coord,
+                        value: Some(CellValue::Number(sum)),
+                        owner_anchor: None,
+                        array_range: None,
+                        dynamic_array: false,
+                        formula_write: FormulaWriteMode::PreserveExisting,
+                    });
+                }
                 edits.push(XlsxEdit::Set {
-                    sheet_id: self.sheet_id,
-                    coord: CellCoord { row, col },
+                    sheet_id,
+                    coord,
                     value,
                 });
             }
@@ -691,7 +726,12 @@ fn num_format(sheet_id: u32, range: CellRange, num_fmt: &str) -> XlsxEdit {
     }
 }
 
-fn summary_table(report: &TakeoffReport) -> Table {
+fn total_label(lang: ReportLang) -> &'static str {
+    lang.pick("TOTAL", "합계")
+}
+
+fn summary_table(report: &TakeoffReport, lang: ReportLang) -> Table {
+    let t = |en: &'static str, ko: &'static str| lang.pick(en, ko);
     let unit = report.out_unit.short_name();
     let unique_blocks = report
         .blocks
@@ -702,44 +742,54 @@ fn summary_table(report: &TakeoffReport) -> Table {
         sheet_id: SUMMARY_ID,
         first_col: 1,
         cols: vec![
-            name_col("Item"),
+            name_col(t("Item", "항목")),
             Column {
                 width: 48.0,
-                ..name_col("Value")
+                ..name_col(t("Value", "값"))
             },
         ],
         rows: vec![
-            row("File", text(&report.file)),
-            row("Input Unit", text(report.input_unit.short_name())),
+            row(t("File", "파일"), text(&report.file)),
             row(
-                "Unit Assumed",
-                text(if report.unit_assumed { "Yes" } else { "No" }),
+                t("Input Unit", "입력 단위"),
+                text(report.input_unit.short_name()),
             ),
-            row("Output Unit", text(unit)),
-            row("Total Block Instances", int(report.total_block_instances)),
             row(
-                &format!("Total Length ({unit})"),
+                t("Unit Assumed", "단위 가정"),
+                text(if report.unit_assumed {
+                    t("Yes", "예")
+                } else {
+                    t("No", "아니오")
+                }),
+            ),
+            row(t("Output Unit", "출력 단위"), text(unit)),
+            row(
+                t("Total Block Instances", "블록 총 개수"),
+                int(report.total_block_instances),
+            ),
+            row(
+                &format!("{} ({unit})", t("Total Length", "총 길이")),
                 EditValue::Number(report.total_length),
             ),
             row(
-                &format!("Total Area ({unit}^2)"),
+                &format!("{} ({unit}^2)", t("Total Area", "총 면적")),
                 EditValue::Number(report.total_area),
             ),
-            row("Unique Blocks", int(unique_blocks)),
-            row("Active Layers", int(report.layers.len())),
+            row(t("Unique Blocks", "블록 종류"), int(unique_blocks)),
+            row(t("Active Layers", "사용 레이어"), int(report.layers.len())),
         ],
         has_total: false,
     }
 }
 
-fn blocks_table(report: &TakeoffReport) -> Table {
+fn blocks_table(report: &TakeoffReport, lang: ReportLang) -> Table {
     let mut rows: Vec<_> = report
         .blocks
         .iter()
         .map(|b| vec![text(&b.block_name), text(&b.layer), int(b.count)])
         .collect();
     rows.push(vec![
-        text("TOTAL"),
+        text(total_label(lang)),
         text(""),
         int(report.total_block_instances),
     ]);
@@ -747,16 +797,17 @@ fn blocks_table(report: &TakeoffReport) -> Table {
         sheet_id: BLOCKS_ID,
         first_col: 1,
         cols: vec![
-            name_col("Block Name"),
-            name_col("Layer"),
-            number_col("Count", COUNT_FMT),
+            name_col(lang.pick("Block Name", "블록 이름")),
+            name_col(lang.pick("Layer", "레이어")),
+            number_col(lang.pick("Count", "개수"), COUNT_FMT),
         ],
         rows,
         has_total: true,
     }
 }
 
-fn layers_table(report: &TakeoffReport) -> Table {
+fn layers_table(report: &TakeoffReport, lang: ReportLang) -> Table {
+    let t = |en: &'static str, ko: &'static str| lang.pick(en, ko);
     let unit = report.out_unit.short_name();
     let row = |label: &str, entities: usize, quantities: [f64; 4]| {
         let mut row = vec![text(label), int(entities)];
@@ -777,7 +828,7 @@ fn layers_table(report: &TakeoffReport) -> Table {
         })
         .collect();
     rows.push(row(
-        "TOTAL",
+        total_label(lang),
         layers.iter().map(|l| l.entity_count).sum(),
         [
             report.total_length,
@@ -790,23 +841,37 @@ fn layers_table(report: &TakeoffReport) -> Table {
         sheet_id: LAYERS_ID,
         first_col: 1,
         cols: vec![
-            name_col("Layer"),
-            number_col("Entities", COUNT_FMT),
-            number_col(format!("Length ({unit})"), QUANTITY_FMT),
+            name_col(t("Layer", "레이어")),
+            number_col(t("Entities", "객체 수"), COUNT_FMT),
+            number_col(format!("{} ({unit})", t("Length", "길이")), QUANTITY_FMT),
+            // Names the rule: shapes nested in a larger one of the layer are not added again.
             Column {
-                width: 28.0,
-                ..number_col(format!("Polyline/Shape Area ({unit}^2)"), QUANTITY_FMT)
+                width: 38.0,
+                ..number_col(
+                    match lang {
+                        ReportLang::En => format!("Closed Shape Area — Outermost ({unit}^2)"),
+                        ReportLang::Ko => format!("닫힌 도형 면적(최외곽, {unit}^2)"),
+                    },
+                    QUANTITY_FMT,
+                )
             },
-            number_col(format!("Hatch Area ({unit}^2)"), QUANTITY_FMT),
-            number_col(format!("Total Area ({unit}^2)"), QUANTITY_FMT),
+            number_col(
+                format!("{} ({unit}^2)", t("Hatch Area", "해치 면적")),
+                QUANTITY_FMT,
+            ),
+            number_col(
+                format!("{} ({unit}^2)", t("Total Area", "총 면적")),
+                QUANTITY_FMT,
+            ),
         ],
         rows,
         has_total: true,
     }
 }
 
-/// Block and layer deltas side by side, so one frozen header row serves both.
-fn delta_tables(delta: &TakeoffDiff) -> [Table; 2] {
+/// Block and layer deltas, each the only table of its sheet so that Excel can filter and sort it.
+fn delta_tables(delta: &TakeoffDiff, lang: ReportLang) -> [Table; 2] {
+    let t = |en: &'static str, ko: &'static str| lang.pick(en, ko);
     let unit = delta.out_unit.short_name();
     let mut block_rows: Vec<_> = delta
         .blocks
@@ -822,21 +887,21 @@ fn delta_tables(delta: &TakeoffDiff) -> [Table; 2] {
         })
         .collect();
     block_rows.push(vec![
-        text("TOTAL"),
+        text(total_label(lang)),
         text(""),
         int(delta.blocks.iter().map(|b| b.old_count).sum()),
         int(delta.blocks.iter().map(|b| b.new_count).sum()),
         EditValue::Number(delta.delta_block_instances as f64),
     ]);
     let blocks = Table {
-        sheet_id: DELTA_ID,
+        sheet_id: BLOCK_DELTA_ID,
         first_col: 1,
         cols: vec![
-            name_col("Block"),
-            name_col("Layer"),
-            number_col("Old", COUNT_FMT),
-            number_col("New", COUNT_FMT),
-            number_col("Delta", COUNT_FMT),
+            name_col(t("Block", "블록")),
+            name_col(t("Layer", "레이어")),
+            number_col(t("Old", "이전"), COUNT_FMT),
+            number_col(t("New", "변경"), COUNT_FMT),
+            number_col(t("Delta", "증감"), COUNT_FMT),
         ],
         rows: block_rows,
         has_total: true,
@@ -863,7 +928,7 @@ fn delta_tables(delta: &TakeoffDiff) -> [Table; 2] {
         })
         .collect();
     layer_rows.push(row(
-        "TOTAL",
+        total_label(lang),
         [
             layers.iter().map(|l| l.old_length).sum(),
             layers.iter().map(|l| l.new_length).sum(),
@@ -877,16 +942,16 @@ fn delta_tables(delta: &TakeoffDiff) -> [Table; 2] {
         |name: &str, unit: &str| number_col(format!("{name} ({unit})"), QUANTITY_FMT);
     let area_unit = format!("{unit}^2");
     let layers = Table {
-        sheet_id: DELTA_ID,
-        first_col: blocks.last_col() + 2,
+        sheet_id: LAYER_DELTA_ID,
+        first_col: 1,
         cols: vec![
-            name_col("Layer"),
-            quantity_col("Old Len", unit),
-            quantity_col("New Len", unit),
-            quantity_col("Delta Len", unit),
-            quantity_col("Old Area", &area_unit),
-            quantity_col("New Area", &area_unit),
-            quantity_col("Delta Area", &area_unit),
+            name_col(t("Layer", "레이어")),
+            quantity_col(t("Old Len", "이전 길이"), unit),
+            quantity_col(t("New Len", "변경 길이"), unit),
+            quantity_col(t("Delta Len", "길이 증감"), unit),
+            quantity_col(t("Old Area", "이전 면적"), &area_unit),
+            quantity_col(t("New Area", "변경 면적"), &area_unit),
+            quantity_col(t("Delta Area", "면적 증감"), &area_unit),
         ],
         rows: layer_rows,
         has_total: true,
@@ -894,7 +959,8 @@ fn delta_tables(delta: &TakeoffDiff) -> [Table; 2] {
     [blocks, layers]
 }
 
-fn changes_table(changes: &[TextChange]) -> Table {
+fn changes_table(changes: &[TextChange], lang: ReportLang) -> Table {
+    let t = |en: &'static str, ko: &'static str| lang.pick(en, ko);
     let row = |c: &TextChange| {
         vec![
             c.cluster_id.map_or_else(|| text(""), int),
@@ -910,11 +976,11 @@ fn changes_table(changes: &[TextChange]) -> Table {
         sheet_id: CHANGES_ID,
         first_col: 1,
         cols: vec![
-            number_col("Cluster", COUNT_FMT),
-            name_col("Kind"),
-            name_col("Layer"),
-            name_col("Old"),
-            name_col("New"),
+            number_col(t("Cluster", "변경 영역"), COUNT_FMT),
+            name_col(t("Kind", "종류")),
+            name_col(t("Layer", "레이어")),
+            name_col(t("Old", "이전")),
+            name_col(t("New", "변경")),
             number_col("X", QUANTITY_FMT),
             number_col("Y", QUANTITY_FMT),
         ],
@@ -924,8 +990,9 @@ fn changes_table(changes: &[TextChange]) -> Table {
 }
 
 /// Write a styled `.xlsx` workbook via `bitefoundry-xlsx v0.20.3` 3-phase batching.
-/// Produces 3 sheets (`Summary`, `Blocks`, `Layers_Length_Area`) or 4 sheets (`Summary_Delta`)
-/// when `delta` is `Some`. An existing `dst` is replaced only if it is a readable workbook.
+/// Produces 3 sheets (`Summary`, `Blocks`, `Layers_Length_Area`), or 5 with `Block_Delta` and
+/// `Layer_Delta` when `delta` is `Some`, labelled in English. An existing `dst` is replaced only
+/// if it is a readable workbook.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_takeoff_xlsx(
     report: &TakeoffReport,
@@ -946,18 +1013,24 @@ pub fn write_diff_xlsx(
     write_workbook(report, Some(delta), Some(changes), dst)
 }
 
-/// [`write_takeoff_xlsx`] as the bytes of the workbook.
-pub fn takeoff_xlsx_bytes(report: &TakeoffReport, delta: Option<&TakeoffDiff>) -> Result<Vec<u8>> {
-    workbook_bytes(report, delta, None)
+/// [`write_takeoff_xlsx`] as the bytes of the workbook, labelled in `lang`. Sheet names stay
+/// English in both languages.
+pub fn takeoff_xlsx_bytes_with_lang(
+    report: &TakeoffReport,
+    delta: Option<&TakeoffDiff>,
+    lang: ReportLang,
+) -> Result<Vec<u8>> {
+    workbook_bytes(report, delta, None, lang)
 }
 
-/// [`write_diff_xlsx`] as the bytes of the workbook.
-pub fn diff_xlsx_bytes(
+/// [`write_diff_xlsx`] as the bytes of the workbook, labelled in `lang`.
+pub fn diff_xlsx_bytes_with_lang(
     report: &TakeoffReport,
     delta: &TakeoffDiff,
     changes: &[TextChange],
+    lang: ReportLang,
 ) -> Result<Vec<u8>> {
-    workbook_bytes(report, Some(delta), Some(changes))
+    workbook_bytes(report, Some(delta), Some(changes), lang)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -978,7 +1051,7 @@ fn write_workbook(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
-    let (workbook, styling) = build_workbook(report, delta, changes)?;
+    let (workbook, styling) = build_workbook(report, delta, changes, ReportLang::En)?;
     workbook
         .apply_edits_save(dst, &styling, EditOptions::default())
         .with_context(|| format!("cannot save {}", dst.display()))?;
@@ -989,8 +1062,9 @@ fn workbook_bytes(
     report: &TakeoffReport,
     delta: Option<&TakeoffDiff>,
     changes: Option<&[TextChange]>,
+    lang: ReportLang,
 ) -> Result<Vec<u8>> {
-    let (workbook, styling) = build_workbook(report, delta, changes)?;
+    let (workbook, styling) = build_workbook(report, delta, changes, lang)?;
     let (bytes, _) = workbook.apply_edits_bytes(&styling, EditOptions::default())?;
     Ok(bytes)
 }
@@ -1000,28 +1074,35 @@ fn build_workbook(
     report: &TakeoffReport,
     delta: Option<&TakeoffDiff>,
     changes: Option<&[TextChange]>,
+    lang: ReportLang,
 ) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)> {
     let mut tables = vec![
-        summary_table(report),
-        blocks_table(report),
-        layers_table(report),
+        summary_table(report, lang),
+        blocks_table(report, lang),
+        layers_table(report, lang),
     ];
-    let mut structure = vec![
-        XlsxEdit::Sheet(SheetEdit::Rename {
-            sheet_id: SUMMARY_ID,
-            new_name: "Summary".to_owned(),
-        }),
-        add_sheet("Blocks", BLOCKS_ID),
-        add_sheet("Layers_Length_Area", LAYERS_ID),
-    ];
+    // The sheets added after `Summary`, each with one table under a frozen header row.
+    let mut added = vec![("Blocks", BLOCKS_ID), ("Layers_Length_Area", LAYERS_ID)];
     if let Some(delta) = delta {
-        tables.extend(delta_tables(delta));
-        structure.push(add_sheet("Summary_Delta", DELTA_ID));
+        tables.extend(delta_tables(delta, lang));
+        added.extend([
+            ("Block_Delta", BLOCK_DELTA_ID),
+            ("Layer_Delta", LAYER_DELTA_ID),
+        ]);
     }
     if let Some(changes) = changes {
-        tables.push(changes_table(changes));
-        structure.push(add_sheet("Changes", CHANGES_ID));
+        tables.push(changes_table(changes, lang));
+        added.push(("Changes", CHANGES_ID));
     }
+    let mut structure = vec![XlsxEdit::Sheet(SheetEdit::Rename {
+        sheet_id: SUMMARY_ID,
+        new_name: "Summary".to_owned(),
+    })];
+    structure.extend(
+        added
+            .iter()
+            .map(|&(name, sheet_id)| add_sheet(name, sheet_id)),
+    );
 
     let mut styling = Vec::new();
     for table in &tables {
@@ -1033,7 +1114,7 @@ fn build_workbook(
         num_format(SUMMARY_ID, range(7, 2, 8, 2), QUANTITY_FMT),
         num_format(SUMMARY_ID, range(9, 2, 10, 2), COUNT_FMT),
     ]);
-    for sheet_id in BLOCKS_ID..=structure.len() as u32 {
+    for &(_, sheet_id) in &added {
         styling.push(XlsxEdit::Freeze(PaneEdit::Freeze {
             sheet_id,
             rows: 1,
@@ -1041,14 +1122,15 @@ fn build_workbook(
         }));
     }
     let mut values = Vec::new();
+    let mut cached = CalcDiff::default();
     for table in tables {
-        table.push_values(&mut values);
+        table.push_values(&mut values, &mut cached.updates);
     }
 
     let opts = EditOptions::default();
     let mut workbook = XlsxWorkbook::create_blank()?;
     workbook.apply_in_memory(&structure, &CalcDiff::default(), opts)?;
-    workbook.apply_in_memory(&values, &CalcDiff::default(), opts)?;
+    workbook.apply_in_memory(&values, &cached, opts)?;
     Ok((workbook, styling))
 }
 

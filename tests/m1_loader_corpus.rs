@@ -5,7 +5,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cad::load::load_raw;
+use cad::load::{decode_cad_text, load_raw};
 use cad::model::{
     CadEntity, ColorSpec, Drawing, EntityKind, HatchEdge, HatchStyle, LineTypeSpec, LineWeightSpec,
     ResolvedLineType, Rgba, Unit,
@@ -15,15 +15,15 @@ use cad::spatial::{Affine2d, Point, index_drawing, walk_layout_leaves};
 /// `(fixture, model-space entities loaded, block definitions)`.
 const CORPUS: [(&str, usize, usize); 19] = [
     ("local/sample-bridge-pier.dxf", 135, 0),
-    ("open/acadsharp-mit/sample_AC1015.dwg", 142, 23),
-    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 142, 23),
-    ("open/acadsharp-mit/sample_AC1018.dwg", 142, 23),
-    ("open/acadsharp-mit/sample_AC1021.dwg", 142, 23),
-    ("open/acadsharp-mit/sample_AC1024.dwg", 142, 23),
-    ("open/acadsharp-mit/sample_AC1027.dwg", 142, 23),
-    ("open/acadsharp-mit/sample_AC1032.dwg", 142, 23),
-    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 142, 23),
-    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 142, 23),
+    ("open/acadsharp-mit/sample_AC1015.dwg", 143, 23),
+    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 143, 23),
+    ("open/acadsharp-mit/sample_AC1018.dwg", 143, 23),
+    ("open/acadsharp-mit/sample_AC1021.dwg", 143, 23),
+    ("open/acadsharp-mit/sample_AC1024.dwg", 143, 23),
+    ("open/acadsharp-mit/sample_AC1027.dwg", 143, 23),
+    ("open/acadsharp-mit/sample_AC1032.dwg", 143, 23),
+    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 143, 23),
+    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 143, 23),
     ("open/contoso-cc0/Ground.dwg", 25_569, 74),
     ("open/contoso-cc0/Level_2.dwg", 17_090, 30),
     ("open/ezdxf-mit/3_us_main.dxf", 10_053, 0),
@@ -432,6 +432,18 @@ fn paper_space_layouts_keep_their_texts_and_attributes() {
     index_drawing(&mut d);
     assert_eq!(d.entities.len(), 1);
     assert_eq!(d.world_bbox.unwrap().max_side(), 1.0);
+    // `/api/info` tells the page of attributes, and of a drawing that is all in its layouts.
+    let info = |d: &Drawing| {
+        let info = cad::workspace::build_tab_core(d.clone(), None, true).info;
+        (info["has_attrs"].clone(), info["paper_space_only"].clone())
+    };
+    assert_eq!(info(&d), (true.into(), false.into()));
+    let mut sheets_only = d.clone();
+    sheets_only.entities.clear();
+    index_drawing(&mut sheets_only);
+    assert_eq!(info(&sheets_only), (true.into(), true.into()));
+    let empty = Drawing::empty(PathBuf::from("empty.dxf"), Unit::Millimeters, true);
+    assert_eq!(info(&empty), (false.into(), false.into()));
 
     let attr = &d.attrs[..];
     assert_eq!(attr.len(), 1);
@@ -492,6 +504,146 @@ fn attributes_follow_their_own_justification_and_visibility() {
         })
         .collect();
     assert_eq!(anchors, [(50.0, 60.0, 2, 2, true), (1.0, 2.0, 0, 0, false)]);
+}
+
+#[test]
+fn control_codes_of_text_and_attributes_are_decoded_once() {
+    for (raw, shown) in [
+        ("%%c20 %%C20", "Ø20 Ø20"),
+        ("45%%d %%p0.5 %%D%%P", "45° ±0.5 °±"),
+        ("100%%% off", "100% off"),
+        ("%%uTITLE%%U %%oA%%O", "TITLE A"),
+        ("%%065%%126%%032.", "A~ ."),
+        (r"m\U+00B2 \U+ac00\U+AC01", "m² 가각"),
+        ("가%%c나", "가Ø나"),
+        // Not a code: kept as it is.
+        (
+            "%%x %%031 %%127 %%12 %%1가2 5% %",
+            "%%x %%031 %%127 %%12 %%1가2 5% %",
+        ),
+        (
+            r"\U+D800 \U+12 \U+00G1 \u+0041 \U+",
+            r"\U+D800 \U+12 \U+00G1 \u+0041 \U+",
+        ),
+        (r"D:\proj\Plan.dwg \P \Upper", r"D:\proj\Plan.dwg \P \Upper"),
+        ("", ""),
+    ] {
+        assert_eq!(decode_cad_text(raw), shown, "{raw}");
+    }
+
+    let d = load_dxf(
+        "codes",
+        r"0 SECTION
+        2 BLOCKS
+        0 BLOCK
+        8 0
+        2 TAG
+        70 2
+        10 0
+        20 0
+        0 ENDBLK
+        8 0
+        0 ENDSEC
+        0 SECTION
+        2 ENTITIES
+        0 TEXT
+        8 0
+        10 0
+        20 0
+        40 2
+        1 %%c20 D:\proj\plan.dwg
+        0 MTEXT
+        8 0
+        10 0
+        20 9
+        40 2
+        1 %%c20 %%uA%%u \\P
+        0 INSERT
+        8 0
+        66 1
+        2 TAG
+        10 0
+        20 0
+        0 ATTRIB
+        8 0
+        10 1
+        20 2
+        40 3
+        1 45%%d %%uR1%%u
+        2 ANGLE
+        70 0
+        0 SEQEND
+        8 0
+        0 ENDSEC
+        0 EOF",
+    );
+    let shown = d.entities.iter().filter_map(|e| match &e.kind {
+        EntityKind::Text { content, .. } => Some(content.as_str()),
+        _ => None,
+    });
+    // MTEXT is decoded by its own parser alone, which has no underline code and reads `\\P` as
+    // an escaped backslash: a second pass here would drop the `%%u` it left in place.
+    assert_eq!(
+        shown.collect::<Vec<_>>(),
+        [r"Ø20 D:\proj\plan.dwg", r"Ø20 %%uA%%u \P", "45° R1"]
+    );
+    assert_eq!(d.attrs[0].values, [("ANGLE".into(), "45° R1".into())]);
+}
+
+#[test]
+fn solids_load_as_fills_and_3d_faces_as_outlines() {
+    let d = load_entities(
+        "faces",
+        "0 SOLID\n5 A1\n8 0\n10 0\n20 0\n11 4\n21 0\n12 0\n22 3\n13 4\n23 3
+        0 SOLID\n5 A2\n8 0\n10 0\n20 0\n11 4\n21 0\n12 0\n22 3\n13 0\n23 3
+        0 3DFACE\n5 A3\n8 0\n10 0\n20 0\n30 1\n11 4\n21 0\n31 1\n12 4\n22 3\n32 9\n13 0\n23 3\n33 9
+        0 3DFACE\n5 A4\n8 0\n10 0\n20 0\n11 4\n21 0\n12 4\n22 3\n13 4\n23 3",
+    );
+    assert!(d.skipped_types.is_empty(), "{:?}", d.skipped_types);
+    let handles: Vec<_> = d.entities.iter().map(|e| e.handle).collect();
+    assert_eq!(handles, [0xA1, 0xA2, 0xA3, 0xA4]);
+    // A SOLID stores its corners in bow-tie order; the fill runs around them.
+    let quad = [0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 4.0, 3.0, 0.0, 0.0, 3.0, 0.0];
+    let triangle = [0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 3.0, 0.0];
+    for (solid, corners, area) in [(0, &quad[..], 12.0), (1, &triangle[..], 6.0)] {
+        let kind = &d.entities[solid].kind;
+        let EntityKind::Hatch {
+            style,
+            loops,
+            solid,
+            pattern,
+            ..
+        } = kind
+        else {
+            panic!("not a fill: {kind:?}");
+        };
+        assert_eq!(
+            (*style, *solid, pattern.as_str()),
+            (HatchStyle::Ignore, true, "SOLID")
+        );
+        assert_eq!((loops.len(), loops[0].closed), (1, true));
+        assert_eq!(numbers(kind), corners);
+        assert_eq!(
+            cad::geom::entity_closed_area(kind, Affine2d::IDENTITY),
+            area
+        );
+    }
+    // A 3DFACE is seen in plan, as one closed outline; a triangle repeats its last corner.
+    let face = |corners: &[(f64, f64)]| EntityKind::Polyline {
+        verts: corners
+            .iter()
+            .map(|&(x, y)| (Point::new(x, y), 0.0))
+            .collect(),
+        closed: true,
+    };
+    assert_eq!(
+        d.entities[2].kind,
+        face(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)])
+    );
+    assert_eq!(
+        d.entities[3].kind,
+        face(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0)])
+    );
 }
 
 #[test]

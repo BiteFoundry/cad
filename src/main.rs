@@ -437,7 +437,10 @@ fn run_diff(
 
     let report = diff_drawings(&old_doc, &new_doc, DiffOptions { tol });
     if let Some(pdf_dst) = pdf_out {
-        let opts = PdfOptions { fit, title: None };
+        let opts = PdfOptions {
+            fit,
+            ..PdfOptions::default()
+        };
         write_diff_pdf(&report, &opts, pdf_dst)?;
     }
 
@@ -528,7 +531,10 @@ fn run_takeoff(
 fn run_pdf(file: &Path, out: &Path, input_unit: Option<Unit>, fit: PageFit) -> Result<()> {
     check_output_collisions(&[file], &[out])?;
     let drawing = cad::load::load_drawing(file, input_unit)?;
-    let opts = PdfOptions { fit, title: None };
+    let opts = PdfOptions {
+        fit,
+        ..PdfOptions::default()
+    };
     write_drawing_pdf(&drawing, &opts, out)?;
     println!("Wrote PDF:  {}", out.display());
     Ok(())

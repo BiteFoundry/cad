@@ -81,6 +81,14 @@ struct Labels {
 }
 
 impl ReportLang {
+    /// `en` or `ko`, whichever this language is.
+    pub(crate) const fn pick<'a>(self, en: &'a str, ko: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::Ko => ko,
+        }
+    }
+
     const fn labels(self) -> Labels {
         match self {
             Self::Ko => Labels {
@@ -203,7 +211,9 @@ impl ReportData {
                 member: clean(&defect.member),
                 measurements: measurements(defect, labels),
                 memo: clean(&defect.memo),
-                inspection: clean(format!("{} {}", defect.inspector, defect.updated_at).trim()),
+                inspection: clean(
+                    format!("{} {}", defect.inspector, minute_stamp(&defect.updated_at)).trim(),
+                ),
                 crop: render(drawing, CROP_PX, crop.or(extent), vec![marker.clone()])?,
                 photo: field_photo(defect, read_photo)?,
             });
@@ -307,11 +317,36 @@ fn marker(defect: &Defect) -> OverlayMarker {
     }
 }
 
-/// Twice the defect's span, and at least 10% of the drawing extent, centered on the defect.
+/// `2026-12-25T03:25:25.250Z` as `2026-12-25 03:25 UTC`: a report reads to the minute. Any other
+/// text is kept as it is.
+fn minute_stamp(updated_at: &str) -> String {
+    match (
+        updated_at.get(..10),
+        updated_at.get(10..11),
+        updated_at.get(11..16),
+    ) {
+        (Some(date), Some("T"), Some(time)) => {
+            let zone = if updated_at.ends_with('Z') {
+                " UTC"
+            } else {
+                ""
+            };
+            format!("{date} {time}{zone}")
+        }
+        _ => updated_at.to_owned(),
+    }
+}
+
+/// Twice the defect's span, and at least 10% of the drawing extent, centered on the defect, plus
+/// 15% of headroom above, where the marker's label is drawn.
 fn crop_box(bounds: Aabb, extent_side: f64) -> Aabb {
     let pad = (bounds.max_side() / 2.0).max(extent_side * 0.05);
     // A lone point on an empty model space has no scale of its own.
-    bounds.expand(if pad > 0.0 { pad } else { 1.0 })
+    let padded = bounds.expand(if pad > 0.0 { pad } else { 1.0 });
+    Aabb {
+        max_y: padded.max_y + 0.15 * padded.height(),
+        ..padded
+    }
 }
 
 fn render(
@@ -1042,4 +1077,37 @@ fn load_face(db: &fontdb::Database, id: fontdb::ID, weight: fontdb::Weight) -> O
     db.with_face_data(id, |data, index| {
         Font::new_variable(data.to_vec().into(), index, &variation)
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_read_to_the_minute() {
+        for (stored, shown) in [
+            ("2026-12-25T03:25:25.250Z", "2026-12-25 03:25 UTC"),
+            ("2026-12-25T03:25Z", "2026-12-25 03:25 UTC"),
+            ("2026-12-24T10:00:00+09:00", "2026-12-24 10:00"),
+            // Not a timestamp: printed as it was written.
+            ("2026-12-25", "2026-12-25"),
+            ("2026-12-25 03:25:25", "2026-12-25 03:25:25"),
+            ("어제 오후 세 시쯤 점검", "어제 오후 세 시쯤 점검"),
+            ("", ""),
+        ] {
+            assert_eq!(minute_stamp(stored), shown, "{stored}");
+        }
+    }
+
+    #[test]
+    fn crops_leave_headroom_above_the_defect() {
+        // Padded by half the longer side to 200 x 140, then 15% of that height on top.
+        let crop = crop_box(Aabb::new(0.0, 0.0, 100.0, 40.0), 0.0);
+        assert_eq!(crop, Aabb::new(-50.0, -50.0, 150.0, 90.0 + 21.0));
+        // At least 5% of the drawing extent around a small defect.
+        let crop = crop_box(Aabb::new(0.0, 0.0, 2.0, 2.0), 1000.0);
+        assert_eq!(crop, Aabb::new(-50.0, -50.0, 52.0, 52.0 + 0.15 * 102.0));
+        let lone = crop_box(Aabb::from_point(Point::new(5.0, 5.0)), 0.0);
+        assert_eq!((lone.min_y, lone.max_y), (4.0, 6.0 + 0.15 * 2.0));
+    }
 }

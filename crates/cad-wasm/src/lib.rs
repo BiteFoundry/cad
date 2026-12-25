@@ -86,6 +86,11 @@ impl WasmEngine {
         text(self.ws.swap_tab(id))
     }
 
+    /// `POST /api/tabs/{id}/unit` with the JSON field `unit`: the new `/api/info` of the tab.
+    pub fn set_tab_unit(&mut self, id: &str, unit: &str) -> Js<String> {
+        text(self.ws.set_tab_unit(id, unit))
+    }
+
     /// `POST /api/folder/open` with the JSON field `file`.
     pub fn open_folder_file(&mut self, file: &str) -> Js<String> {
         text(self.ws.open_folder_file(file))
@@ -169,6 +174,12 @@ impl WasmEngine {
         bytes: &[u8],
     ) -> Js<String> {
         text(self.ws.upload_photo(tab.as_deref(), defect_id, bytes))
+    }
+
+    /// `PUT /api/photos/{name}`: put the stored JPEG `bytes` of a photo back as they are.
+    pub fn restore_photo(&mut self, tab: Option<String>, name: &str, bytes: &[u8]) -> Js<String> {
+        let restored = self.ws.restore_photo(tab.as_deref(), name, bytes.to_vec());
+        text(restored)
     }
 
     /// `GET /api/photos/{name}`: the JPEG bytes. `name` is the URL-decoded path segment.

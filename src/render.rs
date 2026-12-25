@@ -86,14 +86,12 @@ impl RenderTheme {
 
     /// Stroke and text color of a CAD color on this background.
     fn ink(self, c: Rgba) -> Rgba {
-        let luminance = 0.2126 * f32::from(c.r) + 0.7152 * f32::from(c.g) + 0.0722 * f32::from(c.b);
-        let replacement = match self {
-            Self::Dark if c.r.max(c.g).max(c.b) < 64 => LIFTED_BLACK,
-            Self::Light if luminance >= 200.0 => INK,
-            Self::Plotter => INK,
-            _ => c,
-        };
-        with_alpha(replacement, c.a)
+        match self {
+            Self::Dark if c.r.max(c.g).max(c.b) < 64 => with_alpha(LIFTED_BLACK, c.a),
+            Self::Dark => c,
+            Self::Light => paper_ink(c),
+            Self::Plotter => with_alpha(INK, c.a),
+        }
     }
 
     fn fill(self, c: Rgba) -> Rgba {
@@ -101,6 +99,23 @@ impl RenderTheme {
             Self::Plotter => PLOTTER_FILL,
             _ => self.ink(c),
         }
+    }
+}
+
+/// A CAD color as ink on white paper, for the light theme and the vector PDF alike. Whites and
+/// light greys become dark ink. A bright hue (yellow, green, cyan) is darkened to a luminance of
+/// about 125, which keeps it legible and still tells it apart from the others.
+pub(crate) fn paper_ink(c: Rgba) -> Rgba {
+    let [r, g, b] = [c.r, c.g, c.b].map(f32::from);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let is_grey = c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) < 32;
+    if is_grey && luminance >= 180.0 {
+        with_alpha(INK, c.a)
+    } else if !is_grey && luminance > 145.0 {
+        let [r, g, b] = [r, g, b].map(|v| (v * 125.0 / luminance).round() as u8);
+        Rgba { r, g, b, a: c.a }
+    } else {
+        c
     }
 }
 

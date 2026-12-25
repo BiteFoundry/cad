@@ -23,6 +23,8 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 use crate::diff::{DiffCluster, DiffLeaf, DiffReport, DiffStatus};
 use crate::geom;
 use crate::model::{Drawing, EffectiveStyle, EntityKind, ResolvedLineType, Rgba, Unit};
+use crate::render::paper_ink;
+use crate::report::ReportLang;
 use crate::spatial::{self, Aabb, Affine2d, Point};
 
 const PT_PER_MM: f64 = 72.0 / 25.4;
@@ -145,10 +147,23 @@ impl PageFit {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PdfOptions {
     pub fit: PageFit,
     pub title: Option<String>,
+    /// Language of the title block and the Diff legend.
+    pub lang: ReportLang,
+}
+
+/// English labels, as the CLI and MCP print them; [`ReportLang`] itself defaults to Korean.
+impl Default for PdfOptions {
+    fn default() -> Self {
+        Self {
+            fit: PageFit::default(),
+            title: None,
+            lang: ReportLang::En,
+        }
+    }
 }
 
 /// Export a single indexed [`Drawing`] to a pure-Rust vector PDF.
@@ -180,23 +195,29 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
         });
     });
     let file = file_name(&drawing.source_path);
+    let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
     let assumed = if drawing.unit_assumed {
-        " (assumed)"
+        t(" (assumed)", " (가정)")
     } else {
         ""
     };
     Sheet {
         title: opts.title.clone().unwrap_or_else(|| file.clone()),
         fields: vec![
-            Field::new("FILE", file, 3.0),
-            Field::new("VERSION", drawing.version.to_string(), 1.0),
+            Field::new(t("FILE", "파일"), file, 3.0),
+            Field::new(t("VERSION", "버전"), drawing.version.to_string(), 1.0),
             Field::new(
-                "UNIT",
+                t("UNIT", "단위"),
                 format!("{}{assumed}", drawing.unit.short_name()),
                 1.0,
             ),
-            Field::new("ENTITIES", drawing.entities.len().to_string(), 1.0),
+            Field::new(
+                t("ENTITIES", "객체 수"),
+                drawing.entities.len().to_string(),
+                1.0,
+            ),
         ],
+        scale_caption: t("SCALE", "축척"),
         legend: Vec::new(),
         unit: drawing.unit,
         bbox,
@@ -260,24 +281,43 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
     );
     let unit = report.unit.short_name();
     let n = &report.summary;
+    let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
     Sheet {
         title: opts
             .title
             .clone()
             .unwrap_or_else(|| format!("{old} → {new}")),
         fields: vec![
-            Field::new("OLD", old, 2.0),
-            Field::new("NEW", new, 2.0),
-            Field::new("UNIT", unit.to_string(), 1.0),
-            Field::new("TOLERANCE", format!("{} {unit}", report.tol), 1.0),
-            Field::new("CHANGE AREAS", report.clusters.len().to_string(), 1.0),
+            Field::new(t("OLD", "이전"), old, 2.0),
+            Field::new(t("NEW", "변경"), new, 2.0),
+            Field::new(t("UNIT", "단위"), unit.to_string(), 1.0),
+            Field::new(
+                t("TOLERANCE", "허용오차"),
+                format!("{} {unit}", report.tol),
+                1.0,
+            ),
+            Field::new(
+                t("CHANGE AREAS", "변경 영역"),
+                report.clusters.len().to_string(),
+                1.0,
+            ),
         ],
+        scale_caption: t("SCALE", "축척"),
         legend: vec![
-            (UNCHANGED, format!("Unchanged {}", n.unchanged)),
-            (ADDED, format!("Added {}", n.added)),
-            (REMOVED, format!("Removed {}", n.removed)),
-            (MODIFIED, format!("Modified {}", n.modified)),
-            (LAYER_CHANGED, format!("LayerChanged {}", n.layer_changed)),
+            (
+                UNCHANGED,
+                format!("{} {}", t("Unchanged", "변경 없음"), n.unchanged),
+            ),
+            (ADDED, format!("{} {}", t("Added", "추가"), n.added)),
+            (REMOVED, format!("{} {}", t("Removed", "삭제"), n.removed)),
+            (
+                MODIFIED,
+                format!("{} {}", t("Modified", "수정"), n.modified),
+            ),
+            (
+                LAYER_CHANGED,
+                format!("{} {}", t("LayerChanged", "레이어 변경"), n.layer_changed),
+            ),
         ],
         unit: report.unit,
         bbox,
@@ -288,15 +328,6 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
 
 const fn with_alpha(c: Rgba, a: u8) -> Rgba {
     Rgba { a, ..c }
-}
-
-/// AutoCAD's white-on-black foreground prints as dark ink on white paper.
-fn paper_ink(c: Rgba) -> Rgba {
-    if (c.r, c.g, c.b) == (255, 255, 255) {
-        with_alpha(INK, c.a)
-    } else {
-        c
-    }
 }
 
 fn file_name(path: &Path) -> String {
@@ -418,6 +449,8 @@ impl Field {
 struct Sheet<'a> {
     title: String,
     fields: Vec<Field>,
+    /// Caption of the scale field, which is known once the drawing is fitted to the page.
+    scale_caption: &'static str,
     legend: Vec<(Rgba, String)>,
     unit: Unit,
     bbox: Aabb,
@@ -457,7 +490,7 @@ impl Sheet<'_> {
 
         let to_page = content.map(|b| fit_to_frame(b, frame));
         let scale = to_page.map_or_else(|| "-".to_string(), |m| scale_label(self.unit, m.a));
-        self.fields.push(Field::new("SCALE", scale, 1.0));
+        self.fields.push(Field::new(self.scale_caption, scale, 1.0));
 
         let mut document = Document::new();
         document.set_metadata(
@@ -920,4 +953,72 @@ fn load_face(db: &fontdb::Database, id: fontdb::ID, weight: fontdb::Weight) -> O
     db.with_face_data(id, |data, index| {
         Font::new_variable(data.to_vec().into(), index, &variation)
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captions of the title block, the value of its unit field, and the legend.
+    fn labels(sheet: Sheet) -> (Vec<&'static str>, String, Vec<String>) {
+        let captions = sheet.fields.iter().map(|f| f.caption);
+        (
+            captions.chain([sheet.scale_caption]).collect(),
+            sheet.fields[2].value.clone(),
+            sheet.legend.into_iter().map(|(_, label)| label).collect(),
+        )
+    }
+
+    #[test]
+    fn labels_are_english_unless_korean_is_asked_for() {
+        // What `cad pdf` and `cad diff --pdf` print: they never set a language.
+        let english = PdfOptions::default();
+        let korean = PdfOptions {
+            lang: ReportLang::Ko,
+            ..PdfOptions::default()
+        };
+        let drawing = Drawing::empty("plan.dxf".into(), Unit::Millimeters, true);
+        let (captions, unit, legend) = labels(drawing_sheet(&drawing, &english));
+        assert_eq!(captions, ["FILE", "VERSION", "UNIT", "ENTITIES", "SCALE"]);
+        assert_eq!((unit.as_str(), legend.len()), ("mm (assumed)", 0));
+        let (captions, unit, _) = labels(drawing_sheet(&drawing, &korean));
+        assert_eq!(captions, ["파일", "버전", "단위", "객체 수", "축척"]);
+        assert_eq!(unit, "mm (가정)");
+
+        let report = DiffReport {
+            old_file: "old.dxf".into(),
+            new_file: "new.dxf".into(),
+            unit: Unit::Meters,
+            tol: 0.001,
+            world_bbox: None,
+            summary: crate::diff::DiffSummary {
+                added: 3,
+                ..Default::default()
+            },
+            by_layer: BTreeMap::new(),
+            clusters: Vec::new(),
+            items: Vec::new(),
+            text_changes: Vec::new(),
+        };
+        let (captions, _, legend) = labels(diff_sheet(&report, &english));
+        let fields = ["OLD", "NEW", "UNIT", "TOLERANCE", "CHANGE AREAS", "SCALE"];
+        assert_eq!(captions, fields);
+        let statuses = [
+            "Unchanged 0",
+            "Added 3",
+            "Removed 0",
+            "Modified 0",
+            "LayerChanged 0",
+        ];
+        assert_eq!(legend, statuses);
+        let (captions, _, legend) = labels(diff_sheet(&report, &korean));
+        assert_eq!(
+            captions,
+            ["이전", "변경", "단위", "허용오차", "변경 영역", "축척"]
+        );
+        assert_eq!(
+            legend,
+            ["변경 없음 0", "추가 3", "삭제 0", "수정 0", "레이어 변경 0"]
+        );
+    }
 }

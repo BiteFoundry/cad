@@ -20,8 +20,8 @@ use crate::render::{ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewpor
 use crate::report::{ReportOptions, inspection_docx_bytes, inspection_pdf_bytes};
 use crate::spatial::{Aabb, Affine2d, Point, walk_viewport};
 use crate::takeoff::{
-    TakeoffDiff, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff, diff_xlsx_bytes,
-    takeoff_xlsx_bytes,
+    TakeoffDiff, TakeoffOptions, TakeoffReport, compute_takeoff, diff_takeoff,
+    diff_xlsx_bytes_with_lang, takeoff_xlsx_bytes_with_lang,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -177,6 +177,10 @@ pub fn info_json(
         "unit": drawing.unit.short_name(),
         "unit_to_m": drawing.unit.to_meters(),
         "unit_assumed": drawing.unit_assumed,
+        "has_attrs": !drawing.attrs.is_empty(),
+        // Layouts are not shown yet, so the page explains the empty Model Space.
+        "paper_space_only": drawing.entities.is_empty()
+            && drawing.layouts.iter().any(|l| !l.entities.is_empty()),
         "world_bbox": world_bbox.map(bbox_json),
         "layers": layers.collect::<Vec<_>>(),
         "takeoff": takeoff,
@@ -316,7 +320,7 @@ pub fn pick_entity(
     Some(json)
 }
 
-/// The bytes of the export `kind` of `tab`. `load_markup` gives the tab's markup and is called for
+/// The bytes of the export `kind` of `tab`, labelled in `report_opts.lang`. `load_markup` gives the tab's markup and is called for
 /// the two inspection reports only; a markup that belongs to another drawing is a
 /// [`ExportError::Conflict`]. `read_photo` gives the bytes of a defect's `photo_path`, and a photo
 /// it cannot give fails the report.
@@ -345,14 +349,18 @@ where
             None => internal(e),
         })
     };
-    let pdf = PdfOptions::default();
+    let lang = report_opts.lang;
+    let pdf = PdfOptions {
+        lang,
+        ..PdfOptions::default()
+    };
     let bytes = match kind {
         ExportKind::DiffPdf => diff_pdf_bytes(diff()?.0, &pdf),
         ExportKind::DiffXlsx => {
             let (diff, delta) = diff()?;
-            diff_xlsx_bytes(&tab.takeoff, delta, &diff.text_changes)
+            diff_xlsx_bytes_with_lang(&tab.takeoff, delta, &diff.text_changes, lang)
         }
-        ExportKind::TakeoffXlsx => takeoff_xlsx_bytes(&tab.takeoff, None),
+        ExportKind::TakeoffXlsx => takeoff_xlsx_bytes_with_lang(&tab.takeoff, None, lang),
         ExportKind::AttrsXlsx => {
             attrs_xlsx_bytes(&attrs_from_drawing(&tab.file_name, &tab.drawing))
         }

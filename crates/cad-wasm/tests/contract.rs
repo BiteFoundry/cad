@@ -226,6 +226,93 @@ fn revisions_with_one_name_compare_and_swap_in_place() {
 }
 
 #[test]
+fn a_tab_is_read_again_in_another_unit_and_keeps_its_place_and_markup() {
+    let mut ws = MemWorkspace::default();
+    let old = lines_dxf(&[("WALL", 0.0), ("DIMS", 40.0)]);
+    let new = lines_dxf(&[("WALL", 0.0), ("WALL", 9000.0)]);
+    let plain = open(&mut ws, "lines.dxf", &plan());
+    let opened = ws.open_diff("old.dxf", &old, "plan.dxf", &new).unwrap();
+    let diff = opened["opened_tab"].as_str().unwrap().to_owned();
+    create_markup(&mut ws, &plain, &markup("lines.dxf", "균열", None));
+    let before = ws.info_json(Some(&plain)).unwrap();
+    assert_eq!(
+        (&before["unit"], &before["unit_to_m"]),
+        (&json!("mm"), &json!(0.001))
+    );
+
+    let info = ws.set_tab_unit(&plain, "m").unwrap();
+    assert_eq!(
+        (&info["unit"], &info["unit_to_m"]),
+        (&json!("m"), &json!(1.0))
+    );
+    assert_eq!(info["unit_assumed"], false);
+    assert_eq!(info["takeoff"]["out_unit"], "meters");
+    assert_eq!(
+        info["takeoff"]["total_length"],
+        before["takeoff"]["total_length"]
+    );
+    assert_eq!(info["tab_id"], plain.as_str());
+    assert_eq!(info["content_key"], before["content_key"]);
+    assert_eq!(ws.info_json(Some(&plain)).unwrap(), info);
+    assert_eq!(tab_ids(&ws), [plain.as_str(), diff.as_str()]);
+    // The markup is kept under the same key.
+    let found = ws.get_markup(Some(&plain)).unwrap();
+    assert_eq!(found["file"]["defects"][0]["memo"], "균열");
+
+    // Both revisions of a Diff tab are read in the unit, and a swap keeps it.
+    let info = ws.set_tab_unit(&diff, "ft").unwrap();
+    assert_eq!(
+        (&info["unit"], &info["diff_mode"]),
+        (&json!("ft"), &json!(true))
+    );
+    assert_eq!(info["diff_summary"]["added"], 1);
+    let swapped = ws.swap_tab(&diff).unwrap();
+    let swapped = ws.info_json(swapped["tab_id"].as_str()).unwrap();
+    assert_eq!(
+        (&swapped["unit"], &swapped["file"]),
+        (&json!("ft"), &json!("old.dxf"))
+    );
+
+    for unknown in ["furlong", ""] {
+        assert_eq!(status(ws.set_tab_unit(&plain, unknown)), 400, "{unknown}");
+    }
+    assert_eq!(status(ws.set_tab_unit("t9", "m")), 404);
+}
+
+#[test]
+fn the_content_key_is_the_same_for_an_upload_and_for_a_folder_entry() {
+    let mut ws = MemWorkspace::default();
+    let (plan, other) = (plan(), lines_dxf(&[("WALL", 5.0)]));
+    let key = |ws: &MemWorkspace, tab: &str| {
+        let info = ws.info_json(Some(tab)).unwrap();
+        info["content_key"].as_str().unwrap().to_owned()
+    };
+    let upload = open(&mut ws, r"C:\site\plan.dxf", &plan);
+    let upload_key = key(&ws, &upload);
+    let (hash, name) = upload_key.split_once('/').unwrap();
+    assert_eq!(name, "plan.dxf");
+    assert!(
+        hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{hash}"
+    );
+    // Other bytes under the same name have another key.
+    let revised = open(&mut ws, "plan.dxf", &other);
+    assert_ne!(key(&ws, &revised), upload_key);
+
+    // The same file of a folder, in any later visit, has the key of the upload.
+    for _visit in 0..2 {
+        ws.begin_folder(None);
+        ws.push_folder_file("site/other.dxf", other.clone());
+        ws.push_folder_file("site/A/plan.dxf", plan.clone());
+        ws.finish_folder().unwrap();
+        let opened = ws.open_folder_file("site/A/plan.dxf").unwrap();
+        assert_eq!(key(&ws, opened["tab_id"].as_str().unwrap()), upload_key);
+    }
+    let diff = ws.open_diff("old.dxf", &other, "plan.dxf", &plan).unwrap();
+    assert_eq!(key(&ws, diff["opened_tab"].as_str().unwrap()), upload_key);
+}
+
+#[test]
 fn a_folder_is_sent_file_by_file_and_keeps_each_drawing_apart() {
     let mut ws = MemWorkspace::default();
     let (plan, dwg) = (plan(), fixture(LEVEL_2));
@@ -246,6 +333,7 @@ fn a_folder_is_sent_file_by_file_and_keeps_each_drawing_apart() {
     let folder = json!({
         "label": "현장",
         "uploaded": true,
+        "has_attrs": false,
         "files": [
             "site/A/plan.dwg",
             "site/A/plan.dxf",
@@ -560,6 +648,21 @@ fn field_photos_are_stored_upright_as_jpeg_for_their_drawing_only() {
     for unsafe_name in ["../lines.dxf", "a/b.jpg", r"a\b.jpg", "..", ""] {
         assert_eq!(status(ws.get_photo(tab, unsafe_name)), 400, "{unsafe_name}");
     }
+
+    // In a later visit the page puts the stored JPEG back, byte for byte and under its name.
+    let stored = ws.get_photo(tab, name).unwrap();
+    let mut later = MemWorkspace::default();
+    let reopened = open(&mut later, "lines.dxf", &plan());
+    let reopened = Some(reopened.as_str());
+    assert_eq!(status(later.get_photo(reopened, name)), 404);
+    let restored = later.restore_photo(reopened, name, stored.clone()).unwrap();
+    assert_eq!(restored["photo_path"], photo_path.as_str());
+    assert_eq!(later.get_photo(reopened, name).unwrap(), stored);
+    for unsafe_name in ["../lines.dxf", "a/b.jpg", r"a\b.jpg", "..", ""] {
+        let refused = later.restore_photo(reopened, unsafe_name, stored.clone());
+        assert_eq!(status(refused), 400, "{unsafe_name}");
+    }
+    assert_eq!(status(later.restore_photo(Some("t9"), name, stored)), 404);
 }
 
 #[test]

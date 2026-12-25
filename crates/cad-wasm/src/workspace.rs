@@ -16,7 +16,7 @@ use cad::markup::{
     MarkupFile, check_owner_name, encode_field_photo, photos_dir_name, sha256_hex,
     validate_relative_photo_path,
 };
-use cad::model::FileError;
+use cad::model::{FileError, Unit};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
@@ -126,6 +126,8 @@ struct MemTab {
     source_bytes: Arc<[u8]>,
     /// The older revision of a Diff tab.
     old_source_bytes: Option<Arc<[u8]>>,
+    /// The unit the drawings were read in, when the page chose one.
+    unit: Option<Unit>,
     core: TabCore,
 }
 
@@ -153,25 +155,33 @@ type Sent<'a> = (&'a str, Arc<[u8]>);
 /// [`MemWorkspace::insert`] then gives its id. An upload is kept under
 /// `<content hash>/<name>`: two revisions with one name stay apart, and the same file sent again
 /// finds its markup. A drawing of the open folder has the `storage_key` of its folder entry.
-fn load_tab(new: Sent, old: Option<Sent>, storage_key: Option<String>) -> MemResult<MemTab> {
+/// Either way `/api/info` names that `<content hash>/<name>` as `content_key`, which stays the
+/// same when the page is loaded again: the page keeps saved markup under it.
+fn load_tab(
+    new: Sent,
+    old: Option<Sent>,
+    storage_key: Option<String>,
+    unit: Option<Unit>,
+) -> MemResult<MemTab> {
     let load = |(sent_as, bytes): &Sent| {
         let name = sanitize_name(sent_as, "drawing");
         if !is_cad_name(&name) {
             let message = format!("{name} is not a .dwg or .dxf drawing");
             return Err(bad_request(message));
         }
-        load_drawing_bytes(&name, bytes, None).map_err(|e| bad_request(format!("{e:#}")))
+        load_drawing_bytes(&name, bytes, unit).map_err(|e| bad_request(format!("{e:#}")))
     };
     let drawing = load(&new)?;
     let old_drawing = old.as_ref().map(load).transpose()?;
-    let core = build_tab_core(drawing, old_drawing, true);
-    let storage_key =
-        storage_key.unwrap_or_else(|| format!("{}/{}", &sha256_hex(&new.1)[..16], core.file_name));
+    let mut core = build_tab_core(drawing, old_drawing, true);
+    let content_key = format!("{}/{}", &sha256_hex(&new.1)[..16], core.file_name);
+    core.info["content_key"] = json!(content_key);
     Ok(MemTab {
         id: String::new(),
-        storage_key,
+        storage_key: storage_key.unwrap_or(content_key),
         source_bytes: new.1,
         old_source_bytes: old.map(|old| old.1),
+        unit,
         core,
     })
 }
@@ -197,6 +207,7 @@ impl MemWorkspace {
             json!({
                 "label": folder.label,
                 "uploaded": true,
+                "has_attrs": !folder.attrs.sheets.is_empty(),
                 "files": folder.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
             })
         };
@@ -235,7 +246,7 @@ impl MemWorkspace {
 
     /// `POST /api/open` with `file`: open one drawing as a tab.
     pub fn open_file(&mut self, name: &str, bytes: &[u8]) -> MemResult<Value> {
-        let tab = load_tab((name, bytes.into()), None, None)?;
+        let tab = load_tab((name, bytes.into()), None, None, None)?;
         Ok(self.opened(tab))
     }
 
@@ -248,7 +259,7 @@ impl MemWorkspace {
         new_bytes: &[u8],
     ) -> MemResult<Value> {
         let old = (old_name, old_bytes.into());
-        let tab = load_tab((new_name, new_bytes.into()), Some(old), None)?;
+        let tab = load_tab((new_name, new_bytes.into()), Some(old), None, None)?;
         Ok(self.opened(tab))
     }
 
@@ -338,10 +349,35 @@ impl MemWorkspace {
             return Err(bad_request("this tab does not compare two drawings"));
         };
         let old = (tab.core.file_name.as_str(), tab.source_bytes.clone());
-        let swapped = load_tab((old_name, old_bytes.clone()), Some(old), None)?;
+        let swapped = load_tab((old_name, old_bytes.clone()), Some(old), None, tab.unit)?;
         self.tabs.remove(at);
         let tab_id = self.insert(at, swapped);
         Ok(json!({ "tab_id": tab_id, "workspace": self.workspace_json() }))
+    }
+
+    /// `POST /api/tabs/{id}/unit`: read the drawings of a tab again as drawn in `unit` (`mm`,
+    /// `cm`, `m`, `in`, or `ft`), and answer its new `/api/info`. The tab keeps its id and its
+    /// `storage_key`, and with them its markup and photos.
+    pub fn set_tab_unit(&mut self, id: &str, unit: &str) -> MemResult<Value> {
+        let Some(unit) = Unit::from_cli_str(unit) else {
+            return Err(bad_request("unit must be mm, cm, m, in, or ft"));
+        };
+        let Some(at) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return Err(not_found(format!("no tab {id}")));
+        };
+        let tab = &self.tabs[at];
+        let new = (tab.core.file_name.as_str(), tab.source_bytes.clone());
+        let old = tab
+            .core
+            .old_file_name
+            .as_deref()
+            .zip(tab.old_source_bytes.clone());
+        let mut reloaded = load_tab(new, old, Some(tab.storage_key.clone()), Some(unit))?;
+        reloaded.id = id.to_owned();
+        reloaded.core.info["tab_id"] = json!(id);
+        let info = reloaded.core.info.clone();
+        self.tabs[at] = reloaded;
+        Ok(info)
     }
 
     /// `POST /api/folder/open`: open the drawing `file` of the open folder as a tab, or name the
@@ -357,7 +393,7 @@ impl MemWorkspace {
             Some(open) => open.id.clone(),
             None => {
                 let key = Some(entry.storage_key.clone());
-                let tab = load_tab((&entry.name, entry.bytes.clone()), None, key)?;
+                let tab = load_tab((&entry.name, entry.bytes.clone()), None, key, None)?;
                 self.insert(self.tabs.len(), tab)
             }
         };
@@ -511,6 +547,23 @@ impl MemWorkspace {
         let name = format!("{id}_{}.jpg", &sha256_hex(&jpeg)[..8]);
         let photo_path = format!("{}/{name}", photos_dir_name(&tab.core.file_name));
         self.photos.insert((tab.storage_key.clone(), name), jpeg);
+        Ok(json!({ "photo_path": photo_path }))
+    }
+
+    /// `PUT /api/photos/{name}`: put the stored JPEG `bytes` of a photo back under the `name` it
+    /// had, as they are, for markup the page kept from an earlier visit. A `name` that is not a
+    /// plain file name is refused.
+    pub fn restore_photo(
+        &mut self,
+        tab: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> MemResult<Value> {
+        let tab = self.tab(tab)?;
+        let file = &tab.core.file_name;
+        let photo_path = format!("{}/{name}", photos_dir_name(file));
+        let name = validate_relative_photo_path(file, &photo_path).map_err(bad_request)?;
+        self.photos.insert((tab.storage_key.clone(), name), bytes);
         Ok(json!({ "photo_path": photo_path }))
     }
 

@@ -740,6 +740,7 @@ fn export(call: &Call) -> McpResult<Value> {
             None => PageFit::default(),
         },
         title: title.clone(),
+        ..PdfOptions::default()
     };
     let cover = ReportOptions {
         title,

@@ -275,6 +275,40 @@ fn drawing_png_maps_theme_colors_and_leaves_hatch_holes_open() {
 }
 
 #[test]
+fn light_theme_darkens_bright_hues_and_keeps_them_apart() {
+    // Colors that are hard to see on white, as drawn and as printed: yellow, green, cyan, and a
+    // light grey, which has no hue to keep. Blue and a mid grey are dark enough already.
+    let colors = [
+        ([255, 255, 0], [135, 135, 0]),
+        ([0, 255, 0], [0, 175, 0]),
+        ([0, 255, 255], [0, 159, 159]),
+        ([200, 200, 200], [0x11, 0x18, 0x27]),
+        ([0, 0, 255], [0, 0, 255]),
+        ([128, 128, 128], [128, 128, 128]),
+    ];
+    let rows = (0..).step_by(20).map(f64::from).zip(colors);
+    let entities =
+        rows.map(|(y, ([r, g, b], _))| ("0", Rgba::rgb(r, g, b), line(0.0, y, 100.0, y)));
+    let drawing = drawing_of(&[("0", true)], entities.collect());
+    let render = |theme| {
+        let opts = PngOptions {
+            width: 500,
+            height: 500,
+            theme,
+            ..PngOptions::default()
+        };
+        decode(&render_drawing_png(&drawing, &opts).unwrap(), 500, 500)
+    };
+    // The 100-unit square spans pixels 20..=480 of 500, +Y up.
+    let (light, dark) = (render(RenderTheme::Light), render(RenderTheme::Dark));
+    for (row, (drawn, printed)) in (0..).zip(colors) {
+        let y = 480 - row * 92;
+        assert_eq!(rgb_at(&light, 250, y), printed, "light {drawn:?}");
+        assert_eq!(rgb_at(&dark, 250, y), drawn, "dark {drawn:?}");
+    }
+}
+
+#[test]
 fn drawing_png_crop_keeps_dashed_lines_that_run_far_outside() {
     let mut drawing = drawing_of(
         &[("0", true)],
