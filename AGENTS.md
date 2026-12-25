@@ -6,10 +6,11 @@ Guidelines for humans and coding agents working in `BiteFoundry/cad`.
 
 ```sh
 cargo fmt --all -- --check
-cargo check --locked --all-targets
-cargo clippy --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo deny check
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
+cargo clippy --locked -p cad -p cad-wasm --lib --target wasm32-unknown-unknown -- -D warnings
+cargo deny --workspace check
 cargo machete
 ```
 
