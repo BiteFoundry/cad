@@ -344,6 +344,39 @@ pub struct AttrInstance {
     pub values: Vec<(SmolStr, SmolStr)>,
 }
 
+/// A merged block of table cells, as 0-based inclusive rows and columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableMerge {
+    pub top_row: usize,
+    pub left_col: usize,
+    pub bottom_row: usize,
+    pub right_col: usize,
+}
+
+/// The text of one table cell. A merged block keeps its text in its top-left cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableCell {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+}
+
+/// A native `ACAD_TABLE` placed directly in Model Space or a Paper Space layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeTable {
+    /// `"Model"` or the Paper Space layout name.
+    pub layout: SmolStr,
+    pub handle: u64,
+    /// Fallback bounds computed at load time from insertion_point + horizontal_direction + total_width/height.
+    pub bbox: Aabb,
+    pub rows: usize,
+    pub cols: usize,
+    /// Row-major non-empty cells; the cells a merge covers are left out.
+    pub cells: Vec<TableCell>,
+    /// Merges that do not overlap.
+    pub merges: Vec<TableMerge>,
+}
+
 /// A rectangular window of a Paper Space layout onto Model Space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutViewport {
@@ -402,6 +435,7 @@ pub struct Drawing {
     pub skipped_cycles: Vec<SmolStr>,
     pub attrs: Vec<AttrInstance>,
     pub layouts: Vec<LayoutSpace>,
+    pub tables: Vec<NativeTable>,
 }
 
 impl Drawing {
@@ -423,6 +457,7 @@ impl Drawing {
             skipped_cycles: Vec::new(),
             attrs: Vec::new(),
             layouts: Vec::new(),
+            tables: Vec::new(),
         }
     }
 

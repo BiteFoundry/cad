@@ -11,7 +11,7 @@ use acadrust::entities::mtext_format::parse_mtext;
 use acadrust::entities::{
     AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, DimensionBase, EntityCommon,
     Hatch, HatchStyleType, HooklineDirection, HorizontalAlignment, Insert, Leader, MText, Spline,
-    Text, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment, Viewport,
+    Table, Text, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment, Viewport,
 };
 use acadrust::objects::ObjectType;
 use acadrust::tables::DimStyle;
@@ -23,7 +23,7 @@ use smol_str::SmolStr;
 use crate::model::{
     AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchEdge,
     HatchLoop, HatchStyle, LayerDef, LayoutSpace, LayoutViewport, LineTypeSpec, LineWeightSpec,
-    RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
+    NativeTable, RawStyle, ResolvedLineType, Rgba, TableCell, TableMerge, TextAlign, Unit,
 };
 use crate::spatial::{Aabb, Affine2d, InsertGrid, Point, resolve_effective_style};
 
@@ -124,6 +124,7 @@ fn translate_document(
         .collect();
     let (entities, model_attrs) = translator.entities(doc.model_space_entities());
     drawing.entities = entities;
+    native_tables("Model", doc.model_space_entities(), &mut drawing.tables);
     // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
     drawing.skipped_types = std::mem::take(&mut translator.skipped);
     let layout_tabs: BTreeMap<_, _> = doc
@@ -148,6 +149,7 @@ fn translate_document(
             let tab = layout_tabs.get(&b.layout).cloned();
             let (name, tab_order) = tab.unwrap_or_else(|| (SmolStr::new(&b.name), i16::MAX));
             let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
+            native_tables(&name, doc.entities_in_block(&b.name), &mut drawing.tables);
             let viewports = doc
                 .entities_in_block(&b.name)
                 .filter_map(|e| match e {
@@ -352,6 +354,106 @@ fn collect_attrs(
             ancestors.pop();
         }
     }
+}
+
+/// Most cells a table may have and still be read.
+const MAX_TABLE_CELLS: usize = 20_000;
+
+/// The native `ACAD_TABLE`s among the entities of the space `layout`: their cell text and merges.
+fn native_tables<'e>(
+    layout: &str,
+    source: impl Iterator<Item = &'e EntityType>,
+    out: &mut Vec<NativeTable>,
+) {
+    for e in source {
+        let EntityType::Table(t) = e else { continue };
+        let (rows, cols) = (t.rows.len(), t.columns.len());
+        if rows == 0 || cols == 0 || rows * cols > MAX_TABLE_CELLS {
+            continue;
+        }
+        // A merge that overlaps one already kept is dropped; `covered` marks all but its anchor.
+        let mut merged = vec![false; rows * cols];
+        let mut covered = vec![false; rows * cols];
+        let mut merges = Vec::new();
+        for r in t.canonical_merged_ranges() {
+            let cells = || {
+                (r.top_row..=r.bottom_row)
+                    .flat_map(move |row| (r.left_col..=r.right_col).map(move |col| (row, col)))
+            };
+            let valid = r.top_row <= r.bottom_row
+                && r.left_col <= r.right_col
+                && r.bottom_row < rows
+                && r.right_col < cols
+                && (r.top_row, r.left_col) != (r.bottom_row, r.right_col);
+            if !valid || cells().any(|(row, col)| merged[row * cols + col]) {
+                continue;
+            }
+            for (row, col) in cells() {
+                merged[row * cols + col] = true;
+                covered[row * cols + col] = (row, col) != (r.top_row, r.left_col);
+            }
+            merges.push(TableMerge {
+                top_row: r.top_row,
+                left_col: r.left_col,
+                bottom_row: r.bottom_row,
+                right_col: r.right_col,
+            });
+        }
+        let mut cells = Vec::new();
+        for (row, table_row) in t.rows.iter().enumerate() {
+            for (col, cell) in table_row.cells.iter().take(cols).enumerate() {
+                let lines = cell.contents.iter().map(|c| {
+                    let plain = parse_mtext(c.value.display(), true).to_plain_text();
+                    plain.trim().to_owned()
+                });
+                let lines: Vec<String> = lines.filter(|line| !line.is_empty()).collect();
+                if !lines.is_empty() && !covered[row * cols + col] {
+                    let text = lines.join("\n");
+                    cells.push(TableCell { row, col, text });
+                }
+            }
+        }
+        out.push(NativeTable {
+            layout: SmolStr::new(layout),
+            handle: t.common.handle.value(),
+            bbox: table_bounds(t),
+            rows,
+            cols,
+            cells,
+            merges,
+        });
+    }
+}
+
+/// The extent of a table from its top-left insertion point: its columns along the horizontal
+/// direction, its rows below. Always finite.
+fn table_bounds(t: &Table) -> Aabb {
+    let dir = xy(t.horizontal_direction);
+    let len = dir.x.hypot(dir.y);
+    let (ux, uy) = if len > 0.0 && len.is_finite() {
+        (dir.x / len, dir.y / len)
+    } else {
+        (1.0, 0.0)
+    };
+    let (w, h) = (t.total_width(), t.total_height());
+    let origin = xy(t.insertion_point);
+    let m = ocs(t.normal, t.insertion_point.z);
+    let corner = |along: f64, down: f64| {
+        m.apply(Point::new(
+            origin.x + ux * along + uy * down,
+            origin.y + uy * along - ux * down,
+        ))
+    };
+    let corners = [
+        corner(0.0, 0.0),
+        corner(w, 0.0),
+        corner(w, h),
+        corner(0.0, h),
+    ];
+    let finite = corners.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+    Aabb::from_points(corners)
+        .filter(|_| finite)
+        .unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0))
 }
 
 struct Translator<'a> {
@@ -1339,4 +1441,91 @@ fn sample_fit_points(
         }));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use acadrust::entities::{CellContent, CellRange};
+
+    use super::*;
+
+    fn loaded(tables: Vec<Table>) -> Vec<NativeTable> {
+        let entities: Vec<EntityType> = tables
+            .into_iter()
+            .map(|t| EntityType::Table(Box::new(t)))
+            .collect();
+        let mut out = Vec::new();
+        native_tables("Sheet", entities.iter(), &mut out);
+        out
+    }
+
+    #[test]
+    fn native_tables_keep_disjoint_merges_and_the_cells_they_show() {
+        let mut t = Table::new(Vector3::new(10.0, 20.0, 0.0), 3, 3);
+        t.common.handle = Handle::new(0x2A);
+        t.set_uniform_row_height(4.0);
+        t.set_uniform_column_width(15.0);
+        let texts = [
+            (0, 0, "{\\fArial|b1;Rebar} schedule"),
+            (0, 1, "covered"),
+            (1, 0, "  F1  "),
+            (1, 1, "D22"),
+            (2, 2, "@200"),
+        ];
+        for (row, col, text) in texts {
+            t.set_cell_text(row, col, text);
+        }
+        t.rows[1].cells[1]
+            .contents
+            .push(CellContent::text("second"));
+        // The second overlaps the first; the last reaches past the table and ends at its edge.
+        t.merged_ranges = vec![
+            CellRange::new(0, 0, 0, 2),
+            CellRange::new(0, 1, 1, 2),
+            CellRange::new(1, 0, 2, 0),
+            CellRange::new(2, 1, 9, 9),
+        ];
+        let mut turned = t.clone();
+        turned.horizontal_direction = Vector3::new(0.0, 2.0, 0.0);
+        let mut nowhere = t.clone();
+        nowhere.insertion_point.x = f64::NAN;
+        let [table, turned, nowhere] = &loaded(vec![t, turned, nowhere])[..] else {
+            panic!("three tables");
+        };
+
+        assert_eq!((table.layout.as_str(), table.handle), ("Sheet", 0x2A));
+        assert_eq!((table.rows, table.cols), (3, 3));
+        let merges = table.merges.iter();
+        let merges: Vec<_> = merges
+            .map(|m| (m.top_row, m.left_col, m.bottom_row, m.right_col))
+            .collect();
+        assert_eq!(merges, [(0, 0, 0, 2), (1, 0, 2, 0), (2, 1, 2, 2)]);
+        let cells = table.cells.iter();
+        let cells: Vec<_> = cells.map(|c| (c.row, c.col, c.text.as_str())).collect();
+        assert_eq!(
+            cells,
+            [
+                (0, 0, "Rebar schedule"),
+                (1, 0, "F1"),
+                (1, 1, "D22\nsecond")
+            ]
+        );
+        // Columns run along the horizontal direction, rows to its right.
+        assert_eq!(table.bbox, Aabb::new(10.0, 8.0, 55.0, 20.0));
+        assert_eq!(turned.bbox, Aabb::new(10.0, 20.0, 22.0, 65.0));
+        assert_eq!(nowhere.bbox, Aabb::new(0.0, 0.0, 0.0, 0.0));
+
+        // No cells, or more than 20,000 of them, is no table.
+        let sized = |rows, cols| Table::new(Vector3::new(0.0, 0.0, 0.0), rows, cols);
+        let kept = loaded(vec![
+            sized(0, 3),
+            sized(3, 0),
+            sized(201, 100),
+            sized(200, 100),
+        ]);
+        assert_eq!(
+            kept.iter().map(|t| (t.rows, t.cols)).collect::<Vec<_>>(),
+            [(200, 100)]
+        );
+    }
 }

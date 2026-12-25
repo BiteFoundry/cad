@@ -290,11 +290,13 @@ fn push_styling(sheet_id: u32, sheet: &BlockAttrSheet, edits: &mut Vec<XlsxEdit>
     }));
 }
 
-/// A sheet name Excel accepts for `block`: no `\ / ? * [ ] :` or outer `'`, at most 31 characters,
-/// and unique in `used` (lowercase names taken so far) through a `_2`, `_3`, ... suffix.
-fn sheet_name(block: &str, used: &mut HashSet<String>) -> String {
+/// A sheet name Excel accepts for `block`: no `\ / ? * [ ] :`, control character or outer `'`, at
+/// most 31 characters, and unique in `used` (lowercase names taken so far) through a `_2`, `_3`,
+/// ... suffix.
+pub(crate) fn sheet_name(block: &str, used: &mut HashSet<String>) -> String {
     const MAX_CHARS: usize = 31;
-    let clean = block.replace(['\\', '/', '?', '*', '[', ']', ':'], "_");
+    let unsafe_char = |c: char| c < ' ' || matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':');
+    let clean = block.replace(unsafe_char, "_");
     let clean: String = clean.trim_matches('\'').chars().take(MAX_CHARS).collect();
     let clean = match clean.trim_end_matches('\'') {
         "" => "Block",
