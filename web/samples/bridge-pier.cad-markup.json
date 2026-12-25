@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "drawing_file": "sample-bridge-pier.dxf",
+  "unit": "meters",
+  "defects": [
+    {
+      "id": "def_c01a7f3e",
+      "code": "C-01",
+      "kind": "C",
+      "geometry": "line",
+      "points": [
+        [
+          2.62,
+          3.1
+        ],
+        [
+          2.68,
+          3.75
+        ],
+        [
+          2.6,
+          4.45
+        ]
+      ],
+      "width_mm": 0.3,
+      "length_m": 1.357,
+      "area_m2": null,
+      "count_ea": null,
+      "member": "P2 기둥 (정면, 좌측)",
+      "memo": "수직 방향 균열. 폭 0.3 mm로 보수 기준 이상이며 진행 여부 추적 관찰 필요.",
+      "photo_path": null,
+      "inspector": "김현수",
+      "updated_at": "2026-11-18T01:42:00.000Z"
+    },
+    {
+      "id": "def_sp02b4d1",
+      "code": "SP-02",
+      "kind": "SP",
+      "geometry": "polygon",
+      "points": [
+        [
+          9.2,
+          7.3
+        ],
+        [
+          9.75,
+          7.3
+        ],
+        [
+          9.7,
+          7.62
+        ],
+        [
+          9.25,
+          7.66
+        ]
+      ],
+      "width_mm": null,
+      "length_m": null,
+      "area_m2": 0.17,
+      "count_ea": null,
+      "member": "P2 코핑 (정면, 우측 하면)",
+      "memo": "콘크리트 박락, 깊이 약 20 mm. 철근 노출은 없음. 단면 복구 필요.",
+      "photo_path": null,
+      "inspector": "김현수",
+      "updated_at": "2026-11-18T01:55:00.000Z"
+    },
+    {
+      "id": "def_l03c9e52",
+      "code": "L-03",
+      "kind": "L",
+      "geometry": "point",
+      "points": [
+        [
+          5.49,
+          8.4
+        ]
+      ],
+      "width_mm": null,
+      "length_m": null,
+      "area_m2": null,
+      "count_ea": 1,
+      "member": "P2 코핑 상면 받침부",
+      "memo": "신축이음부 누수로 받침 주변 물고임과 오염 흔적. 배수 불량 점검 필요.",
+      "photo_path": null,
+      "inspector": "김현수",
+      "updated_at": "2026-11-18T02:08:00.000Z"
+    }
+  ]
+}

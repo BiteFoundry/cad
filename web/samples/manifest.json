@@ -1,0 +1,27 @@
+{
+  "diff": {
+    "files": [
+      "demo-office-rev1.dxf",
+      "demo-office-rev2.dxf"
+    ]
+  },
+  "bridge": {
+    "files": [
+      "sample-bridge-pier.dxf"
+    ],
+    "markup": "bridge-pier.cad-markup.json"
+  },
+  "folder": {
+    "folder": "demo-sheets",
+    "files": [
+      "demo-sheets/A-101_1F.dxf",
+      "demo-sheets/A-102_2F.dxf",
+      "demo-sheets/S-201_PIER.dxf"
+    ]
+  },
+  "dwg": {
+    "files": [
+      "Ground.dwg"
+    ]
+  }
+}

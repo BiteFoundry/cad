@@ -1,6 +1,6 @@
-import { clipSegment, parseCadv } from "/cadv.js";
+import { clipSegment, parseCadv } from "./cadv.js";
+import { createTransport } from "./transport.js";
 
-const TOKEN = document.querySelector('meta[name="cad-token"]').content;
 /** Must match OVERSCAN in src/serve.rs. */
 const OVERSCAN = 1.3;
 const SETTLE_MS = 120;
@@ -21,8 +21,11 @@ const KINDS = {
 const MIN_POINTS = { point: 1, line: 2, polygon: 3 };
 const DEFECT_TOOLS = ["line", "polygon", "point"];
 const CAD_FILE = /\.(dwg|dxf)$/i;
-/** Must match OPEN_BODY_LIMIT in src/serve.rs. */
-const OPEN_LIMIT = 256 * 1024 * 1024;
+/** The `unit` of a `.cad-markup.json` by the unit of a drawing, as `info.unit` names it. */
+const UNITS = { mm: "millimeters", cm: "centimeters", m: "meters", in: "inches", ft: "feet" };
+/** The drawings that come with the page without a server, as `?sample=` names them. */
+const SAMPLES = ["diff", "bridge", "folder", "dwg"];
+const WARMING = "엔진 준비 중…";
 const TOO_LARGE = "업로드 요청이 256 MB를 넘습니다. 터미널에서 cad serve <폴더>로 열어 주세요.";
 const UNSAVED = "저장하지 않은 결함 기록(또는 업로드 중인 사진)이 있습니다. 계속할까요?";
 /** Two middle clicks this close in time and place fit the drawing, as in AutoCAD. */
@@ -53,20 +56,10 @@ let lastMidClick = null;
 
 // ── Server ──────────────────────────────────────────────────────────────────
 
-async function api(path, options = {}) {
-  const headers = { ...options.headers, Authorization: `Bearer ${TOKEN}` };
-  const res = await fetch(path, { ...options, headers });
-  if (res.ok) return res;
-  const text = await res.text();
-  let message = text || `HTTP ${res.status}`;
-  try {
-    const { error } = JSON.parse(text);
-    message = error.message ?? error;
-  } catch {
-    // Some rejections are plain text.
-  }
-  throw Object.assign(new Error(message), { status: res.status });
-}
+/** `cad serve` over HTTP, or the same engine in a Worker of this page: see transport.js. */
+const transport = createTransport({ onWarmup: showWarmup, onCrash: (message) => toast(message) });
+document.body.classList.toggle("is-wasm", transport.mode === "wasm");
+const api = (path, options) => transport.request(path, options);
 
 const apiJson = async (path, options) => (await api(path, options)).json();
 const tabQuery = (tab) => `tab=${encodeURIComponent(tab.id)}`;
@@ -79,6 +72,17 @@ function toast(message) {
   $("toast").hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($("toast").hidden = true), 5000);
+}
+
+/** Shown for as long as a request waits for the engine of the page to start. */
+function showWarmup(busy) {
+  if (busy) {
+    clearTimeout(toastTimer);
+    $("toast").textContent = WARMING;
+    $("toast").hidden = false;
+  } else if ($("toast").textContent === WARMING) {
+    $("toast").hidden = true;
+  }
 }
 
 /** Run an async action from an event, showing its error. */
@@ -775,20 +779,25 @@ async function loadMarkup(tab) {
   }
 }
 
+/** Save `file` as the defects of `tab` if they are still the ones with `etag`, or none yet. Resolves to the new ETag. */
+async function putMarkup(tab, etag, file) {
+  const condition = etag ? { "If-Match": `"${etag}"` } : { "If-None-Match": "*" };
+  const saved = await apiJson(`/api/markup?${tabQuery(tab)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...condition },
+    body: JSON.stringify(file),
+  });
+  return saved.etag;
+}
+
 /** Resolves to whether the defects of `tab` are now on disk. */
 async function save(tab) {
   if (!canEditMarkup(tab)) return false;
   const saving = tab.edits;
   const { markup } = tab;
-  const condition = markup.etag ? { "If-Match": `"${markup.etag}"` } : { "If-None-Match": "*" };
   if (tab.id === activeTabId) $("save").disabled = true;
   try {
-    const { etag } = await apiJson(`/api/markup?${tabQuery(tab)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", ...condition },
-      body: JSON.stringify(markup.file),
-    });
-    markup.etag = etag;
+    markup.etag = await putMarkup(tab, markup.etag, markup.file);
     tab.savedEdits = saving;
     toast(tab.info.uploaded ? "임시 세션에 저장했습니다" : "저장했습니다");
     return true;
@@ -845,10 +854,92 @@ async function exportFile(kind) {
     if (unsaved(tab) && !(await save(tab))) return;
   }
   const res = await api(`/api/export?kind=${kind}&${scopeQuery(scope, tab)}`, { method: "POST" });
-  const url = URL.createObjectURL(await res.blob());
-  const stem = scope === "folder" ? workspace.folder.label : tab.info.file.replace(/\.[^.]+$/, "");
-  el("a", { href: url, download: `${stem}${EXPORTS[kind]}` }).click();
+  const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
+  download(await res.blob(), `${stem}${EXPORTS[kind]}`);
+}
+
+const stemOf = (tab) => tab.info.file.replace(/\.[^.]+$/, "");
+
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
+  el("a", { href: url, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+/** Download the defects of `tab` as `<stem>.cad-markup.json`, the file `cad` keeps beside a drawing. */
+async function exportMarkupJson(tab) {
+  // After a crash nothing can be saved, and what the page holds is what there is to keep.
+  if (!transport.crashed && unsaved(tab) && !(await save(tab))) return;
+  const json = JSON.stringify(tab.markup.file, null, 2);
+  download(new Blob([json], { type: "application/json" }), `${stemOf(tab)}.cad-markup.json`);
+}
+
+/** The defects of the `.cad-markup.json` text for `tab`, or null when the user keeps them out. Changes nothing. */
+function readMarkupJson(tab, text) {
+  let candidate;
+  try {
+    candidate = JSON.parse(text);
+  } catch {
+    throw new Error("결함 기록 JSON 파일을 읽을 수 없습니다");
+  }
+  if (candidate?.schema_version !== 1 || !Array.isArray(candidate.defects)) {
+    throw new Error("결함 기록(.cad-markup.json) 형식이 아닙니다");
+  }
+  const unit = UNITS[tab.info.unit];
+  if (candidate.unit !== unit) {
+    throw new Error(`단위가 달라 불러오지 않았습니다: 결함 기록은 ${candidate.unit}, 이 도면은 ${unit}`);
+  }
+  const owner = candidate.drawing_file;
+  if (owner && String(owner).toLowerCase() !== tab.info.file.toLowerCase()) {
+    if (!confirm(`이 결함 기록은 '${owner}' 도면용입니다. 현재 도면에 불러올까요?`)) return null;
+    candidate.drawing_file = tab.info.file;
+  }
+  const isPoint = (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
+  const bad = candidate.defects.findIndex((d) => !(d
+    && typeof d.id === "string" && d.id && typeof d.code === "string" && d.code
+    && Object.hasOwn(KINDS, d.kind) && Object.hasOwn(MIN_POINTS, d.geometry)
+    && Array.isArray(d.points) && d.points.length >= MIN_POINTS[d.geometry] && d.points.every(isPoint)));
+  if (bad >= 0) throw new Error(`결함 ${num(bad + 1)}번째 항목이 올바르지 않아 불러오지 않았습니다`);
+  return candidate;
+}
+
+/**
+ * Replace the defects of `tab` with those of the `.cad-markup.json` file `picked`. The tab is
+ * locked meanwhile, and changes only once the new defects are saved.
+ */
+async function importMarkupJson(tab, picked) {
+  if (!canEditMarkup(tab) || closingTabs.has(tab.id)) return;
+  if (unsettled(tab) && !confirm(UNSAVED)) return;
+  tab.locked = true;
+  syncMarkupLock(tab, true);
+  try {
+    const candidate = readMarkupJson(tab, await picked.text());
+    if (!candidate) return;
+    let clearedPhotos = 0;
+    for (const defect of candidate.defects) {
+      if (defect.photo_path == null) continue;
+      const name = encodeURIComponent(String(defect.photo_path).split("/").at(-1));
+      try {
+        await api(`/api/photos/${name}?${tabQuery(tab)}`);
+      } catch (e) {
+        // Photos stay with the session they were added in: only one that is not here is dropped.
+        if (e.status !== 404) throw e;
+        defect.photo_path = null;
+        clearedPhotos += 1;
+      }
+    }
+    const etag = await putMarkup(tab, tab.markup.etag, candidate);
+    if (!tabsMap.has(tab.id)) return;
+    tab.markup = { etag, file: candidate };
+    tab.savedEdits = tab.edits;
+    tab.selectedId = null;
+    const loaded = `결함 ${num(candidate.defects.length)}건을 불러왔습니다`;
+    toast(clearedPhotos ? `${loaded} (현장 사진은 다시 첨부해 주세요)` : loaded);
+  } finally {
+    tab.locked = false;
+    // Draws the defects of the tab again, in the inspector and on the drawing.
+    syncMarkupLock(tab, false);
+  }
 }
 
 // ── Inspector ───────────────────────────────────────────────────────────────
@@ -1177,7 +1268,8 @@ async function openTab(id) {
       const tab = createTabState(id, info);
       tabsMap.set(id, tab);
       fresh = true;
-      run(() => loadMarkup(tab));
+      // Kept for what has to follow the first read of the defects.
+      tab.markupPromise = loadMarkup(tab).catch((e) => toast(e.message));
     }
   }
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
@@ -1342,12 +1434,14 @@ let folderSent = Promise.resolve();
 
 /**
  * Open `items`, files with their paths: one as a tab, two as a Diff tab of the older against the
- * newer, and more, or anything with a folder in it, as the folder of the workspace.
+ * newer, and more, or anything with a folder in it, as the folder of the workspace. Resolves to
+ * the tab that was opened, or to null for a folder.
  */
 async function openFiles(items, asFolder = false, folderName) {
   const cad = items.filter(({ file }) => CAD_FILE.test(file.name));
   if (!cad.length) throw new Error("DWG · DXF 도면이 없습니다");
-  if (cad.reduce((sum, { file }) => sum + file.size, 0) > OPEN_LIMIT) throw new Error(TOO_LARGE);
+  const { openLimit } = transport;
+  if (openLimit !== null && cad.reduce((sum, { file }) => sum + file.size, 0) > openLimit) throw new Error(TOO_LARGE);
   const folder = asFolder || cad.length > 2;
   const form = new FormData();
   if (folder) {
@@ -1378,9 +1472,10 @@ async function openFiles(items, asFolder = false, folderName) {
   if (opened) {
     await openTab(opened);
     showSide(tabsMap.get(opened).info.diff_mode ? "compare" : "layers");
-  } else {
-    showSide(cur() ? sideTab : "search");
+    return tabsMap.get(opened);
   }
+  showSide(cur() ? sideTab : "search");
+  return null;
 }
 
 let pickKind = "file";
@@ -1410,6 +1505,53 @@ async function openDropped(entries) {
   const items = [];
   for (const entry of entries) await walkEntry(entry, root === undefined ? entry.name : "", items);
   await openFiles(items, true, root);
+}
+
+let loadingSample = false;
+
+/** Open the sample `id` of samples/manifest.json: its drawings, and the defects that come with them. */
+async function loadSample(id) {
+  if (loadingSample) return;
+  loadingSample = true;
+  try {
+    const fetched = async (name) => {
+      const res = await fetch(`./samples/${name}`).catch(() => null);
+      if (!res?.ok) throw new Error(`샘플을 불러오지 못했습니다 (${name})`);
+      return res;
+    };
+    const { files, folder, markup } = (await (await fetched("manifest.json")).json())[id];
+    // A comparison is of the first drawing against the second, whatever their names.
+    const items = await Promise.all(files.map(async (name, i) => {
+      const path = name.split("/").at(-1);
+      return { file: new File([await (await fetched(name)).blob()], path, { lastModified: i + 1 }), path };
+    }));
+    const defects = markup ? await (await fetched(markup)).json() : null;
+    const tab = await openFiles(items, Boolean(folder), folder);
+    if (defects) await seedMarkup(tab, defects);
+  } finally {
+    loadingSample = false;
+  }
+}
+
+/** Save the defects `file` that come with a sample, for a drawing that has none saved and none drawn yet. */
+async function seedMarkup(tab, file) {
+  await tab.markupPromise;
+  const untouched = tabsMap.has(tab.id) && !closingTabs.has(tab.id) && !tab.locked
+    && tab.markupReady && tab.markup.etag === null && tab.edits === 0;
+  if (!untouched) return;
+  tab.locked = true;
+  syncMarkupLock(tab, true);
+  try {
+    const etag = await putMarkup(tab, null, file);
+    if (tabsMap.has(tab.id)) tab.markup = { etag, file };
+  } catch (e) {
+    // Defects saved meanwhile stay as they are.
+    if (e.status !== 412) throw e;
+  } finally {
+    tab.locked = false;
+    // Draws the defects of the tab, in the inspector and on the drawing.
+    syncMarkupLock(tab, false);
+  }
 }
 
 // ── Side panes: attributes and search ───────────────────────────────────────
@@ -1696,11 +1838,14 @@ function openPalette() {
 // ── Start ───────────────────────────────────────────────────────────────────
 
 async function start() {
-  applyWorkspace(await apiJson("/api/workspace"));
+  // The engine of the page starts with nothing open, so only a server is asked.
+  if (transport.mode === "http") applyWorkspace(await apiJson("/api/workspace"));
   const [first] = workspace.tabs;
   if (first) await openTab(first.id);
   else activateTab(null);
   showSide(first?.diff_mode ? "compare" : first || !workspace.folder ? "layers" : "search");
+  const sample = new URLSearchParams(location.search).get("sample");
+  if (transport.mode === "wasm" && SAMPLES.includes(sample)) await loadSample(sample);
 }
 
 $("kind").append(...Object.entries(KINDS).map(([kind, name]) => el("option", { value: kind, textContent: `${kind} ${name}` })));
@@ -1762,16 +1907,29 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
     const { kind } = item.dataset;
     item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode : kind === "attrs_xlsx" ? tab || workspace.folder : tab);
   }
+  const editable = canEditMarkup(tab);
+  for (const item of e.target.querySelectorAll("[data-action]")) {
+    item.disabled = item.dataset.action === "export_markup_json"
+      ? !(tab && (editable || transport.crashed))
+      : !editable || transport.crashed;
+  }
   // The menu hangs below the button, clear of the toolbar that would clip it.
   const button = $("export").getBoundingClientRect();
   e.target.style.top = `${button.bottom + 4}px`;
   e.target.style.right = `${Math.max(8, Math.min(window.innerWidth - button.right, window.innerWidth - 228))}px`;
 });
 $("export-menu").addEventListener("click", (e) => {
-  const { kind } = e.target.dataset;
-  if (!kind) return;
+  const { kind, action } = e.target.dataset;
+  if (!kind && !action) return;
   e.currentTarget.hidePopover();
-  run(() => exportFile(kind));
+  if (action === "import_markup_json") $("pick-markup").click();
+  else if (action === "export_markup_json") run(() => exportMarkupJson(cur()));
+  else run(() => exportFile(kind));
+});
+$("pick-markup").addEventListener("change", (e) => {
+  const [picked] = e.target.files;
+  e.target.value = "";
+  if (picked) run(() => importMarkupJson(cur(), picked));
 });
 
 $("toggle-inspector").addEventListener("click", toggleInspector);
@@ -1805,6 +1963,8 @@ document.addEventListener("click", (e) => {
   }
   const kind = e.target.closest("[data-open]")?.dataset.open;
   if (kind) pickFiles(kind);
+  const sample = e.target.closest("[data-sample]")?.dataset.sample;
+  if (sample) run(() => loadSample(sample));
 });
 $("pick-file").addEventListener("change", (e) => {
   const files = [...e.target.files];

@@ -53,6 +53,7 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const CADV_JS: &str = include_str!("../web/cadv.js");
 const APP_JS: &str = include_str!("../web/app.js");
+const TRANSPORT_JS: &str = include_str!("../web/transport.js");
 const TOKEN_SLOT: &str = "__CAD_TOKEN__";
 const PAGE_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'";
 
@@ -169,6 +170,10 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
         .route("/styles.css", asset("text/css; charset=utf-8", STYLES_CSS))
         .route("/cadv.js", asset("text/javascript; charset=utf-8", CADV_JS))
         .route("/app.js", asset("text/javascript; charset=utf-8", APP_JS))
+        .route(
+            "/transport.js",
+            asset("text/javascript; charset=utf-8", TRANSPORT_JS),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::new(config.guard.clone()),
             bitefoundry_serve::request_guard_middleware,

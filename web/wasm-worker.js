@@ -1,0 +1,134 @@
+/**
+ * The engine of the page without a server: answers the requests of `transport.js` as the HTTP API
+ * of `cad serve` does, from a `WasmEngine` in this Worker.
+ */
+import init, { WasmEngine } from "./pkg/cad_wasm.js";
+
+const FONT_ERROR = "PDF 한글 폰트를 불러오지 못했습니다. 네트워크 연결 후 다시 시도하세요.";
+/** The exports that set text, which takes the Korean font. */
+const FONT_KINDS = new Set(["drawing_pdf", "diff_pdf", "report_pdf", "report_docx"]);
+
+let engine;
+let fontLoaded = false;
+
+/** Refuse a request as the engine does: by throwing the JSON text of a status and a message. */
+function refuse(status, message) {
+  throw JSON.stringify({ status, message });
+}
+
+const json = (body) => ({ headers: { "Content-Type": "application/json" }, body });
+const binary = (bytes, type, more) => ({ headers: { "Content-Type": type, ...more }, body: bytes.buffer });
+const bytesOf = (part) => new Uint8Array(part.bytes);
+
+/** Fetched for the first export that needs it, and again after a failure. */
+async function ensureFont() {
+  if (fontLoaded) return;
+  try {
+    const res = await fetch("./fonts/cad-kr.ttf");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    engine.register_font(new Uint8Array(await res.arrayBuffer()));
+    fontLoaded = true;
+  } catch {
+    refuse(500, FONT_ERROR);
+  }
+}
+
+/** `POST /api/open`: `file`, or `old` and `new`, or with `mode=folder` each of `files` under its `paths`. */
+function open(parts) {
+  const named = (name) => parts.filter((part) => part.name === name);
+  if (named("mode")[0]?.value === "folder") {
+    const [paths, files] = [named("paths"), named("files")];
+    if (!files.length || paths.length !== files.length) {
+      refuse(400, "mode=folder needs paths and files, one path for each file");
+    }
+    engine.begin_folder(named("folder_name")[0]?.value);
+    files.forEach((file, i) => engine.push_folder_file(paths[i].value, bytesOf(file)));
+    return engine.finish_folder();
+  }
+  const [[file], [old], [next]] = ["file", "old", "new"].map(named);
+  if (file) return engine.open_file(file.filename, bytesOf(file));
+  if (old && next) return engine.open_diff(old.filename, bytesOf(old), next.filename, bytesOf(next));
+  return refuse(400, "expected file, or old and new, or mode=folder with paths and files");
+}
+
+async function answer({ method, path, headers, body, parts }) {
+  const url = new URL(path, "http://cad");
+  const query = url.searchParams;
+  const tab = query.get("tab");
+  const number = (name) => Number(query.get(name));
+  const header = (name) => Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+  const at = `${method} ${url.pathname}`;
+  /** The `{id}` or `{name}` of a path such as `/api/tabs/{id}/swap`. */
+  const segment = (pattern) => {
+    const found = at.match(pattern);
+    return found && decodeURIComponent(found[1]);
+  };
+  let name;
+
+  if (at === "GET /api/workspace") return json(engine.workspace_json());
+  if (at === "POST /api/open") return json(open(parts));
+  if ((name = segment(/^DELETE \/api\/tabs\/([^/]+)$/)) !== null) return json(engine.close_tab(name));
+  if ((name = segment(/^POST \/api\/tabs\/([^/]+)\/swap$/)) !== null) return json(engine.swap_tab(name));
+  if (at === "POST /api/folder/open") return json(engine.open_folder_file(JSON.parse(body).file));
+  if (at === "GET /api/info") return json(engine.info_json(tab));
+  if (at === "GET /api/viewport") {
+    const view = new Float64Array(["min_x", "min_y", "max_x", "max_y"].map(number));
+    const [mode, layers] = [query.get("mode"), query.get("layers")];
+    const cadv = engine.viewport_cadv(tab, view, number("px_w"), number("px_h"), mode, layers);
+    return binary(cadv, "application/octet-stream");
+  }
+  if (at === "GET /api/pick") {
+    const [mode, layers] = [query.get("mode"), query.get("layers")];
+    return json(engine.pick_json(tab, number("x"), number("y"), number("tol"), mode, layers));
+  }
+  if (at === "GET /api/attrs") return json(engine.attrs_json(query.get("scope"), tab));
+  if (at === "GET /api/grep") return json(engine.grep_json(query.get("q") ?? "", query.get("scope"), tab));
+  if (at === "GET /api/markup") return json(engine.get_markup(tab));
+  if (at === "PUT /api/markup") {
+    return json(engine.put_markup(tab, header("if-match"), header("if-none-match"), body));
+  }
+  if (at === "POST /api/photos") {
+    const defectId = parts.find((part) => part.name === "defect_id")?.value;
+    const photo = parts.find((part) => part.name === "file" && part.bytes);
+    if (defectId === undefined || !photo) refuse(400, "expected fields: defect_id, file");
+    return json(engine.upload_photo(tab, defectId, bytesOf(photo)));
+  }
+  if ((name = segment(/^GET \/api\/photos\/([^/]+)$/)) !== null) {
+    return binary(engine.get_photo(tab, name), "image/jpeg");
+  }
+  if (at === "POST /api/export") {
+    const kind = query.get("kind") ?? "";
+    if (FONT_KINDS.has(kind)) await ensureFont();
+    const utc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    const bytes = engine.export_bytes(kind, query.get("scope"), tab, utc);
+    const { extension, content_type: type } = JSON.parse(WasmEngine.export_file_type(kind));
+    return binary(bytes, type, { "Content-Disposition": `attachment; filename="cad-export.${extension}"` });
+  }
+  return refuse(404, `no ${at}`);
+}
+
+async function reply(request) {
+  try {
+    const { headers, body } = await answer(request);
+    self.postMessage({ id: request.id, ok: true, headers, body }, typeof body === "string" ? [] : [body]);
+  } catch (e) {
+    if (typeof e === "string") {
+      // A refusal: `{"status": 404, "message": "..."}`.
+      self.postMessage({ id: request.id, ok: false, ...JSON.parse(e) });
+    } else {
+      // The engine itself failed, and what it holds can no longer be relied on.
+      self.postMessage({ type: "fatal", message: String(e?.message ?? e) });
+    }
+  }
+}
+
+/** Requests are answered one at a time, in the order they came: an export may wait for its font. */
+let last = Promise.resolve();
+self.onmessage = ({ data }) => {
+  last = last.then(() => reply(data));
+};
+
+init().then(() => {
+  engine = new WasmEngine();
+  self.postMessage({ type: "ready" });
+}, (e) => self.postMessage({ type: "boot-error", message: String(e?.message ?? e) }));

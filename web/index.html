@@ -6,8 +6,8 @@
 <meta name="cad-token" content="__CAD_TOKEN__">
 <title>cad</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/styles.css">
-<script type="module" src="/app.js"></script>
+<link rel="stylesheet" href="./styles.css">
+<script type="module" src="./app.js"></script>
 </head>
 <body class="is-blank inspector-hidden">
 <header class="topbar">
@@ -154,6 +154,13 @@
         <button class="ghost" data-open="compare">비교</button>
         <button class="ghost" data-open="folder">폴더</button>
       </div>
+      <div class="sample-row wasm-only">
+        <button data-sample="diff">설계변경 비교</button>
+        <button data-sample="bridge">교량 결함 점검</button>
+        <button data-sample="folder">3장 폴더</button>
+        <button data-sample="dwg">실제 DWG</button>
+      </div>
+      <p class="empty-note wasm-only">모든 도면은 브라우저 안에서 로컬 처리됩니다 · 서버 전송 없음 · <a class="quiet-link" href="/">BiteFoundry</a></p>
     </div>
     <output id="toast" role="status" hidden></output>
   </div>
@@ -174,6 +181,9 @@
   <hr>
   <button role="menuitem" data-kind="report_docx">결함 보고서 DOCX</button>
   <button role="menuitem" data-kind="report_pdf">결함 보고서 PDF</button>
+  <hr class="wasm-only">
+  <button role="menuitem" class="wasm-only" data-action="export_markup_json">결함 기록 JSON 저장</button>
+  <button role="menuitem" class="wasm-only" data-action="import_markup_json">결함 기록 JSON 불러오기</button>
 </div>
 <dialog id="cmd-palette" aria-label="명령">
   <input id="cmd-input" placeholder="명령 또는 별칭 (ZE, DI, FIND …)" aria-label="명령" autocomplete="off">
@@ -182,5 +192,6 @@
 <div id="drop-overlay" hidden>놓아서 열기</div>
 <input id="pick-file" type="file" accept=".dwg,.dxf" multiple hidden>
 <input id="pick-folder" type="file" webkitdirectory hidden>
+<input id="pick-markup" type="file" accept=".json,application/json" hidden>
 </body>
 </html>
