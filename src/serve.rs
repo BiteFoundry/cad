@@ -351,7 +351,11 @@ impl SessionTempDir {
             Some(session) => session.clone(),
             None => {
                 let token = bitefoundry_serve::generate_session_token();
-                let session = std::env::temp_dir().join(format!("cad-session-{}", &token[..16]));
+                let base = std::env::temp_dir();
+                // Resolve macOS /var -> /private/var (and any symlinked temp root) so
+                // symlink-rejecting sidecar/photo writes accept paths inside the upload session.
+                let base = fs::canonicalize(&base).unwrap_or(base);
+                let session = base.join(format!("cad-session-{}", &token[..16]));
                 fs::create_dir(&session).context("cannot make the upload folder")?;
                 made.insert(session).clone()
             }
