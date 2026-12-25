@@ -1,0 +1,23 @@
+{
+  "name": "@bitefoundry/cad-linux-arm64",
+  "version": "0.10.0",
+  "description": "Prebuilt cad binary for Linux arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/cad.git",
+    "directory": "npm/cad-linux-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin"
+  ]
+}

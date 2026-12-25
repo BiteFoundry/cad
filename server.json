@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.BiteFoundry/cad",
+  "title": "cad 2D CAD Engine, Diff, Takeoff & Tables (CLI, Viewer & MCP)",
+  "description": "Pure-Rust DWG/DXF viewer, diff, takeoff, tables, lint, sanitize, and MCP server.",
+  "version": "0.10.0",
+  "repository": {
+    "url": "https://github.com/BiteFoundry/cad",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@bitefoundry/cad",
+      "version": "0.10.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

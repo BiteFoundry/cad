@@ -13,3 +13,7 @@
 /.gemini/
 /.impeccable/config.local.json
 /.impeccable/hook.cache.json
+node_modules/
+*.tgz
+npm/cad-*/bin/
+npm/*/LICENSE

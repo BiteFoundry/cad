@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/cad-win32-x64",
+  "version": "0.10.0",
+  "description": "Prebuilt cad binary for Windows x64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/cad.git",
+    "directory": "npm/cad-win32-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ]
+}

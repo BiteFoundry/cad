@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/cad-darwin-arm64",
+  "version": "0.10.0",
+  "description": "Prebuilt cad binary for macOS arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/cad.git",
+    "directory": "npm/cad-darwin-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}
