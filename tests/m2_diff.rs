@@ -56,6 +56,7 @@ fn text(content: &str, height: f64, rotation: f64) -> EntityKind {
         align: TextAlign::default(),
         content: content.into(),
         is_mtext: false,
+        text_style: None,
     }
 }
 
@@ -717,4 +718,26 @@ fn separated_changes_form_two_clusters() {
     assert!(big.min_y <= 100_000.0 && big.max_y >= 100_300.0);
     assert_eq!((small.id, small.item_count, small.removed), (2, 1, 1));
     assert!(small.max_x < big.min_x);
+}
+
+// ── Masks and images ────────────────────────────────────────────────────────
+
+#[test]
+fn wipeouts_and_raster_images_are_never_a_change() {
+    let mask = EntityKind::Wipeout {
+        boundary: [pt(0.0, 0.0), pt(4.0, 0.0), pt(4.0, 4.0)].into(),
+    };
+    let image = EntityKind::RasterImage {
+        origin: pt(0.0, 0.0),
+        u_vec: pt(1.0, 0.0),
+        v_vec: pt(0.0, 1.0),
+        size_px: (8, 4),
+        clip: None,
+        image_id: 0,
+    };
+    let wall = || line(1, "A", pt(0.0, 0.0), pt(10.0, 0.0));
+    let old = drawing(vec![wall()]);
+    let new = drawing(vec![wall(), entity(2, "A", mask), entity(3, "IMG", image)]);
+    assert_eq!(counts(&diff(&old, &new)), [1, 0, 0, 0, 0]);
+    assert_eq!(counts(&diff(&new, &old)), [1, 0, 0, 0, 0]);
 }

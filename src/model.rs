@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -133,6 +134,8 @@ pub enum LineTypeSpec {
 pub struct RawStyle {
     pub layer: SmolStr,
     pub color: ColorSpec,
+    /// AutoCAD Color Index `1..=255` behind a `Fixed` color; `None` for TrueColor.
+    pub aci: Option<u8>,
     pub lineweight: LineWeightSpec,
     pub linetype: LineTypeSpec,
 }
@@ -142,6 +145,7 @@ impl Default for RawStyle {
         Self {
             layer: SmolStr::new_static("0"),
             color: ColorSpec::ByLayer,
+            aci: None,
             lineweight: LineWeightSpec::ByLayer,
             linetype: LineTypeSpec::ByLayer,
         }
@@ -153,6 +157,9 @@ impl Default for RawStyle {
 pub struct EffectiveStyle {
     pub layer: SmolStr,
     pub rgba: Rgba,
+    /// The AutoCAD Color Index `rgba` came from, which a plot style table is looked up by.
+    /// `None` for TrueColor, which no plot style overrides.
+    pub aci: Option<u8>,
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
     pub visible: bool,
@@ -162,6 +169,8 @@ pub struct EffectiveStyle {
 pub struct LayerDef {
     pub name: SmolStr,
     pub color: Rgba,
+    /// AutoCAD Color Index `1..=255` of `color`; `None` for TrueColor.
+    pub aci: Option<u8>,
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
     pub on: bool,
@@ -278,6 +287,27 @@ pub enum EntityKind {
         align: TextAlign,
         content: SmolStr,
         is_mtext: bool,
+        /// Key of the text style in `Drawing::text_styles`.
+        text_style: Option<SmolStr>,
+    },
+    /// An opaque mask over what is drawn before it. Never measured or diffed.
+    Wipeout {
+        boundary: Box<[Point]>,
+    },
+    /// An image of `Drawing::images` over the parallelogram `origin`, `u_vec * size_px.0`,
+    /// `v_vec * size_px.1`. Never measured or diffed.
+    RasterImage {
+        /// Lower-left corner.
+        origin: Point,
+        /// One pixel along the width.
+        u_vec: Point,
+        /// One pixel up the height.
+        v_vec: Point,
+        size_px: (u32, u32),
+        /// The shown part as a polygon in the coordinates of `origin`; `None` shows it all.
+        clip: Option<Box<[Point]>>,
+        /// Index into `Drawing::images`.
+        image_id: u32,
     },
     Insert {
         block_idx: u32,
@@ -307,6 +337,8 @@ impl EntityKind {
             Self::Text {
                 is_mtext: false, ..
             } => "TEXT",
+            Self::Wipeout { .. } => "WIPEOUT",
+            Self::RasterImage { .. } => "IMAGE",
             Self::Insert { .. } => "INSERT",
         }
     }
@@ -377,6 +409,31 @@ pub struct NativeTable {
     pub merges: Vec<TableMerge>,
 }
 
+/// Fonts of a text style (`STYLE` table entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyleDef {
+    pub font_file: SmolStr,
+    pub big_font_file: SmolStr,
+    pub width_factor: f64,
+}
+
+/// An external reference whose file was not found or could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedXref {
+    pub block: SmolStr,
+    pub path: SmolStr,
+}
+
+/// The encoded PNG or JPEG file behind the `RasterImage` entities that share it.
+#[derive(Debug, Clone)]
+pub struct EmbeddedImage {
+    pub name: SmolStr,
+    pub mime: &'static str,
+    pub bytes: Arc<[u8]>,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
 /// A rectangular window of a Paper Space layout onto Model Space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutViewport {
@@ -408,6 +465,8 @@ pub struct LayoutSpace {
     /// Bounds of the entities and of every viewport frame.
     pub bbox: Option<Aabb>,
     pub bvh: FlatBvh,
+    /// The `.ctb` or `.stb` the layout names for plotting.
+    pub plot_style_sheet: Option<SmolStr>,
 }
 
 impl LayoutSpace {
@@ -436,6 +495,13 @@ pub struct Drawing {
     pub attrs: Vec<AttrInstance>,
     pub layouts: Vec<LayoutSpace>,
     pub tables: Vec<NativeTable>,
+    /// `WIPEOUTFRAME`: 0 hides wipeout frames, 1 shows and plots them, 2 shows them on screen only.
+    pub wipeout_frame: i16,
+    pub text_styles: BTreeMap<SmolStr, TextStyleDef>,
+    pub images: Vec<EmbeddedImage>,
+    pub unresolved_xrefs: Vec<UnresolvedXref>,
+    /// Paths of the raster images that were not found or are not PNG or JPEG.
+    pub unresolved_images: Vec<SmolStr>,
 }
 
 impl Drawing {
@@ -458,6 +524,11 @@ impl Drawing {
             attrs: Vec::new(),
             layouts: Vec::new(),
             tables: Vec::new(),
+            wipeout_frame: 1,
+            text_styles: BTreeMap::new(),
+            images: Vec::new(),
+            unresolved_xrefs: Vec::new(),
+            unresolved_images: Vec::new(),
         }
     }
 

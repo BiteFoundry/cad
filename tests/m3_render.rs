@@ -51,6 +51,7 @@ fn text(content: &str, x: f64, y: f64, height: f64) -> EntityKind {
         },
         content: SmolStr::new(content),
         is_mtext: true,
+        text_style: None,
     }
 }
 
@@ -87,6 +88,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
         let def = LayerDef {
             name: name.clone(),
             color: Rgba::WHITE,
+            aci: None,
             lineweight_mm: 0.25,
             linetype: ResolvedLineType::Solid,
             on,
@@ -102,6 +104,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
             style: RawStyle {
                 layer: SmolStr::new(layer),
                 color: ColorSpec::Fixed(rgba),
+                aci: None,
                 lineweight: LineWeightSpec::Mm(1.0),
                 linetype: LineTypeSpec::Resolved(ResolvedLineType::Solid),
             },
@@ -125,6 +128,7 @@ fn diff_leaf(layer: &str, kind: EntityKind) -> DiffLeaf {
         style: EffectiveStyle {
             layer: SmolStr::new(layer),
             rgba: Rgba::WHITE,
+            aci: None,
             lineweight_mm: 1.0,
             linetype: ResolvedLineType::Solid,
             visible: true,
@@ -919,6 +923,7 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
                 align: TextAlign::default(),
                 content: SmolStr::new("MODEL"),
                 is_mtext: false,
+                text_style: None,
             },
         },
     ];
@@ -971,6 +976,7 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
                     align: TextAlign::default(),
                     content: SmolStr::new("PAPER"),
                     is_mtext: false,
+                    text_style: None,
                 },
             },
         ],
@@ -1055,6 +1061,7 @@ fn cadv_turns_mirrored_text_readable_in_place() {
                 align: TextAlign::default(),
                 content: SmolStr::new("P1"),
                 is_mtext: false,
+                text_style: None,
             },
         }],
         ..Default::default()

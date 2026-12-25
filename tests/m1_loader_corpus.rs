@@ -16,15 +16,15 @@ use serde_json::json;
 /// `(fixture, model-space entities loaded, block definitions)`.
 const CORPUS: [(&str, usize, usize); 19] = [
     ("local/sample-bridge-pier.dxf", 135, 0),
-    ("open/acadsharp-mit/sample_AC1015.dwg", 143, 23),
-    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 143, 23),
-    ("open/acadsharp-mit/sample_AC1018.dwg", 143, 23),
-    ("open/acadsharp-mit/sample_AC1021.dwg", 143, 23),
-    ("open/acadsharp-mit/sample_AC1024.dwg", 143, 23),
-    ("open/acadsharp-mit/sample_AC1027.dwg", 143, 23),
-    ("open/acadsharp-mit/sample_AC1032.dwg", 143, 23),
-    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 143, 23),
-    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 143, 23),
+    ("open/acadsharp-mit/sample_AC1015.dwg", 144, 23),
+    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 144, 23),
+    ("open/acadsharp-mit/sample_AC1018.dwg", 144, 23),
+    ("open/acadsharp-mit/sample_AC1021.dwg", 144, 23),
+    ("open/acadsharp-mit/sample_AC1024.dwg", 144, 23),
+    ("open/acadsharp-mit/sample_AC1027.dwg", 144, 23),
+    ("open/acadsharp-mit/sample_AC1032.dwg", 144, 23),
+    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 144, 23),
+    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 144, 23),
     ("open/contoso-cc0/Ground.dwg", 25_569, 74),
     ("open/contoso-cc0/Level_2.dwg", 17_090, 30),
     ("open/ezdxf-mit/3_us_main.dxf", 10_053, 0),
@@ -122,6 +122,13 @@ fn numbers(kind: &EntityKind) -> Vec<f64> {
             rotation,
             ..
         } => vec![pos.x, pos.y, *height, *rotation],
+        EntityKind::Wipeout { boundary } => flat(boundary),
+        EntityKind::RasterImage {
+            origin,
+            u_vec,
+            v_vec,
+            ..
+        } => flat(&[*origin, *u_vec, *v_vec]),
         EntityKind::Insert {
             origin,
             sx,

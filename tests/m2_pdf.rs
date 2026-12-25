@@ -109,6 +109,7 @@ fn text(content: &str, x: f64, y: f64, rotation: f64) -> EntityKind {
         },
         content: SmolStr::new(content),
         is_mtext: true,
+        text_style: None,
     }
 }
 
@@ -376,6 +377,7 @@ fn leaf(kind: EntityKind, linetype: ResolvedLineType) -> DiffLeaf {
         style: EffectiveStyle {
             layer: SmolStr::new("교각"),
             rgba: Rgba::WHITE,
+            aci: None,
             lineweight_mm: 0.25,
             linetype,
             visible: true,

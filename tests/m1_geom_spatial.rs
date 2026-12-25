@@ -84,6 +84,7 @@ fn layer(d: &mut Drawing, name: &str, color: Rgba, on: bool) {
     let def = LayerDef {
         name: name.into(),
         color,
+        aci: None,
         lineweight_mm: 0.5,
         linetype: ResolvedLineType::Center,
         on,
@@ -241,6 +242,7 @@ fn text_box_follows_alignment_rotation_and_line_count() {
         align,
         content: content.into(),
         is_mtext: true,
+        text_style: None,
     };
     let top_left = TextAlign {
         h_align: 0,
@@ -726,6 +728,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
     let by_block = RawStyle {
         layer: "0".into(),
         color: ColorSpec::ByBlock,
+        aci: None,
         lineweight: LineWeightSpec::ByBlock,
         linetype: LineTypeSpec::ByBlock,
     };
@@ -770,6 +773,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                 style: RawStyle {
                     layer: "WALL".into(),
                     color: ColorSpec::Fixed(red),
+                    aci: Some(1),
                     lineweight: LineWeightSpec::Mm(0.7),
                     linetype: LineTypeSpec::Resolved(ResolvedLineType::Hidden),
                 },
@@ -781,9 +785,12 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
     );
     layer(&mut d, "WALL", green, true);
     layer(&mut d, "PIPE", Rgba::BLACK, false);
-    let style = |layer: &str, rgba, lineweight_mm, linetype, visible| EffectiveStyle {
+    d.layers.get_mut("WALL").unwrap().aci = Some(3);
+    // The color index goes where the color goes: ByBlock from the INSERT, ByLayer from the layer.
+    let style = |layer: &str, (rgba, aci), lineweight_mm, linetype, visible| EffectiveStyle {
         layer: layer.into(),
         rgba,
+        aci,
         lineweight_mm,
         linetype,
         visible,
@@ -792,10 +799,28 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
     assert_eq!(
         styles,
         [
-            style("WALL", red, 0.7, ResolvedLineType::Hidden, true),
-            style("WALL", green, 0.5, ResolvedLineType::Center, true),
-            style("PIPE", Rgba::BLACK, 0.5, ResolvedLineType::Center, false),
-            style("0", Rgba::WHITE, 0.25, ResolvedLineType::Solid, true),
+            style("WALL", (red, Some(1)), 0.7, ResolvedLineType::Hidden, true),
+            style(
+                "WALL",
+                (green, Some(3)),
+                0.5,
+                ResolvedLineType::Center,
+                true
+            ),
+            style(
+                "PIPE",
+                (Rgba::BLACK, None),
+                0.5,
+                ResolvedLineType::Center,
+                false
+            ),
+            style(
+                "0",
+                (Rgba::WHITE, None),
+                0.25,
+                ResolvedLineType::Solid,
+                true
+            ),
         ]
     );
     // Hiding the outer INSERT's layer hides everything below it.
@@ -830,4 +855,60 @@ fn pick_respects_filter_visibility_and_tolerance() {
     assert_eq!(pick(2.0, Some(&|l| l == "PIPE")), Some((20, 1.0)));
     assert_eq!(pick(2.0, Some(&|l| l == "HIDDEN")), None);
     assert_eq!(pick(0.4, None), None);
+}
+
+#[test]
+fn wipeouts_and_raster_images_have_bounds_and_no_quantity() {
+    let mask = EntityKind::Wipeout {
+        boundary: [pt(0.0, 0.0), pt(4.0, 0.0), pt(4.0, 3.0)].into(),
+    };
+    let image = |clip: Option<&[Point]>| EntityKind::RasterImage {
+        origin: pt(10.0, 0.0),
+        u_vec: pt(0.5, 0.5),
+        v_vec: pt(-0.25, 0.25),
+        size_px: (8, 4),
+        clip: clip.map(Into::into),
+        image_id: 0,
+    };
+    // Twice as wide, moved by (100, 0).
+    let xform = Affine2d::from_insert(pt(100.0, 0.0), Point::ZERO, 2.0, 1.0, 0.0);
+    assert_eq!(entity_bbox(&mask, ID), Some(Aabb::new(0.0, 0.0, 4.0, 3.0)));
+    assert_eq!(
+        entity_bbox(&mask, xform),
+        Some(Aabb::new(100.0, 0.0, 108.0, 3.0))
+    );
+    // The frame of a turned image: 8 px along (0.5, 0.5), 4 px along (-0.25, 0.25).
+    let whole = image(None);
+    assert_eq!(
+        entity_bbox(&whole, ID),
+        Some(Aabb::new(9.0, 0.0, 14.0, 5.0))
+    );
+    assert_eq!(
+        entity_bbox(&whole, xform),
+        Some(Aabb::new(118.0, 0.0, 128.0, 5.0))
+    );
+    // A clipped image reaches no further than its clip polygon.
+    let clipped = image(Some(&[pt(10.0, 0.0), pt(12.0, 2.0), pt(11.0, 3.0)]));
+    assert_eq!(
+        entity_bbox(&clipped, ID),
+        Some(Aabb::new(10.0, 0.0, 12.0, 3.0))
+    );
+    for kind in [&mask, &whole, &clipped] {
+        assert_eq!(
+            (entity_length(kind, ID), entity_closed_area(kind, ID)),
+            (0.0, 0.0)
+        );
+    }
+
+    let wall = line(1, "WALL", pt(0.0, 0.0), pt(10.0, 0.0));
+    let d = drawing(
+        Vec::new(),
+        vec![wall, entity(2, "WALL", mask), entity(3, "IMG", whole)],
+    );
+    assert_eq!(d.world_bbox, Some(Aabb::new(0.0, 0.0, 14.0, 5.0)));
+    let report = cad::takeoff::compute_takeoff(&d, cad::takeoff::TakeoffOptions::default());
+    let rows: Vec<_> = (report.layers.iter())
+        .map(|row| (row.layer.as_str(), row.entity_count, row.total_length))
+        .collect();
+    assert_eq!(rows, [("WALL", 1, 10.0)]);
 }

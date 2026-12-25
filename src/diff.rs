@@ -237,6 +237,13 @@ fn collect_leaves(
     let to_unit = Affine2d::from_insert(Point::ZERO, Point::ZERO, scale, scale, 0.0);
     let mut out = Vec::new();
     walk_all_leaves(drawing, &mut |v| {
+        // Masks and images are not drawn geometry: they never count as a change.
+        if matches!(
+            v.entity.kind,
+            EntityKind::Wipeout { .. } | EntityKind::RasterImage { .. }
+        ) {
+            return;
+        }
         let xform = v.xform.then(to_unit);
         let next_layer = layers.len() as u32;
         out.push(Leaf {
@@ -697,6 +704,9 @@ impl Shape {
                 })
             }
             EntityKind::Insert { .. } => unreachable!("walk_all_leaves expands inserts"),
+            EntityKind::Wipeout { .. } | EntityKind::RasterImage { .. } => {
+                unreachable!("masks and images are left out of the leaves")
+            }
         }
     }
 

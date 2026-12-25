@@ -554,7 +554,10 @@ impl<'a> Shape<'a> {
                     .filter(|(pts, _)| pts.len() > 1)
                     .collect();
             }
-            EntityKind::Text { .. } | EntityKind::Insert { .. } => return Vec::new(),
+            EntityKind::Text { .. }
+            | EntityKind::Wipeout { .. }
+            | EntityKind::RasterImage { .. }
+            | EntityKind::Insert { .. } => return Vec::new(),
         };
         if closed && pts.len() > 2 && pts[0].dist(pts[pts.len() - 1]) <= flatness * 1e-3 {
             pts.pop();

@@ -703,8 +703,41 @@ fn for_each_seg(kind: &EntityKind, xform: Affine2d, visit: &mut impl FnMut(Seg))
             let c = text_corners(*pos, *height, *rotation, *align, content);
             (0..4).for_each(|i| emit(Seg::Line(c[i], c[(i + 1) % 4])));
         }
+        EntityKind::Wipeout { boundary } => closed_ring(boundary).for_each(emit),
+        EntityKind::RasterImage {
+            origin,
+            u_vec,
+            v_vec,
+            size_px,
+            clip,
+            ..
+        } => match clip {
+            Some(clip) => closed_ring(clip).for_each(emit),
+            None => {
+                let (w, h) = (f64::from(size_px.0), f64::from(size_px.1));
+                let corner = |i: f64, j: f64| {
+                    Point::new(
+                        origin.x + u_vec.x * w * i + v_vec.x * h * j,
+                        origin.y + u_vec.y * w * i + v_vec.y * h * j,
+                    )
+                };
+                let frame = [
+                    corner(0.0, 0.0),
+                    corner(1.0, 0.0),
+                    corner(1.0, 1.0),
+                    corner(0.0, 1.0),
+                ];
+                closed_ring(&frame).for_each(emit);
+            }
+        },
         EntityKind::Insert { .. } => {}
     }
+}
+
+/// The sides of the polygon `pts`, its last corner joined to its first.
+fn closed_ring(pts: &[Point]) -> impl Iterator<Item = Seg> + '_ {
+    let next = pts.iter().cycle().skip(1);
+    pts.iter().zip(next).map(|(a, b)| Seg::Line(*a, *b))
 }
 
 /// Exact bounding box of a transformed leaf entity (conservative for `Text`).
@@ -734,10 +767,18 @@ pub fn ellipse_arc_length(major_axis: Point, ratio: f64, start_param: f64, end_p
     ArcSeg::ellipse(Point::ZERO, major_axis, ratio, start_param, sweep).length()
 }
 
-/// World length of a transformed curve; 0 for `Hatch`, `Text`, and `Insert`.
+/// World length of a transformed curve; 0 for `Hatch`, `Text`, `Wipeout`, `RasterImage`, and
+/// `Insert`.
 pub fn entity_length(kind: &EntityKind, xform: Affine2d) -> f64 {
+    let is_curve = !matches!(
+        kind,
+        EntityKind::Hatch { .. }
+            | EntityKind::Text { .. }
+            | EntityKind::Wipeout { .. }
+            | EntityKind::RasterImage { .. }
+    );
     let mut total = 0.0;
-    if !matches!(kind, EntityKind::Hatch { .. } | EntityKind::Text { .. }) {
+    if is_curve {
         for_each_seg(kind, xform, &mut |s| total += s.length());
     }
     total

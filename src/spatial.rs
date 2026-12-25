@@ -651,13 +651,16 @@ pub fn resolve_effective_style(
         _ => &raw.layer,
     };
     let def = drawing.layers.get(layer);
+    // The color index travels with the color it names.
+    let (rgba, aci) = match raw.color {
+        ColorSpec::Fixed(rgba) => (rgba, raw.aci),
+        ColorSpec::ByLayer => def.map_or((Rgba::WHITE, None), |l| (l.color, l.aci)),
+        ColorSpec::ByBlock => parent.map_or((Rgba::WHITE, None), |p| (p.rgba, p.aci)),
+    };
     EffectiveStyle {
         layer: layer.clone(),
-        rgba: match raw.color {
-            ColorSpec::Fixed(rgba) => rgba,
-            ColorSpec::ByLayer => def.map_or(Rgba::WHITE, |l| l.color),
-            ColorSpec::ByBlock => parent.map_or(Rgba::WHITE, |p| p.rgba),
-        },
+        rgba,
+        aci,
         lineweight_mm: match raw.lineweight {
             LineWeightSpec::Mm(mm) => mm,
             LineWeightSpec::Default => DEFAULT_LINEWEIGHT_MM,

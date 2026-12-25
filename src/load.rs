@@ -1,34 +1,43 @@
 //! DWG/DXF loader translating `acadrust =0.6.9` documents into [`Drawing`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::io::Cursor;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use acadrust::entities::mtext_format::parse_mtext;
 use acadrust::entities::{
-    AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, DimensionBase, EntityCommon,
-    Hatch, HatchStyleType, HooklineDirection, HorizontalAlignment, Insert, Leader, MText, Spline,
-    Table, Text, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment, Viewport,
+    AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, ClipType, DimensionBase,
+    EntityCommon, Hatch, HatchStyleType, HooklineDirection, HorizontalAlignment, Insert, Leader,
+    MText, RasterImage, Spline, Table, Text, TextHorizontalAlignment, TextVerticalAlignment,
+    VerticalAlignment, Viewport, Wipeout, WipeoutClipType,
 };
 use acadrust::objects::ObjectType;
 use acadrust::tables::DimStyle;
 use acadrust::types::{Color, Handle, LineWeight, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfReader, Entity, EntityType};
 use anyhow::{Result, anyhow, bail};
-use smol_str::SmolStr;
+use image::{ImageFormat, ImageReader};
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::model::{
-    AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchEdge,
-    HatchLoop, HatchStyle, LayerDef, LayoutSpace, LayoutViewport, LineTypeSpec, LineWeightSpec,
-    NativeTable, RawStyle, ResolvedLineType, Rgba, TableCell, TableMerge, TextAlign, Unit,
+    AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EmbeddedImage,
+    EntityKind, HatchEdge, HatchLoop, HatchStyle, LayerDef, LayoutSpace, LayoutViewport,
+    LineTypeSpec, LineWeightSpec, NativeTable, RawStyle, ResolvedLineType, Rgba, TableCell,
+    TableMerge, TextAlign, TextStyleDef, Unit, UnresolvedXref,
 };
 use crate::spatial::{Aabb, Affine2d, InsertGrid, Point, resolve_effective_style};
 
 /// AutoCAD's `LWDEFAULT`, used by layers whose lineweight is "Default".
 const DEFAULT_LINEWEIGHT_MM: f32 = 0.25;
+
+/// Finds a file a drawing names outside itself, an XREF or a raster image, by the path the
+/// drawing stores: the name it was found under and its bytes, or `None` when there is no such
+/// file. Where it may look is the caller's to confine.
+pub type ResolveFile<'r> = dyn FnMut(&str) -> Option<(String, Arc<[u8]>)> + 'r;
 
 /// Load a DWG or DXF file into an unindexed [`Drawing`] (`spatial::index_drawing` builds bottom-up
 /// block bounding boxes, `FlatBvh` indices, and circular-block cycle diagnostics).
@@ -39,20 +48,33 @@ pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawin
         doc,
         path.to_path_buf(),
         input_unit_override,
+        &mut |_| None,
     ))
 }
 
 /// [`load_raw`] for the `bytes` of a drawing named `file_name`, whose extension tells DWG from DXF.
+/// Its XREFs and raster images are reported as unresolved.
 pub fn load_raw_bytes(
     file_name: &str,
     bytes: &[u8],
     input_unit_override: Option<Unit>,
+) -> Result<Drawing> {
+    load_raw_bytes_with_resolver(file_name, bytes, input_unit_override, &mut |_| None)
+}
+
+/// [`load_raw_bytes`] with the XREFs and raster images that `resolve` finds read into the drawing.
+pub fn load_raw_bytes_with_resolver(
+    file_name: &str,
+    bytes: &[u8],
+    input_unit_override: Option<Unit>,
+    resolve: &mut ResolveFile<'_>,
 ) -> Result<Drawing> {
     let doc = read_document_bytes(file_name, bytes)?;
     Ok(translate_document(
         doc,
         PathBuf::from(file_name),
         input_unit_override,
+        resolve,
     ))
 }
 
@@ -60,6 +82,7 @@ fn translate_document(
     doc: CadDocument,
     source_path: PathBuf,
     input_unit_override: Option<Unit>,
+    resolve: &mut ResolveFile<'_>,
 ) -> Drawing {
     let (unit, unit_assumed) = match input_unit_override {
         Some(unit) => (unit, false),
@@ -71,67 +94,37 @@ fn translate_document(
     let mut drawing = Drawing::empty(source_path, unit, unit_assumed);
     drawing.version = SmolStr::new(format!("{:?}", doc.version));
     drawing.code_page = SmolStr::new(&doc.header.code_page);
-    drawing.layers = doc
-        .layers
-        .iter()
-        .map(|l| {
-            let name = SmolStr::new(&l.name);
-            let def = LayerDef {
-                name: name.clone(),
-                color: rgba(l.color).unwrap_or(Rgba::WHITE),
-                lineweight_mm: match l.line_weight {
-                    LineWeight::Value(v) => f32::from(v) / 100.0,
-                    _ => DEFAULT_LINEWEIGHT_MM,
-                },
-                linetype: resolve_linetype(&l.line_type),
-                on: !l.flags.off,
-                frozen: l.flags.frozen,
-            };
-            (name, def)
-        })
-        .collect();
+    drawing.wipeout_frame = doc.wipeout_frame();
 
-    // Register every block name first so nested INSERTs resolve regardless of definition order.
-    let records: Vec<_> = doc
-        .block_records
-        .iter()
-        .filter(|b| !(b.is_layout() || b.is_model_space() || b.is_paper_space()))
-        .collect();
-    drawing.block_index = records
-        .iter()
-        .zip(0u32..)
-        .map(|(b, i)| (SmolStr::new(&b.name), i))
-        .collect();
-
-    let mut translator = Translator {
-        doc: &doc,
-        block_index: &drawing.block_index,
+    let mut host = Host {
+        resolve,
+        open: HashSet::from([file_key(&drawing.source_path.to_string_lossy())]),
+        layers: BTreeMap::new(),
+        text_styles: BTreeMap::new(),
+        blocks: Vec::new(),
+        block_attrs: Vec::new(),
+        images: Vec::new(),
+        unresolved_xrefs: Vec::new(),
+        unresolved_images: Vec::new(),
         skipped: BTreeMap::new(),
     };
-    let mut block_attrs: Vec<Vec<RawAttr>> = Vec::with_capacity(records.len());
-    drawing.blocks = records
-        .iter()
-        .map(|b| {
-            let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
-            block_attrs.push(attrs);
-            BlockDef {
-                name: SmolStr::new(&b.name),
-                base_point: xy(b.base_point),
-                entities,
-                ..BlockDef::default()
-            }
-        })
-        .collect();
+    let block_index = host.add_document(&doc, "");
+    let mut translator = Translator {
+        doc: &doc,
+        block_index: &block_index,
+        prefix: "",
+        host: &mut host,
+    };
     let (entities, model_attrs) = translator.entities(doc.model_space_entities());
     drawing.entities = entities;
     native_tables("Model", doc.model_space_entities(), &mut drawing.tables);
     // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
-    drawing.skipped_types = std::mem::take(&mut translator.skipped);
+    drawing.skipped_types = std::mem::take(&mut translator.host.skipped);
     let layout_tabs: BTreeMap<_, _> = doc
         .objects
         .values()
         .filter_map(|o| match o {
-            ObjectType::Layout(l) => Some((l.handle, (SmolStr::new(&l.name), l.tab_order))),
+            ObjectType::Layout(l) => Some((l.handle, l)),
             _ => None,
         })
         .collect();
@@ -146,8 +139,10 @@ fn translate_document(
         .iter()
         .filter(|b| b.is_paper_space())
         .map(|b| {
-            let tab = layout_tabs.get(&b.layout).cloned();
-            let (name, tab_order) = tab.unwrap_or_else(|| (SmolStr::new(&b.name), i16::MAX));
+            let tab = layout_tabs.get(&b.layout);
+            let name = SmolStr::new(tab.map_or(&b.name, |l| &l.name));
+            let tab_order = tab.map_or(i16::MAX, |l| l.tab_order);
+            let sheet = tab.map(|l| l.plot_style_sheet.as_str());
             let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
             native_tables(&name, doc.entities_in_block(&b.name), &mut drawing.tables);
             let viewports = doc
@@ -162,6 +157,7 @@ fn translate_document(
                 tab_order,
                 entities,
                 viewports,
+                plot_style_sheet: sheet.filter(|s| !s.is_empty()).map(SmolStr::new),
                 ..LayoutSpace::default()
             };
             (layout, attrs)
@@ -170,6 +166,18 @@ fn translate_document(
     layouts.sort_by_key(|(layout, _)| layout.tab_order);
     let layout_attrs: Vec<Vec<RawAttr>>;
     (drawing.layouts, layout_attrs) = layouts.into_iter().unzip();
+
+    drawing.layers = host.layers;
+    drawing.text_styles = host.text_styles;
+    drawing.blocks = host.blocks;
+    // A host that keeps a block under an XREF's name is indexed at the XREF's own, added later.
+    drawing.block_index = (drawing.blocks.iter().zip(0u32..))
+        .map(|(b, i)| (b.name.clone(), i))
+        .collect();
+    drawing.images = host.images;
+    drawing.unresolved_xrefs = host.unresolved_xrefs;
+    drawing.unresolved_images = host.unresolved_images;
+    let block_attrs = host.block_attrs;
 
     let mut attrs = Vec::new();
     let mut ancestors = Vec::new();
@@ -215,9 +223,184 @@ pub fn load_drawing_bytes(
     bytes: &[u8],
     input_unit_override: Option<Unit>,
 ) -> Result<Drawing> {
-    let mut drawing = load_raw_bytes(file_name, bytes, input_unit_override)?;
+    load_drawing_bytes_with_resolver(file_name, bytes, input_unit_override, &mut |_| None)
+}
+
+/// [`load_raw_bytes_with_resolver`] + `spatial::index_drawing`.
+pub fn load_drawing_bytes_with_resolver(
+    file_name: &str,
+    bytes: &[u8],
+    input_unit_override: Option<Unit>,
+    resolve: &mut ResolveFile<'_>,
+) -> Result<Drawing> {
+    let mut drawing = load_raw_bytes_with_resolver(file_name, bytes, input_unit_override, resolve)?;
     crate::spatial::index_drawing(&mut drawing);
     Ok(drawing)
+}
+
+// ── External files ──────────────────────────────────────────────────────────
+
+/// What a drawing gathers from its own document and from the document of every XREF under it.
+struct Host<'r> {
+    resolve: &'r mut ResolveFile<'r>,
+    /// The files being read, from the drawing down to the XREF at hand. One that names a file
+    /// already here is a cycle.
+    open: HashSet<String>,
+    layers: BTreeMap<SmolStr, LayerDef>,
+    text_styles: BTreeMap<SmolStr, TextStyleDef>,
+    blocks: Vec<BlockDef>,
+    /// Attribute values of the INSERTs in each of `blocks`.
+    block_attrs: Vec<Vec<RawAttr>>,
+    images: Vec<EmbeddedImage>,
+    unresolved_xrefs: Vec<UnresolvedXref>,
+    unresolved_images: Vec<SmolStr>,
+    skipped: BTreeMap<SmolStr, usize>,
+}
+
+/// A file name as cycles are told by: lowercase, with `/` between folders.
+fn file_key(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
+/// `name` as the host drawing lists it: behind `"{xref}|"` when it comes from an XREF.
+fn scoped(prefix: &str, name: &str) -> SmolStr {
+    if prefix.is_empty() {
+        SmolStr::new(name)
+    } else {
+        format_smolstr!("{prefix}{name}")
+    }
+}
+
+impl Host<'_> {
+    /// Add the layers, text styles, and blocks of `doc`, named behind `prefix`. Returns where
+    /// each block went in `blocks`, by the name `doc` itself has for it, so that the INSERTs of
+    /// an XREF reach its own blocks and never a namesake in the host.
+    fn add_document(&mut self, doc: &CadDocument, prefix: &str) -> HashMap<SmolStr, u32> {
+        // The first definition stays: a host keeps its own settings for the layers of an XREF.
+        for l in doc.layers.iter() {
+            let name = scoped_layer(prefix, &l.name);
+            self.layers.entry(name.clone()).or_insert_with(|| LayerDef {
+                name,
+                color: rgba(l.color).unwrap_or(Rgba::WHITE),
+                aci: aci(l.color),
+                lineweight_mm: match l.line_weight {
+                    LineWeight::Value(v) => f32::from(v) / 100.0,
+                    _ => DEFAULT_LINEWEIGHT_MM,
+                },
+                linetype: resolve_linetype(&l.line_type),
+                on: !l.flags.off,
+                frozen: l.flags.frozen,
+            });
+        }
+        for s in doc.text_styles.iter() {
+            let style = || TextStyleDef {
+                font_file: SmolStr::new(&s.font_file),
+                big_font_file: SmolStr::new(&s.big_font_file),
+                width_factor: s.width_factor,
+            };
+            let name = scoped(prefix, &s.name);
+            self.text_styles.entry(name).or_insert_with(style);
+        }
+
+        // Register every block first so nested INSERTs resolve regardless of definition order.
+        let records: Vec<_> = doc
+            .block_records
+            .iter()
+            .filter(|b| !(b.is_layout() || b.is_model_space() || b.is_paper_space()))
+            .collect();
+        let first = self.blocks.len();
+        let block_index: HashMap<SmolStr, u32> = (records.iter().zip(first as u32..))
+            .map(|(b, i)| (SmolStr::new(&b.name), i))
+            .collect();
+        for b in &records {
+            self.blocks.push(BlockDef {
+                name: scoped(prefix, &b.name),
+                base_point: xy(b.base_point),
+                ..BlockDef::default()
+            });
+            self.block_attrs.push(Vec::new());
+        }
+        for (b, idx) in records.iter().zip(first..) {
+            if !b.xref_path.is_empty() && self.fill_from_xref(idx, &b.xref_path) {
+                continue;
+            }
+            let mut translator = Translator {
+                doc,
+                block_index: &block_index,
+                prefix,
+                host: self,
+            };
+            let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
+            self.blocks[idx].entities = entities;
+            self.block_attrs[idx] = attrs;
+        }
+        block_index
+    }
+
+    /// Fill block `idx` with the Model Space of the file its XREF `path` names. False leaves the
+    /// block as its document has it: for a file that is missing or unreadable, which is
+    /// reported, and for one that is being read already, which would never end.
+    fn fill_from_xref(&mut self, idx: usize, path: &str) -> bool {
+        let block = self.blocks[idx].name.clone();
+        let found = (self.resolve)(path);
+        let key = found.as_ref().map(|(name, _)| file_key(name));
+        if key.as_ref().is_some_and(|key| self.open.contains(key)) {
+            return false;
+        }
+        let read = found.and_then(|(name, bytes)| read_document_bytes(&name, &bytes).ok());
+        let (Some(doc), Some(key)) = (read, key) else {
+            let path = SmolStr::new(path);
+            self.unresolved_xrefs.push(UnresolvedXref { block, path });
+            return false;
+        };
+        self.open.insert(key.clone());
+        let prefix = format!("{block}|");
+        let block_index = self.add_document(&doc, &prefix);
+        let mut translator = Translator {
+            doc: &doc,
+            block_index: &block_index,
+            prefix: &prefix,
+            host: self,
+        };
+        let (entities, attrs) = translator.entities(doc.model_space_entities());
+        self.open.remove(&key);
+        // An XREF is placed by the base point of its drawing (`$INSBASE`).
+        self.blocks[idx].base_point = xy(doc.header.model_space_insertion_base);
+        self.blocks[idx].entities = entities;
+        self.block_attrs[idx] = attrs;
+        true
+    }
+
+    /// Index in `images` of the PNG or JPEG file a raster image names by `path`, kept once
+    /// however many entities show it. A file that is missing, or is neither, is reported.
+    fn image(&mut self, path: &str) -> Option<u32> {
+        let id = (self.resolve)(path).and_then(|(name, bytes)| {
+            if let Some(id) = self.images.iter().position(|i| i.name == name) {
+                return Some(id);
+            }
+            let format = image::guess_format(&bytes).ok()?;
+            let mime = match format {
+                ImageFormat::Png => "image/png",
+                ImageFormat::Jpeg => "image/jpeg",
+                _ => return None,
+            };
+            // Reads the header, not the pixels.
+            let reader = ImageReader::with_format(Cursor::new(&bytes[..]), format);
+            let (width_px, height_px) = reader.into_dimensions().ok()?;
+            self.images.push(EmbeddedImage {
+                name: SmolStr::new(name),
+                mime,
+                bytes,
+                width_px,
+                height_px,
+            });
+            Some(self.images.len() - 1)
+        });
+        if id.is_none() && !self.unresolved_images.iter().any(|p| p == path) {
+            self.unresolved_images.push(SmolStr::new(path));
+        }
+        id.map(|id| id as u32)
+    }
 }
 
 fn read_document_bytes(file_name: &str, bytes: &[u8]) -> Result<CadDocument> {
@@ -260,6 +443,19 @@ fn read_document(path: &Path) -> Result<CadDocument> {
 
 fn rgba(color: Color) -> Option<Rgba> {
     color.rgb().map(|(r, g, b)| Rgba::rgb(r, g, b))
+}
+
+/// The AutoCAD Color Index of an indexed color; `None` for TrueColor, ByLayer, and ByBlock.
+fn aci(color: Color) -> Option<u8> {
+    match color {
+        Color::Index(index @ 1..=255) => Some(index),
+        _ => None,
+    }
+}
+
+/// Layer `0` of an XREF is the host's: what is drawn on it takes the layer of the INSERT.
+fn scoped_layer(prefix: &str, name: &str) -> SmolStr {
+    scoped(if name == "0" { "" } else { prefix }, name)
 }
 
 fn resolve_linetype(name: &str) -> ResolvedLineType {
@@ -456,13 +652,16 @@ fn table_bounds(t: &Table) -> Aabb {
         .unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0))
 }
 
-struct Translator<'a> {
+struct Translator<'a, 'r> {
     doc: &'a CadDocument,
-    block_index: &'a BTreeMap<SmolStr, u32>,
-    skipped: BTreeMap<SmolStr, usize>,
+    /// Index in `Host::blocks` of each block of `doc`.
+    block_index: &'a HashMap<SmolStr, u32>,
+    /// `"{xref}|"` for the document of an XREF; empty for the drawing's own.
+    prefix: &'a str,
+    host: &'a mut Host<'r>,
 }
 
-impl Translator<'_> {
+impl Translator<'_, '_> {
     fn entities<'e>(
         &mut self,
         source: impl Iterator<Item = &'e EntityType>,
@@ -482,7 +681,8 @@ impl Translator<'_> {
                     Some(idx)
                 }
                 None => {
-                    *self.skipped.entry(e.entity_type().into()).or_insert(0) += 1;
+                    let skipped = self.host.skipped.entry(e.entity_type().into());
+                    *skipped.or_insert(0) += 1;
                     None
                 }
             };
@@ -492,7 +692,7 @@ impl Translator<'_> {
                 handle: a.common.handle.value(),
                 style: self.style(&a.common),
                 visible: !a.common.invisible && !a.flags.invisible,
-                kind: attribute_kind(a),
+                kind: self.styled(attribute_kind(a), &a.text_style),
             }));
             if !i.attributes.is_empty() {
                 attrs.push(RawAttr {
@@ -579,11 +779,12 @@ impl Translator<'_> {
             .get(&common.layer)
             .map_or(common.layer.as_str(), |l| l.name.as_str());
         RawStyle {
-            layer: SmolStr::new(layer),
+            layer: scoped_layer(self.prefix, layer),
             color: match common.color {
                 Color::ByBlock => ColorSpec::ByBlock,
                 color => rgba(color).map_or(ColorSpec::ByLayer, ColorSpec::Fixed),
             },
+            aci: aci(common.color),
             lineweight: match common.line_weight {
                 LineWeight::ByLayer => LineWeightSpec::ByLayer,
                 LineWeight::ByBlock => LineWeightSpec::ByBlock,
@@ -599,8 +800,52 @@ impl Translator<'_> {
         }
     }
 
-    /// `None` for unsupported types and INSERTs whose block definition is absent.
-    fn kind(&self, e: &EntityType) -> Option<EntityKind> {
+    /// `text` under the text style `name`, when the document has it.
+    fn styled(&self, mut text: EntityKind, name: &str) -> EntityKind {
+        let style = self.doc.text_styles.get(name);
+        if let (EntityKind::Text { text_style, .. }, Some(style)) = (&mut text, style) {
+            *text_style = Some(scoped(self.prefix, &style.name));
+        }
+        text
+    }
+
+    /// A raster image whose PNG or JPEG file is found. Any other is reported by its path.
+    fn image_kind(&mut self, img: &RasterImage) -> Option<EntityKind> {
+        let def = img.definition_handle.and_then(|h| self.doc.objects.get(&h));
+        let path = match def {
+            Some(ObjectType::ImageDefinition(def)) if !def.file_name.is_empty() => &def.file_name,
+            _ => &img.file_path,
+        };
+        let image_id = self.host.image(path)?;
+        let (origin, u, v) = (xy(img.insertion_point), xy(img.u_vector), xy(img.v_vector));
+        // The clip boundary is in pixels from the center of the top-left one, rows running down.
+        let to_model = |p: Vector2| {
+            let (along, up) = (p.x + 0.5, img.size.y - 0.5 - p.y);
+            Point::new(
+                origin.x + u.x * along + v.x * up,
+                origin.y + u.y * along + v.y * up,
+            )
+        };
+        let boundary = &img.clip_boundary;
+        let clip = match boundary.vertices[..] {
+            _ if !img.clipping_enabled => None,
+            [a, b] if boundary.clip_type == ClipType::Rectangular => Some(rect_corners(a, b)),
+            [_, _, _, ..] => Some(open_ring(boundary.vertices.clone())),
+            _ => None,
+        };
+        Some(EntityKind::RasterImage {
+            origin,
+            u_vec: u,
+            v_vec: v,
+            size_px: (img.size.x.round() as u32, img.size.y.round() as u32),
+            clip: clip.map(|corners| corners.into_iter().map(to_model).collect()),
+            image_id,
+        })
+    }
+
+    /// `None` for unsupported types, INSERTs whose block definition is absent, and raster images
+    /// whose file is.
+    fn kind(&mut self, e: &EntityType) -> Option<EntityKind> {
         Some(match e {
             EntityType::Line(l) => EntityKind::Line {
                 a: xy(l.start),
@@ -681,8 +926,10 @@ impl Translator<'_> {
             }
             EntityType::Spline(s) => spline_kind(s),
             EntityType::Hatch(h) => hatch_kind(h),
-            EntityType::Text(t) => text_kind(t),
-            EntityType::MText(t) => mtext_kind(t),
+            EntityType::Text(t) => self.styled(text_kind(t), &t.style),
+            EntityType::MText(t) => self.styled(mtext_kind(t), &t.style),
+            EntityType::Wipeout(w) => wipeout_kind(w),
+            EntityType::RasterImage(img) => self.image_kind(img)?,
             EntityType::Insert(i) => self.insert_kind(i)?,
             // The anonymous `*D` block holds the drawn dimension in its owner's coordinates.
             EntityType::Dimension(d) => self
@@ -711,6 +958,7 @@ impl Translator<'_> {
                 },
                 content: SmolStr::new(parse_mtext(&m.context.text_string, true).to_plain_text()),
                 is_mtext: true,
+                text_style: None,
             },
             // A filled face. Corners are stored in bow-tie order.
             EntityType::Solid(s) => EntityKind::Hatch {
@@ -813,6 +1061,7 @@ impl Translator<'_> {
             },
             content: SmolStr::new(content),
             is_mtext: true,
+            text_style: None,
         })
     }
 
@@ -1024,6 +1273,37 @@ fn text_entity(
         align,
         content,
         is_mtext,
+        text_style: None,
+    }
+}
+
+/// The four corners of the rectangle a clip boundary stores as two opposite ones.
+fn rect_corners(a: Vector2, b: Vector2) -> Vec<Vector2> {
+    vec![a, Vector2::new(b.x, a.y), b, Vector2::new(a.x, b.y)]
+}
+
+/// A polygon without the first corner that DXF, unlike DWG, repeats at its end.
+fn open_ring(mut corners: Vec<Vector2>) -> Vec<Vector2> {
+    if corners.len() > 1 && corners.first() == corners.last() {
+        corners.pop();
+    }
+    corners
+}
+
+/// The masked polygon of a wipeout.
+fn wipeout_kind(w: &Wipeout) -> EntityKind {
+    let corners = match w.clip_boundary_vertices[..] {
+        [a, b] if w.clip_type == WipeoutClipType::Rectangular => rect_corners(a, b),
+        _ => open_ring(w.clip_boundary_vertices.clone()),
+    };
+    let mask = Wipeout {
+        clip_boundary_vertices: corners,
+        ..w.clone()
+    };
+    EntityKind::Wipeout {
+        boundary: (mask.world_boundary_vertices().into_iter())
+            .map(xy)
+            .collect(),
     }
 }
 
@@ -1448,6 +1728,381 @@ mod tests {
     use acadrust::entities::{CellContent, CellRange};
 
     use super::*;
+    use crate::geom::{entity_bbox, entity_closed_area, entity_length};
+    use crate::spatial::walk_all_leaves;
+
+    /// The bytes of a DXF written as `code value` lines.
+    fn dxf(body: &str) -> Vec<u8> {
+        let lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+        let pairs = lines.map(|l| l.split_once(' ').unwrap());
+        let text: String = pairs
+            .map(|(code, value)| format!("{code}\r\n{value}\r\n"))
+            .collect();
+        text.into_bytes()
+    }
+
+    /// Layer, color index, color, and world bounds of every leaf, by handle.
+    fn leaves(d: &Drawing) -> BTreeMap<u64, (SmolStr, Option<u8>, Rgba, Aabb)> {
+        let mut out = BTreeMap::new();
+        walk_all_leaves(d, &mut |leaf| {
+            let style = leaf.style;
+            let seen = (style.layer, style.aci, style.rgba, leaf.world_bbox);
+            out.insert(leaf.entity.handle, seen);
+        });
+        out
+    }
+
+    fn points(pts: &[Point]) -> Vec<(f64, f64)> {
+        pts.iter().map(|p| (p.x, p.y)).collect()
+    }
+
+    #[test]
+    fn load_keeps_color_indices_through_layers_and_blocks() {
+        let d = load_drawing_bytes(
+            "colors.dxf",
+            &dxf("0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 2
+                0 LAYER\n2 WALL\n70 0\n62 1\n6 CONTINUOUS
+                0 LAYER\n2 TRUE\n70 0\n62 5\n420 660510\n6 CONTINUOUS
+                0 ENDTAB
+                0 TABLE\n2 STYLE\n70 1
+                0 STYLE\n2 KOR\n70 0\n40 0\n41 0.8\n3 romans.shx\n4 whgtxt.shx
+                0 ENDTAB\n0 ENDSEC
+                0 SECTION\n2 BLOCKS
+                0 BLOCK\n8 0\n2 PART\n70 0\n10 0\n20 0
+                0 LINE\n5 A1\n8 0\n62 0\n10 0\n20 0\n11 1\n21 0
+                0 LINE\n5 A2\n8 0\n10 0\n20 1\n11 1\n21 1
+                0 ENDBLK\n8 0
+                0 ENDSEC
+                0 SECTION\n2 ENTITIES
+                0 LINE\n5 B1\n8 WALL\n10 0\n20 0\n11 1\n21 0
+                0 LINE\n5 B2\n8 WALL\n62 3\n10 0\n20 0\n11 1\n21 0
+                0 LINE\n5 B3\n8 WALL\n62 3\n420 660510\n10 0\n20 0\n11 1\n21 0
+                0 LINE\n5 B4\n8 TRUE\n10 0\n20 0\n11 1\n21 0
+                0 INSERT\n5 B5\n8 WALL\n62 4\n2 PART\n10 10\n20 0
+                0 TEXT\n5 B6\n8 WALL\n7 kor\n10 0\n20 0\n40 2.5\n1 note
+                0 ENDSEC\n0 EOF"),
+            None,
+        )
+        .unwrap();
+        let (red, green, cyan) = (
+            Rgba::rgb(255, 0, 0),
+            Rgba::rgb(0, 255, 0),
+            Rgba::rgb(0, 255, 255),
+        );
+        let true_color = Rgba::rgb(10, 20, 30);
+        assert_eq!(
+            (d.layers["WALL"].color, d.layers["WALL"].aci),
+            (red, Some(1))
+        );
+        assert_eq!(
+            (d.layers["TRUE"].color, d.layers["TRUE"].aci),
+            (true_color, None)
+        );
+        let raw: Vec<_> = d.entities.iter().map(|e| e.style.aci).collect();
+        assert_eq!(raw, [None, Some(3), None, None, Some(4), None]);
+
+        let seen = leaves(&d);
+        let style = |handle: u64| {
+            let (layer, aci, rgba, _) = &seen[&handle];
+            (layer.as_str(), *aci, *rgba)
+        };
+        assert_eq!(style(0xB1), ("WALL", Some(1), red));
+        assert_eq!(style(0xB2), ("WALL", Some(3), green));
+        // TrueColor has no index, on an entity or on its layer.
+        assert_eq!(style(0xB3), ("WALL", None, true_color));
+        assert_eq!(style(0xB4), ("TRUE", None, true_color));
+        // ByBlock takes the color of the INSERT; layer 0 takes its layer.
+        assert_eq!(style(0xA1), ("WALL", Some(4), cyan));
+        assert_eq!(style(0xA2), ("WALL", Some(1), red));
+
+        let kor = TextStyleDef {
+            font_file: "romans.shx".into(),
+            big_font_file: "whgtxt.shx".into(),
+            width_factor: 0.8,
+        };
+        assert_eq!(d.text_styles.get("KOR"), Some(&kor));
+        let EntityKind::Text { text_style, .. } = &d.entities[5].kind else {
+            panic!("a text");
+        };
+        assert_eq!(text_style.as_deref(), Some("KOR"));
+    }
+
+    #[test]
+    fn load_gives_rectangular_wipeouts_four_corners() {
+        let mut doc = CadDocument::new();
+        let rect = Wipeout::rectangular(Vector3::new(10.0, 20.0, 0.0), 40.0, 30.0);
+        assert_eq!(rect.clip_boundary_vertices.len(), 2);
+        let corners = [(0.0, 0.0), (8.0, 0.0), (8.0, 4.0), (4.0, 8.0), (0.0, 4.0)];
+        let polygon = Wipeout::polygonal(&corners.map(|(x, y)| Vector2::new(x, y)), 0.0);
+        // DXF ends a polygon on its first corner again.
+        let mut closed = polygon.clone();
+        closed
+            .clip_boundary_vertices
+            .push(closed.clip_boundary_vertices[0]);
+        for wipeout in [rect, polygon, closed] {
+            doc.add_entity(EntityType::Wipeout(wipeout)).unwrap();
+        }
+        doc.set_wipeout_frame(2);
+        let d = translate_document(doc, "mask.dxf".into(), None, &mut |_| None);
+
+        assert_eq!(d.wipeout_frame, 2);
+        assert!(d.skipped_types.is_empty(), "{:?}", d.skipped_types);
+        let masks: Vec<_> = (d.entities.iter())
+            .map(|e| match &e.kind {
+                EntityKind::Wipeout { boundary } => points(boundary),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let rect = [(10.0, 50.0), (50.0, 50.0), (50.0, 20.0), (10.0, 20.0)];
+        assert_eq!(masks, [rect.to_vec(), corners.to_vec(), corners.to_vec()]);
+
+        let mask = &d.entities[0].kind;
+        let id = Affine2d::IDENTITY;
+        assert_eq!(
+            entity_bbox(mask, id),
+            Some(Aabb::new(10.0, 20.0, 50.0, 50.0))
+        );
+        assert_eq!(
+            (entity_length(mask, id), entity_closed_area(mask, id)),
+            (0.0, 0.0)
+        );
+    }
+
+    fn png(width: u32, height: u32) -> Arc<[u8]> {
+        let mut bytes = Cursor::new(Vec::new());
+        let pixels = image::RgbaImage::new(width, height);
+        pixels.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        bytes.into_inner().into()
+    }
+
+    #[test]
+    fn load_resolves_raster_images_once_and_reports_the_rest() {
+        let mut doc = CadDocument::new();
+        let def = Handle::new(0x500);
+        let mut named = acadrust::objects::ImageDefinition::new(r"C:\site\Photo.PNG");
+        named.handle = def;
+        doc.objects.insert(def, ObjectType::ImageDefinition(named));
+        let mut whole = RasterImage::new("", Vector3::new(10.0, 20.0, 0.0), 4.0, 2.0);
+        whole.u_vector = Vector3::new(2.0, 0.0, 0.0);
+        whole.v_vector = Vector3::new(0.0, 3.0, 0.0);
+        whole.definition_handle = Some(def);
+        let mut clipped = whole.clone();
+        clipped.set_clip_rect(Vector2::new(-0.5, -0.5), Vector2::new(1.5, 0.5));
+        let at_origin = |path: &str| RasterImage::new(path, Vector3::ZERO, 4.0, 2.0);
+        let images = [
+            whole,
+            clipped,
+            at_origin("photo.png"),
+            at_origin("gone.jpg"),
+            at_origin("gone.jpg"),
+            at_origin("notes.png"),
+        ];
+        for image in images {
+            doc.add_entity(EntityType::RasterImage(image)).unwrap();
+        }
+        let photo = png(4, 2);
+        let mut resolve = |path: &str| {
+            let name = path.rsplit(['/', '\\']).next()?.to_lowercase();
+            match name.as_str() {
+                "photo.png" => Some((name, photo.clone())),
+                "notes.png" => Some((name, Arc::from(&b"not an image"[..]))),
+                _ => None,
+            }
+        };
+        let d = translate_document(doc, "host.dxf".into(), None, &mut resolve);
+
+        let [image] = &d.images[..] else {
+            panic!("one image, not {}", d.images.len());
+        };
+        assert_eq!(
+            (image.name.as_str(), image.mime),
+            ("photo.png", "image/png")
+        );
+        assert_eq!((image.width_px, image.height_px), (4, 2));
+        assert!(Arc::ptr_eq(&image.bytes, &photo));
+        assert_eq!(d.unresolved_images, ["gone.jpg", "notes.png"]);
+        assert_eq!(d.skipped_types, BTreeMap::from([("IMAGE".into(), 3)]));
+
+        let whole = EntityKind::RasterImage {
+            origin: Point::new(10.0, 20.0),
+            u_vec: Point::new(2.0, 0.0),
+            v_vec: Point::new(0.0, 3.0),
+            size_px: (4, 2),
+            clip: None,
+            image_id: 0,
+        };
+        assert_eq!(d.entities[0].kind, whole);
+        // Two pixels of the top row: the boundary runs from the top-left corner down.
+        let EntityKind::RasterImage { clip, image_id, .. } = &d.entities[1].kind else {
+            panic!("an image");
+        };
+        let shown = [(10.0, 26.0), (14.0, 26.0), (14.0, 23.0), (10.0, 23.0)];
+        assert_eq!(
+            (points(clip.as_ref().unwrap()), *image_id),
+            (shown.to_vec(), 0)
+        );
+        assert!(matches!(
+            d.entities[2].kind,
+            EntityKind::RasterImage { image_id: 0, .. }
+        ));
+        assert_eq!(d.entities.len(), 3);
+
+        let id = Affine2d::IDENTITY;
+        let bounds: Vec<_> = (d.entities.iter().take(2))
+            .map(|e| entity_bbox(&e.kind, id).unwrap())
+            .collect();
+        let expected = [
+            Aabb::new(10.0, 20.0, 18.0, 26.0),
+            Aabb::new(10.0, 23.0, 14.0, 26.0),
+        ];
+        assert_eq!(bounds, expected);
+        assert_eq!(
+            (entity_length(&whole, id), entity_closed_area(&whole, id)),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn load_reads_xrefs_into_their_blocks_and_stops_at_a_cycle() {
+        let host = dxf("0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 1
+            0 LAYER\n2 A|WALL\n70 0\n62 5\n6 CONTINUOUS
+            0 ENDTAB\n0 ENDSEC
+            0 SECTION\n2 BLOCKS
+            0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 refs\\A.dxf
+            0 ENDBLK\n8 0
+            0 BLOCK\n8 0\n2 DOOR\n70 0\n10 0\n20 0
+            0 LINE\n5 13\n8 0\n10 0\n20 0\n11 9\n21 9
+            0 ENDBLK\n8 0
+            0 BLOCK\n8 0\n2 GONE\n70 4\n10 0\n20 0\n1 gone.dxf
+            0 ENDBLK\n8 0
+            0 ENDSEC
+            0 SECTION\n2 ENTITIES
+            0 INSERT\n5 10\n8 0\n2 A\n10 100\n20 0
+            0 INSERT\n5 11\n8 0\n2 DOOR\n10 0\n20 0
+            0 INSERT\n5 12\n8 0\n2 GONE\n10 0\n20 0
+            0 ENDSEC\n0 EOF");
+        // A has a DOOR of its own, is placed by its base point, and names B, which names A.
+        let a = dxf("0 SECTION\n2 HEADER\n9 $INSBASE\n10 1\n20 0\n30 0\n0 ENDSEC
+            0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 2
+            0 LAYER\n2 WALL\n70 0\n62 1\n6 CONTINUOUS
+            0 LAYER\n2 GLASS\n70 0\n62 3\n6 CONTINUOUS
+            0 ENDTAB\n0 ENDSEC
+            0 SECTION\n2 BLOCKS
+            0 BLOCK\n8 0\n2 DOOR\n70 0\n10 0\n20 0
+            0 LINE\n5 21\n8 GLASS\n10 0\n20 0\n11 5\n21 0
+            0 ENDBLK\n8 0
+            0 BLOCK\n8 0\n2 B\n70 4\n10 0\n20 0\n1 B.dxf
+            0 ENDBLK\n8 0
+            0 ENDSEC
+            0 SECTION\n2 ENTITIES
+            0 INSERT\n5 22\n8 WALL\n2 DOOR\n10 1\n20 2
+            0 INSERT\n5 23\n8 0\n2 B\n10 0\n20 0
+            0 LINE\n5 24\n8 0\n10 0\n20 0\n11 0\n21 7
+            0 ENDSEC\n0 EOF");
+        let b = dxf("0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 1
+            0 LAYER\n2 GRID\n70 0\n62 2\n6 CONTINUOUS
+            0 ENDTAB\n0 ENDSEC
+            0 SECTION\n2 BLOCKS
+            0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 A.dxf
+            0 ENDBLK\n8 0
+            0 ENDSEC
+            0 SECTION\n2 ENTITIES
+            0 INSERT\n5 31\n8 0\n2 A\n10 0\n20 0
+            0 CIRCLE\n5 32\n8 GRID\n10 0\n20 0\n40 2
+            0 ENDSEC\n0 EOF");
+        let files: [(&str, Arc<[u8]>); 2] = [("refs/A.dxf", a.into()), ("refs/B.dxf", b.into())];
+        let mut asked = Vec::new();
+        let mut resolve = |path: &str| {
+            asked.push(path.to_owned());
+            let name = path.rsplit(['/', '\\']).next()?;
+            let (found, bytes) = files.iter().find(|(file, _)| file.ends_with(name))?;
+            Some((found.to_string(), bytes.clone()))
+        };
+        let d = load_drawing_bytes_with_resolver("host.dxf", &host, None, &mut resolve).unwrap();
+
+        asked.sort();
+        assert_eq!(asked, ["A.dxf", "B.dxf", "gone.dxf", "refs\\A.dxf"]);
+        let gone = UnresolvedXref {
+            block: "GONE".into(),
+            path: "gone.dxf".into(),
+        };
+        assert_eq!(d.unresolved_xrefs, [gone]);
+        assert!(d.skipped_cycles.is_empty(), "{:?}", d.skipped_cycles);
+        let names: Vec<_> = d.block_index.keys().map(SmolStr::as_str).collect();
+        assert_eq!(names, ["A", "A|B", "A|B|A", "A|DOOR", "DOOR", "GONE"]);
+        let block = |name: &str| &d.blocks[d.block_index[name] as usize];
+        let placed = |name: &str| -> Vec<_> {
+            let entities = block(name).entities.iter();
+            entities
+                .map(|e| match e.kind {
+                    EntityKind::Insert { block_idx, .. } => {
+                        d.blocks[block_idx as usize].name.as_str()
+                    }
+                    _ => e.kind.type_name(),
+                })
+                .collect()
+        };
+        // The INSERTs of an XREF reach its own blocks: A's DOOR, not the host's.
+        assert_eq!(placed("A"), ["A|DOOR", "A|B", "LINE"]);
+        assert_eq!(placed("A|B"), ["A|B|A", "CIRCLE"]);
+        // B names A again, which is open: the block stays empty.
+        assert_eq!(placed("A|B|A"), [""; 0]);
+        assert_eq!(placed("DOOR"), ["LINE"]);
+        assert_eq!(block("A").base_point, Point::new(1.0, 0.0));
+        assert_eq!(block("A").entities[0].style.layer, "A|WALL");
+
+        // The host's own setting of an XREF layer stays; the others come from the XREF.
+        let aci = |layer: &str| d.layers[layer].aci;
+        assert_eq!(
+            (aci("A|WALL"), aci("A|GLASS"), aci("A|B|GRID")),
+            (Some(5), Some(3), Some(2))
+        );
+        assert!(!d.layers.contains_key("A|0"));
+        let seen = leaves(&d);
+        let at = |handle: u64| {
+            let (layer, aci, _, bbox) = &seen[&handle];
+            (layer.as_str(), *aci, *bbox)
+        };
+        assert_eq!(
+            at(0x21),
+            ("A|GLASS", Some(3), Aabb::new(100.0, 2.0, 105.0, 2.0))
+        );
+        assert_eq!(at(0x24).0, "0");
+        assert_eq!(
+            at(0x32),
+            ("A|B|GRID", Some(2), Aabb::new(97.0, -2.0, 101.0, 2.0))
+        );
+        assert_eq!(at(0x13).2, Aabb::new(0.0, 0.0, 9.0, 9.0));
+    }
+
+    #[test]
+    fn load_reads_one_file_under_every_xref_that_names_it() {
+        let host = dxf("0 SECTION\n2 BLOCKS
+            0 BLOCK\n8 0\n2 LEFT\n70 4\n10 0\n20 0\n1 leaf.dxf
+            0 ENDBLK\n8 0
+            0 BLOCK\n8 0\n2 RIGHT\n70 4\n10 0\n20 0\n1 LEAF.DXF
+            0 ENDBLK\n8 0
+            0 ENDSEC\n0 SECTION\n2 ENTITIES\n0 ENDSEC\n0 EOF");
+        let leaf: Arc<[u8]> = dxf("0 SECTION\n2 ENTITIES
+            0 LINE\n8 0\n10 0\n20 0\n11 1\n21 0
+            0 ENDSEC\n0 EOF")
+        .into();
+        let mut resolve = |_: &str| Some(("leaf.dxf".to_owned(), leaf.clone()));
+        let d = load_raw_bytes_with_resolver("host.dxf", &host, None, &mut resolve).unwrap();
+        assert!(d.unresolved_xrefs.is_empty());
+        let lines: Vec<_> = d.blocks.iter().map(|b| b.entities.len()).collect();
+        assert_eq!(lines, [1, 1]);
+
+        // A file that is not a drawing is an XREF that could not be read.
+        let mut resolve = |_: &str| Some(("leaf.dxf".to_owned(), Arc::from(&b"junk"[..])));
+        let d = load_raw_bytes_with_resolver("host.dxf", &host, None, &mut resolve).unwrap();
+        let blocks: Vec<_> = d
+            .unresolved_xrefs
+            .iter()
+            .map(|x| x.block.as_str())
+            .collect();
+        assert_eq!(blocks, ["LEFT", "RIGHT"]);
+    }
 
     fn loaded(tables: Vec<Table>) -> Vec<NativeTable> {
         let entities: Vec<EntityType> = tables

@@ -942,7 +942,11 @@ fn flatten_curve(kind: &EntityKind, xform: Affine2d) -> Option<(Vec<Point>, bool
         EntityKind::Spline {
             sampled, closed, ..
         } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
-        EntityKind::Hatch { .. } | EntityKind::Text { .. } | EntityKind::Insert { .. } => {
+        EntityKind::Hatch { .. }
+        | EntityKind::Text { .. }
+        | EntityKind::Wipeout { .. }
+        | EntityKind::RasterImage { .. }
+        | EntityKind::Insert { .. } => {
             return None;
         }
     })

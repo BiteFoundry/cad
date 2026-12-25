@@ -132,6 +132,13 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
             return;
         }
         let kind = &leaf.entity.kind;
+        // Masks and images are not quantities.
+        if matches!(
+            kind,
+            EntityKind::Wipeout { .. } | EntityKind::RasterImage { .. }
+        ) {
+            return;
+        }
         let (keys, hatch_outlines) = outline_keys(kind, leaf.xform, joint);
         if !hatch_outlines.is_empty() {
             let layer = hatched.entry(leaf.style.layer.clone()).or_default();
@@ -369,7 +376,10 @@ pub(crate) fn outline_keys(
             dedupe.sort_unstable();
             (dedupe, all)
         }
-        EntityKind::Text { .. } | EntityKind::Insert { .. } => (Vec::new(), Vec::new()),
+        EntityKind::Text { .. }
+        | EntityKind::Wipeout { .. }
+        | EntityKind::RasterImage { .. }
+        | EntityKind::Insert { .. } => (Vec::new(), Vec::new()),
     }
 }
 

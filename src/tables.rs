@@ -925,6 +925,7 @@ mod tests {
             align: TextAlign::default(),
             content: "x".into(),
             is_mtext: false,
+            text_style: None,
         }));
         let mut drawing = Drawing::empty("table.dxf".into(), Unit::Millimeters, false);
         drawing.blocks.push(BlockDef {

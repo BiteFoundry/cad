@@ -12,6 +12,7 @@ pub mod markup;
 pub mod mcp;
 pub mod model;
 pub mod pdf;
+pub mod plot_style;
 pub mod render;
 pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
