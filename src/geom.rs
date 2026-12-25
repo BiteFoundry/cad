@@ -704,6 +704,77 @@ pub fn entity_closed_area(kind: &EntityKind, xform: Affine2d) -> f64 {
     signed_area(segs).abs() * xform.det().abs()
 }
 
+fn aabb_contains(outer: Aabb, inner: Aabb, eps: f64) -> bool {
+    outer.min_x <= inner.min_x + eps
+        && outer.max_x >= inner.max_x - eps
+        && outer.min_y <= inner.min_y + eps
+        && outer.max_y >= inner.max_y - eps
+}
+
+fn seg_chords(segs: &[Seg], max_chord_err: f64) -> Vec<(Point, Point)> {
+    let mut out = Vec::with_capacity(segs.len());
+    for seg in segs {
+        match seg {
+            Seg::Line(a, b) => out.push((*a, *b)),
+            Seg::Arc(arc) => {
+                let pts = arc.flatten(max_chord_err);
+                for w in pts.windows(2) {
+                    out.push((w[0], w[1]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn point_to_chord_sq(p: Point, a: Point, b: Point) -> f64 {
+    let ab = sub(b, a);
+    let len_sq = dot(ab, ab);
+    let t = if len_sq > 0.0 {
+        (dot(sub(p, a), ab) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let d = sub(p, Point::new(a.x + ab.x * t, a.y + ab.y * t));
+    dot(d, d)
+}
+
+/// True when two line segments strictly cross (not merely touching at endpoints or boundaries).
+fn chords_properly_cross(a: Point, b: Point, c: Point, d: Point, eps: f64) -> bool {
+    let ab = sub(b, a);
+    let cd = sub(d, c);
+    let (o1, o2) = (cross(ab, sub(c, a)), cross(ab, sub(d, a)));
+    let (o3, o4) = (cross(cd, sub(a, c)), cross(cd, sub(b, c)));
+    let (t1, t2) = (eps * norm(ab), eps * norm(cd));
+    ((o1 > t1 && o2 < -t1) || (o1 < -t1 && o2 > t1))
+        && ((o3 > t2 && o4 < -t2) || (o3 < -t2 && o4 > t2))
+}
+
+/// True when `inner` lies completely inside (or on the boundary of) `outer`.
+fn loop_contained_in(inner: &[Seg], outer: &[Seg], outer_bbox: Aabb) -> bool {
+    let scale = outer_bbox.max_side().max(1.0);
+    let eps = 1e-6 * scale;
+    let chord_err = (1e-3 * scale).max(1e-6);
+    let in_chords = seg_chords(inner, chord_err);
+    let out_chords = seg_chords(outer, chord_err);
+    let eps_sq = (eps * 4.0) * (eps * 4.0);
+    for &(a, b) in &in_chords {
+        let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        for &(c, d) in &out_chords {
+            if chords_properly_cross(a, b, c, d, eps) {
+                return false;
+            }
+        }
+        let on_boundary = out_chords
+            .iter()
+            .any(|&(c, d)| point_to_chord_sq(mid, c, d) <= eps_sq);
+        if !on_boundary && !contains(outer, mid) {
+            return false;
+        }
+    }
+    true
+}
+
 /// World area of the closed shapes among `items` (closed polylines and splines, circles, full
 /// ellipses) that lie inside no larger one: nested outlines of one layer count once, as their
 /// outermost shape. Loose closed curves carry no hole topology, so nothing is subtracted; a
@@ -737,10 +808,16 @@ pub fn outermost_closed_area(items: &[(&EntityKind, Affine2d)]) -> f64 {
             let mut is_nested = false;
             bvh.query(at, 0.0, &mut |j| {
                 let j = j as usize;
-                is_nested = is_nested
-                    || ((areas[j], i) > (areas[i], j)
-                        && boxes[j].intersects(at)
-                        && contains(&loops[j], p));
+                if is_nested || i == j || areas[j] <= areas[i] * (1.0 + 1e-9) {
+                    return;
+                }
+                let eps = 1e-6 * boxes[j].max_side().max(1.0);
+                if aabb_contains(boxes[j], boxes[i], eps)
+                    && contains(&loops[j], p)
+                    && loop_contained_in(&loops[i], &loops[j], boxes[j])
+                {
+                    is_nested = true;
+                }
             });
             !is_nested
         })

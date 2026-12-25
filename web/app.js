@@ -976,14 +976,14 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     const redo = letter === "y" || e.shiftKey;
     if (redo) {
-      stepHistory(tab, tab.redo, tab.undo);
+      run(() => stepHistory(tab, tab.redo, tab.undo));
     } else if (draft.length) {
       // A shape that is being drawn loses its last point first.
       draft.pop();
       $("finish").hidden = !draft.length;
       requestPaint();
     } else {
-      stepHistory(tab, tab.undo, tab.redo);
+      run(() => stepHistory(tab, tab.undo, tab.redo));
     }
     return;
   }
@@ -1046,17 +1046,38 @@ function edited(tab, defect) {
   updateSaveButton(tab);
 }
 
-/** Keep the defects of `tab` as they are, before a change, for Ctrl+Z to go back to. */
-function pushUndo(tab) {
-  tab.undo.push(structuredClone(tab.markup.file.defects));
+/** Content keys explicitly cleared to 0 defects in this session, so stale Worker keys reconcile cleanly. */
+const clearedContentKeys = new Set();
+
+/** Keep the defects and drawing unit of `tab` as they are, before a change, for Ctrl+Z to go back to. */
+function pushUndo(tab, unit = tab.info.unit) {
+  tab.undo.push({ defects: structuredClone(tab.markup.file.defects), unit });
   tab.redo = [];
 }
 
-/** Take the defects last kept in `from`, `tab.undo` or `tab.redo`, and keep those of now in `to`, the other one. */
-function stepHistory(tab, from, to) {
+/** Take the state last kept in `from`, `tab.undo` or `tab.redo`, and keep that of now in `to`, the other one. */
+async function stepHistory(tab, from, to) {
   if (!canEditMarkup(tab) || !from.length) return;
-  to.push(tab.markup.file.defects);
-  tab.markup.file.defects = from.pop();
+  const current = { defects: structuredClone(tab.markup.file.defects), unit: tab.info.unit };
+  const next = from.pop();
+  to.push(current);
+  if (next.unit && next.unit !== tab.info.unit) {
+    tab.locked = true;
+    syncMarkupLock(tab, true);
+    try {
+      await setTabUnit(tab, next.unit, { syncMarkup: false });
+    } catch (e) {
+      to.pop();
+      from.push(next);
+      throw e;
+    } finally {
+      tab.locked = false;
+      if (tabsMap.has(tab.id)) syncMarkupLock(tab, false);
+    }
+    if (!tabsMap.has(tab.id)) return;
+  }
+  tab.markup.file.defects = next.defects;
+  tab.markup.file.unit = UNITS[tab.info.unit];
   if (!selectedDefect(tab)) tab.selectedId = null;
   edited(tab);
   renderInspector();
@@ -1129,6 +1150,7 @@ async function loadMarkup(tab) {
   tab.markupLoading = true;
   tab.markupReady = false;
   tab.markupBlocked = null;
+  tab.restoreFailed = false;
   syncMarkupLock(tab, true);
   try {
     try {
@@ -1136,13 +1158,23 @@ async function loadMarkup(tab) {
       if (seq !== tab.markupSeq) return;
       tab.markup = loaded;
       const notes = [];
-      if (transport.mode === "wasm" && !loaded.file.defects.length && (await restoreWasmMarkup(tab))) {
-        notes.push(t("restoredBrowser"));
+      if (transport.mode === "wasm") {
+        const state = await restoreWasmMarkup(tab);
+        if (seq !== tab.markupSeq) return;
+        if (state === "failed") {
+          tab.restoreFailed = true;
+          tab.markupBlocked = t("restoreBrowserFailed");
+          toast(tab.markupBlocked);
+          return;
+        }
+        if (state === "restored") notes.push(t("restoredBrowser"));
       }
-      // Defects are in the unit they were drawn in, so a drawing read in another unit is read again in theirs.
+      // Defects are in the unit they were drawn in; an empty file takes the drawing's current unit.
       const { defects, unit: fileUnit } = tab.markup.file;
       const unit = Object.keys(UNITS).find((short) => UNITS[short] === fileUnit);
-      if (defects.length && unit && unit !== tab.info.unit) {
+      if (!defects.length) {
+        tab.markup.file.unit = UNITS[tab.info.unit];
+      } else if (unit && unit !== tab.info.unit) {
         await setTabUnit(tab, unit, { syncMarkup: false });
         notes.push(t("unitAligned", { unit }));
       }
@@ -1182,17 +1214,16 @@ async function putMarkup(tab, etag, file) {
 }
 
 /**
- * Keep the defects of `tab` and their photos in this browser, under the content key of its drawing:
- * the engine of the page without a server forgets them when the page is left. Either all of it is
- * kept, or with `persisted: false` nothing new.
+ * Keep the snapshot `file` of `tab` and its photos in this browser, under the content key of its
+ * drawing: the engine of the page without a server forgets them when the page is left. Either all
+ * of it is kept, or with `persisted: false` nothing new.
  */
-async function persistWasmMarkup(tab) {
+async function persistWasmMarkup(tab, file = structuredClone(tab.markup.file)) {
   const key = tab.info.content_key;
-  // As they are now: a photo added while the others are read belongs to the next save.
-  const file = structuredClone(tab.markup.file);
   try {
     if (!file.defects.length) {
       await deleteStoredMarkup(key);
+      clearedContentKeys.add(key);
       return { persisted: true };
     }
     const prefix = `${stemOf(tab)}.cad-photos/`;
@@ -1203,43 +1234,67 @@ async function persistWasmMarkup(tab) {
       photos[name] = await (await api(`/api/photos/${encodeURIComponent(name)}?${tabQuery(tab)}`)).arrayBuffer();
     }
     await saveStoredMarkup(key, file, photos);
+    clearedContentKeys.delete(key);
     return { persisted: true };
   } catch {
     return { persisted: false };
   }
 }
 
-/** Give the engine the defects and photos this browser kept for the drawing of `tab`. Resolves to whether it had any. */
+/**
+ * Reconcile the engine's markup for `tab` with what this browser persisted under `content_key`.
+ * Returns `"restored"`, `"unchanged"`, `"empty"`, or `"failed"` (never silently overwrites on error).
+ */
 async function restoreWasmMarkup(tab) {
+  const key = tab.info.content_key;
+  let stored;
   try {
-    const stored = await loadStoredMarkup(tab.info.content_key);
-    if (!Array.isArray(stored?.markup?.defects) || !stored.markup.defects.length) return false;
+    stored = await loadStoredMarkup(key);
+  } catch {
+    return "failed";
+  }
+  if (!Array.isArray(stored?.markup?.defects) || !stored.markup.defects.length) {
+    if (tab.markup.file.defects.length && clearedContentKeys.has(key)) {
+      try {
+        const emptyFile = { ...tab.markup.file, defects: [], unit: UNITS[tab.info.unit] };
+        const etag = await putMarkup(tab, tab.markup.etag, emptyFile);
+        tab.markup = { etag, file: emptyFile };
+      } catch {
+        return "failed";
+      }
+    }
+    return "empty";
+  }
+  if (JSON.stringify(tab.markup.file) === JSON.stringify(stored.markup)) return "unchanged";
+  try {
     for (const [name, buf] of Object.entries(stored.photos ?? {})) {
       await api(`/api/photos/${encodeURIComponent(name)}?${tabQuery(tab)}`, { method: "PUT", body: buf });
     }
     // Exports are made from what the engine holds.
     const etag = await putMarkup(tab, tab.markup.etag, stored.markup);
     tab.markup = { etag, file: stored.markup };
-    return true;
+    return "restored";
   } catch {
-    // Without what was kept the drawing opens as one never marked.
-    return false;
+    // Keep the loaded JSON in memory so Export JSON still works while editing stays blocked.
+    tab.markup = { etag: tab.markup.etag, file: stored.markup };
+    return "failed";
   }
 }
 
 /**
  * Resolves to whether the defects of `tab` are now with the engine: on disk for `cad serve`. The
- * page without a server keeps them in this browser too, and stays unsaved when that fails.
+ * page without a server keeps the exact same snapshot in this browser too, and stays unsaved when that fails.
  */
 async function save(tab) {
   if (!canEditMarkup(tab)) return false;
   const saving = tab.edits;
   const { markup } = tab;
+  const snapshot = structuredClone(markup.file);
   if (tab.id === activeTabId) $("save").disabled = true;
   try {
-    markup.etag = await putMarkup(tab, markup.etag, markup.file);
+    markup.etag = await putMarkup(tab, markup.etag, snapshot);
     if (transport.mode === "wasm") {
-      const { persisted } = await persistWasmMarkup(tab);
+      const { persisted } = await persistWasmMarkup(tab, snapshot);
       if (persisted) tab.savedEdits = saving;
       toast(t(persisted ? "savedBrowser" : "savedBrowserFailed"));
     } else {
@@ -1415,7 +1470,7 @@ async function importMarkupJson(tab, picked) {
     tab.conflict = false;
     tab.selectedId = null;
     if (tab.id === activeTabId) $("conflict").hidden = true;
-    const persisted = transport.mode !== "wasm" || (await persistWasmMarkup(tab)).persisted;
+    const persisted = transport.mode !== "wasm" || (await persistWasmMarkup(tab, structuredClone(candidate))).persisted;
     // The engine has the defects and this browser does not: unsaved, so that leaving the page asks first.
     if (!persisted) edited(tab);
     const loaded = clearedPhotos ? "jsonLoadedNoPhotos" : "jsonLoaded";
@@ -1444,7 +1499,12 @@ function renderInspector() {
   }
   const defect = canEditMarkup(tab) ? selectedDefect(tab) : undefined;
   const content = defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
-  if (tab.markupBlocked) {
+  if (tab.restoreFailed) {
+    content.push(
+      hint(tab.markupBlocked),
+      el("button", { className: "subtle-btn", textContent: t("reload"), onclick: () => run(() => loadMarkup(tab)) }),
+    );
+  } else if (tab.markupBlocked) {
     content.push(hint(t("markupBlockedHint")), hint(tab.markupBlocked));
   }
   $("inspector").replaceChildren(...content);
@@ -1919,6 +1979,7 @@ function renderFileMeta() {
  * and areas their shapes give in it, unless `syncMarkup` is off because they are in it already.
  */
 async function setTabUnit(tab, nextUnit, { syncMarkup = true } = {}) {
+  const prevUnit = tab.info.unit;
   const info = await apiJson(`/api/tabs/${encodeURIComponent(tab.id)}/unit`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1931,7 +1992,7 @@ async function setTabUnit(tab, nextUnit, { syncMarkup = true } = {}) {
   tab.picked = null;
   const file = syncMarkup ? tab.markup?.file : null;
   if (file) {
-    if (file.defects.length) pushUndo(tab);
+    if (file.defects.length) pushUndo(tab, prevUnit);
     file.unit = UNITS[info.unit];
     for (const defect of file.defects) measure(tab, defect);
     if (file.defects.length) edited(tab);
@@ -1939,6 +2000,7 @@ async function setTabUnit(tab, nextUnit, { syncMarkup = true } = {}) {
   if (tab.id !== activeTabId) return;
   ruler = newRuler();
   renderActiveTab();
+  requestPaint();
   refresh(tab);
 }
 
@@ -2769,7 +2831,7 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {
     item.disabled = item.dataset.action === "export_markup_json"
-      ? !(tab && (editable || transport.crashed))
+      ? !(tab && (editable || transport.crashed || Boolean(tab.restoreFailed && tab.markup?.file)))
       : !editable || transport.crashed;
   }
   // The menu hangs below the button, clear of the toolbar that would clip it.

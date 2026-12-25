@@ -81,7 +81,7 @@ export function adjustCadColor(r, g, b, isLight) {
   const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   const [max, min] = [Math.max(r, g, b), Math.min(r, g, b)];
   if (isLight) {
-    if (max - min < 32 && lum >= 180) return [0x18, 0x18, 0x1b];
+    if (max - min < 32) return lum >= 180 ? [0x18, 0x18, 0x1b] : [r, g, b];
     // 120 / lum is below 1 here, so no channel leaves 0..255.
     return lum > 145 ? [r, g, b].map((c) => Math.round((c * 120) / lum)) : [r, g, b];
   }

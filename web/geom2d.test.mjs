@@ -151,8 +151,9 @@ const [YELLOW, GREEN, CYAN, BLUE, RED] = [[255, 255, 0], [0, 255, 0], [0, 255, 2
 
 test("adjustCadColor inks white and keeps bright hues apart on the light page", () => {
   assert.deepEqual(adjustCadColor(255, 255, 255, true), [0x18, 0x18, 0x1b]);
-  // A light gray is ink too; a pale hue is a hue.
+  // A light gray is ink too; a mid-gray stays as is (matching Rust paper_ink); a pale hue is darkened as a hue.
   assert.deepEqual(adjustCadColor(200, 200, 200, true), [0x18, 0x18, 0x1b]);
+  assert.deepEqual(adjustCadColor(160, 160, 160, true), [160, 160, 160]);
   assert.notDeepEqual(adjustCadColor(255, 255, 200, true), [0x18, 0x18, 0x1b]);
 
   const [yellow, green, cyan] = [YELLOW, GREEN, CYAN].map((c) => adjustCadColor(...c, true));

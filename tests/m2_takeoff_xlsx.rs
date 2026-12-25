@@ -1017,3 +1017,53 @@ fn existing_non_workbook_is_not_overwritten() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "drawing");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn outermost_closed_area_keeps_partial_overlaps_and_equal_squares() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        poly(
+            &[(x0, y0, 0.0), (x1, y0, 0.0), (x1, y1, 0.0), (x0, y1, 0.0)],
+            true,
+        )
+    };
+    let area_of = |shapes: Vec<EntityKind>| {
+        let entities = shapes
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| entity(100 + i as u64, "A", k))
+            .collect();
+        layer(&synthetic(vec![], entities), "A").closed_polyline_area
+    };
+
+    // 6x6 strictly inside 10x10 -> 100.
+    assert_close(
+        area_of(vec![rect(0.0, 0.0, 10.0, 10.0), rect(2.0, 2.0, 8.0, 8.0)]),
+        100.0,
+        1e-6,
+    );
+    // 6x6 partially overlapping 10x10 -> 136 (not dropped as nested).
+    assert_close(
+        area_of(vec![rect(0.0, 0.0, 10.0, 10.0), rect(6.0, 2.0, 12.0, 8.0)]),
+        136.0,
+        1e-6,
+    );
+    // Two equal 10x10 squares overlapping horizontally by 6 -> 200.
+    assert_close(
+        area_of(vec![rect(0.0, 0.0, 10.0, 10.0), rect(4.0, 0.0, 14.0, 10.0)]),
+        200.0,
+        1e-6,
+    );
+    // Concave L-shape (10x10 minus 5x5 top-right notch, area 75) + 4x4 straddling the notch -> 91.
+    let l_shape = poly(
+        &[
+            (0.0, 0.0, 0.0),
+            (10.0, 0.0, 0.0),
+            (10.0, 5.0, 0.0),
+            (5.0, 5.0, 0.0),
+            (5.0, 10.0, 0.0),
+            (0.0, 10.0, 0.0),
+        ],
+        true,
+    );
+    assert_close(area_of(vec![l_shape, rect(3.0, 3.0, 7.0, 7.0)]), 91.0, 1e-6);
+}
