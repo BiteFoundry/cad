@@ -7,12 +7,17 @@ use anyhow::{Context, Result, bail};
 use cad::attrs::{extract_attrs, write_attrs_xlsx};
 use cad::diff::{DiffOptions, DiffReport, diff_drawings};
 use cad::grep::{format_match, grep_path};
+use cad::lint::{LintOptions, Severity, lint_drawing, load_lint_rules, write_lint_xlsx};
 use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg};
 use cad::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
 use cad::serve::ServeArgs;
+use cad::sheets::{
+    FolderSheetReport, SheetSource, detect_sheets, detect_sheets_in_files, write_sheets_pdf,
+    write_sheets_xlsx, write_split_sheet_pdfs,
+};
 use cad::takeoff::{
     TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
 };
@@ -184,12 +189,58 @@ enum Command {
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
     },
+    /// Check a drawing for what is fixed before it is issued: an assumed unit, entities on layer 0,
+    /// duplicate geometry, unclosed polylines, and empty or broken text.
+    Lint {
+        file: PathBuf,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+        /// Layer standard (.json with `allowed_layer_prefixes` and `forbidden_layers`); it adds
+        /// the `layer-name` rule, whose findings are errors.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Write the findings workbook (.xlsx) to this path.
+        #[arg(long)]
+        xlsx: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Exit with status 2 when a finding is this severe or worse (error|warning). The built-in
+        /// rules report warnings and infos, so `error` fails only on `--rules` layer names.
+        #[arg(long, value_parser = parse_fail_on)]
+        fail_on: Option<Severity>,
+    },
+    /// Find the sheets of a drawing (Paper Space layouts, or frames side by side in Model Space)
+    /// and export them as PDF pages and a sheet register.
+    Sheets {
+        /// DWG/DXF file, or a directory to scan recursively for the register.
+        path: PathBuf,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+        /// Write one PDF with a page per sheet to this path (a file, not a directory, as input).
+        #[arg(long)]
+        pdf: Option<PathBuf>,
+        /// Write one PDF per sheet into this directory (a file, not a directory, as input).
+        #[arg(long)]
+        pdf_dir: Option<PathBuf>,
+        /// Page size for PDF export (a4|a3|letter[:landscape|:portrait]|WxHmm).
+        #[arg(long, default_value = "a3", value_parser = parse_page_fit)]
+        fit: PageFit,
+        /// Write the sheet register workbook (.xlsx) to this path.
+        #[arg(long)]
+        xlsx: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the JSON-RPC 2.0 MCP server over stdio.
     Mcp {
         /// Root directory boundary for all file tools (defaults to current working directory).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Expose only the 8 read-only tools and refuse markup/export writes.
+        /// Expose only the 10 read-only tools and refuse markup/export writes.
         #[arg(long)]
         read_only: bool,
     },
@@ -206,6 +257,14 @@ fn parse_unit(s: &str) -> Result<Unit, String> {
 
 fn parse_page_fit(s: &str) -> Result<PageFit, String> {
     PageFit::parse(s).map_err(|e| e.to_string())
+}
+
+fn parse_fail_on(s: &str) -> Result<Severity, String> {
+    match s {
+        "error" => Ok(Severity::Error),
+        "warning" => Ok(Severity::Warning),
+        _ => Err("expected error or warning".to_string()),
+    }
 }
 
 fn parse_theme(s: &str) -> Result<RenderTheme, String> {
@@ -350,6 +409,38 @@ fn main() -> Result<()> {
             json,
             input_unit,
         } => run_grep(&path, &query, json, input_unit),
+        Command::Lint {
+            file,
+            input_unit,
+            rules,
+            xlsx,
+            json,
+            fail_on,
+        } => run_lint(
+            &file,
+            input_unit,
+            rules.as_deref(),
+            xlsx.as_deref(),
+            json,
+            fail_on,
+        ),
+        Command::Sheets {
+            path,
+            input_unit,
+            pdf,
+            pdf_dir,
+            fit,
+            xlsx,
+            json,
+        } => run_sheets(
+            &path,
+            input_unit,
+            pdf.as_deref(),
+            pdf_dir.as_deref(),
+            fit,
+            xlsx.as_deref(),
+            json,
+        ),
         Command::Mcp { root, read_only } => {
             let root = match root {
                 Some(r) => r,
@@ -692,6 +783,139 @@ fn run_grep(path: &Path, query: &str, json: bool, input_unit: Option<Unit>) -> R
     } else {
         for m in &report.matches {
             println!("{}", format_match(m));
+        }
+    }
+    if !report.errors.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_lint(
+    file: &Path,
+    input_unit: Option<Unit>,
+    rules_path: Option<&Path>,
+    xlsx_out: Option<&Path>,
+    json: bool,
+    fail_on: Option<Severity>,
+) -> Result<()> {
+    if let Some(dst) = xlsx_out {
+        let inputs: Vec<&Path> = [Some(file), rules_path].into_iter().flatten().collect();
+        check_output_collisions(&inputs, &[dst])?;
+    }
+    let rules = rules_path.map(load_lint_rules).transpose()?;
+    let drawing = cad::load::load_drawing(file, input_unit)?;
+    let report = lint_drawing(&drawing, &LintOptions { rules });
+    if let Some(dst) = xlsx_out {
+        write_lint_xlsx(&report, dst)?;
+    }
+    let n = report.summary;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("File:     {}", report.file);
+        println!(
+            "Findings: {} (errors={} warnings={} infos={})",
+            n.total, n.errors, n.warnings, n.infos
+        );
+        for (rule, count) in &report.by_rule {
+            println!("  {rule:<20} {count}");
+        }
+        for f in &report.findings {
+            let severity = match f.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                Severity::Info => "info",
+            };
+            let handle = f.handle.as_deref().unwrap_or_default();
+            println!(
+                "{severity}: {} {}:{}:{handle} {}",
+                f.rule, f.layout, f.layer, f.detail
+            );
+        }
+        if let Some(dst) = xlsx_out {
+            println!("Wrote XLSX: {}", dst.display());
+        }
+    }
+    let is_failed = match fail_on {
+        Some(Severity::Error) => n.errors > 0,
+        Some(_) => n.errors + n.warnings > 0,
+        None => false,
+    };
+    if is_failed {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn run_sheets(
+    path: &Path,
+    input_unit: Option<Unit>,
+    pdf_out: Option<&Path>,
+    pdf_dir: Option<&Path>,
+    fit: PageFit,
+    xlsx_out: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let mut split = Vec::new();
+    let report: FolderSheetReport = if path.is_dir() {
+        if pdf_out.is_some() || pdf_dir.is_some() {
+            bail!("--pdf and --pdf-dir print the sheets of one drawing: give a file, not a folder");
+        }
+        let files = cad::batch::collect_cad_files(path)?;
+        detect_sheets_in_files(&files, Some(path), input_unit)
+    } else {
+        let outputs: Vec<&Path> = [pdf_out, xlsx_out].into_iter().flatten().collect();
+        check_output_collisions(&[path], &outputs)?;
+        let drawing = cad::load::load_drawing(path, input_unit)?;
+        let report = detect_sheets(&drawing);
+        let opts = PdfOptions {
+            fit,
+            ..PdfOptions::default()
+        };
+        if let Some(dst) = pdf_out {
+            write_sheets_pdf(&drawing, &report, &opts, dst)?;
+        }
+        if let Some(dir) = pdf_dir {
+            split = write_split_sheet_pdfs(&drawing, &report, &opts, dir)?;
+        }
+        report.into()
+    };
+    for err in &report.errors {
+        eprintln!("{}", err.error);
+    }
+    if let Some(dst) = xlsx_out {
+        write_sheets_xlsx(&report, dst)?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Scanned {} file(s); {} sheet(s), {} error(s).",
+            report.files_scanned,
+            report.rows.len(),
+            report.errors.len()
+        );
+        for row in &report.rows {
+            let s = &row.sheet;
+            let source = match s.source {
+                SheetSource::Layout => "layout",
+                SheetSource::BlockFrame => "block_frame",
+                SheetSource::RectFrame => "rect_frame",
+            };
+            println!(
+                "  {} #{} {} | {} | {} | {} | {} | {source}",
+                row.file, s.index, s.sheet_no, s.title, s.scale, s.rev, s.date
+            );
+        }
+        if let Some(dst) = pdf_out {
+            println!("Wrote PDF:  {}", dst.display());
+        }
+        for dst in &split {
+            println!("Wrote PDF:  {}", dst.display());
+        }
+        if let Some(dst) = xlsx_out {
+            println!("Wrote XLSX: {}", dst.display());
         }
     }
     if !report.errors.is_empty() {

@@ -27,6 +27,7 @@ use crate::model::{
 };
 use crate::render::paper_ink;
 use crate::report::ReportLang;
+use crate::sheets::DetectedSheet;
 use crate::spatial::{self, Aabb, Affine2d, Point, VisitedLeaf};
 
 const PT_PER_MM: f64 = 72.0 / 25.4;
@@ -204,11 +205,53 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
             ),
         ],
         scale_caption: t("SCALE", "축척"),
+        scale: None,
         legend: Vec::new(),
         unit: drawing.unit,
         bbox,
         passes: vec![Pass {
             clip: None,
+            clip_pad_pt: 0.0,
+            shapes,
+            frame: None,
+        }],
+        callouts: Vec::new(),
+    }
+}
+
+/// The Model Space of `drawing` inside the frame `clip` of the detected `sheet`, as one page.
+/// The title block prints the scale the sheet states, when it states one, instead of the ratio
+/// the frame happens to be fitted to the paper at.
+pub(crate) fn clipped_model_sheet<'a>(
+    drawing: &'a Drawing,
+    clip: Aabb,
+    sheet: &DetectedSheet,
+    opts: &PdfOptions,
+) -> Sheet<'a> {
+    let mut shapes = Vec::new();
+    spatial::walk_viewport(drawing, clip, 0.0, &mut |leaf| {
+        if leaf.style.visible {
+            shapes.push(leaf_shape(&leaf, leaf.xform));
+        }
+    });
+    let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
+    let heading = format!("{} {}", sheet.sheet_no, sheet.title);
+    Sheet {
+        title: opts.title.clone().unwrap_or(heading.trim().to_owned()),
+        fields: vec![
+            Field::new(t("FILE", "파일"), file_name(&drawing.source_path), 3.0),
+            Field::new(t("SHEET", "도면번호"), sheet.sheet_no.clone(), 2.0),
+            unit_field(drawing, opts.lang),
+        ],
+        scale_caption: t("SCALE", "축척"),
+        scale: Some(sheet.scale.clone()).filter(|scale| !scale.is_empty()),
+        legend: Vec::new(),
+        unit: drawing.unit,
+        bbox: clip,
+        passes: vec![Pass {
+            clip: Some(clip),
+            // The border stroke is centered on the frame: its outer half stays.
+            clip_pad_pt: 0.5,
             shapes,
             frame: None,
         }],
@@ -248,7 +291,11 @@ pub fn layout_pdf_bytes(
     layout_sheet(drawing, layout, opts).into_bytes(opts.fit)
 }
 
-fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOptions) -> Sheet<'a> {
+pub(crate) fn layout_sheet<'a>(
+    drawing: &'a Drawing,
+    layout: &'a LayoutSpace,
+    opts: &PdfOptions,
+) -> Sheet<'a> {
     let mut passes = Vec::new();
     for vp in &layout.viewports {
         let model_view = spatial::view_in(vp.model_to_paper, vp.clip_rect);
@@ -269,6 +316,7 @@ fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOpt
         if !shapes.is_empty() || frame.is_some() {
             passes.push(Pass {
                 clip: vp.active.then_some(vp.clip_rect),
+                clip_pad_pt: 0.0,
                 shapes,
                 frame,
             });
@@ -282,6 +330,7 @@ fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOpt
     });
     passes.push(Pass {
         clip: None,
+        clip_pad_pt: 0.0,
         shapes,
         frame: None,
     });
@@ -295,6 +344,7 @@ fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOpt
             unit_field(drawing, opts.lang),
         ],
         scale_caption: t("SCALE", "축척"),
+        scale: None,
         legend: Vec::new(),
         unit: drawing.unit,
         // The sheet is the layout; what Model Space holds outside a viewport does not widen it.
@@ -341,6 +391,7 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
             .collect::<Vec<_>>();
         Pass {
             clip: None,
+            clip_pad_pt: 0.0,
             shapes,
             frame: None,
         }
@@ -394,6 +445,7 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
             ),
         ],
         scale_caption: t("SCALE", "축척"),
+        scale: None,
         legend: vec![
             (
                 UNCHANGED,
@@ -540,16 +592,20 @@ impl Field {
 /// viewport border stroked right after the clipped pass (under direct Paper Space entities).
 struct Pass<'a> {
     clip: Option<Aabb>,
+    /// Widens `clip` on the page, in points.
+    clip_pad_pt: f64,
     shapes: Vec<Shape<'a>>,
     frame: Option<(Aabb, Pen)>,
 }
 
 /// Everything on one page, in drawing units except for the title block.
-struct Sheet<'a> {
+pub(crate) struct Sheet<'a> {
     title: String,
     fields: Vec<Field>,
     /// Caption of the scale field, which is known once the drawing is fitted to the page.
     scale_caption: &'static str,
+    /// The scale to print instead of the fitted one.
+    scale: Option<String>,
     legend: Vec<(Rgba, String)>,
     unit: Unit,
     bbox: Aabb,
@@ -565,7 +621,18 @@ impl Sheet<'_> {
         write_atomic_config(dst, &bytes).with_context(|| format!("writing {}", dst.display()))
     }
 
-    fn into_bytes(mut self, fit: PageFit) -> Result<Vec<u8>> {
+    fn into_bytes(self, fit: PageFit) -> Result<Vec<u8>> {
+        let title = self.title.clone();
+        pages_pdf_bytes(vec![self], title, fit, &mut TextEngine::new())
+    }
+
+    /// Draw this sheet as the next page of `document`.
+    fn render_page(
+        &mut self,
+        document: &mut Document,
+        text: &mut TextEngine,
+        fit: PageFit,
+    ) -> Result<()> {
         let content = (!self.bbox.is_empty()).then_some(self.bbox);
         let aspect = content.map_or(1.0, |b| b.width() / b.height());
         let (page_w, page_h) = fit.size_pt(aspect);
@@ -589,27 +656,22 @@ impl Sheet<'_> {
         let callout_bounds = draw_area.expand(-2.0 * k);
 
         let to_page = content.map(|b| fit_to_frame(b, frame));
-        let scale = to_page.map_or_else(|| "-".to_string(), |m| scale_label(self.unit, m.a));
+        let fitted = || to_page.map_or_else(|| "-".to_string(), |m| scale_label(self.unit, m.a));
+        let scale = self.scale.take().unwrap_or_else(fitted);
         self.fields.push(Field::new(self.scale_caption, scale, 1.0));
 
-        let mut document = Document::new();
-        document.set_metadata(
-            Metadata::new()
-                .title(self.title.clone())
-                .creator("cad".to_string()),
-        );
         let mut page = document.start_page_with(settings);
         let mut surface = page.surface();
-        let mut text = TextEngine::new();
         if let Some(to_page) = to_page {
             for pass in &self.passes {
                 // Fills, strokes, and text alike stop at the clip rectangle.
                 if !pass.shapes.is_empty() {
-                    match pass.clip.map(|clip| rect_path(to_page.apply_aabb(clip))) {
-                        None => draw_shapes(&mut surface, &mut text, &pass.shapes, to_page),
+                    let on_page = |clip| to_page.apply_aabb(clip).expand(pass.clip_pad_pt);
+                    match pass.clip.map(|clip| rect_path(on_page(clip))) {
+                        None => draw_shapes(&mut surface, text, &pass.shapes, to_page),
                         Some(Some(clip)) => {
                             surface.push_clip_path(&clip, &FillRule::NonZero);
-                            draw_shapes(&mut surface, &mut text, &pass.shapes, to_page);
+                            draw_shapes(&mut surface, text, &pass.shapes, to_page);
                             surface.pop();
                         }
                         Some(None) => {}
@@ -620,17 +682,14 @@ impl Sheet<'_> {
                 }
             }
             for cluster in &self.callouts {
-                draw_callout(&mut surface, &mut text, cluster, to_page, callout_bounds, k);
+                draw_callout(&mut surface, text, cluster, to_page, callout_bounds, k);
             }
         }
         stroke_rect(&mut surface, border, hairline(INK, 1.0));
-        self.draw_title_block(&mut surface, &mut text, block, k);
+        self.draw_title_block(&mut surface, text, block, k);
         surface.finish();
         page.finish();
-
-        document
-            .finish()
-            .map_err(|e| anyhow!("generating PDF: {e}"))
+        Ok(())
     }
 
     fn draw_title_block(&self, s: &mut Surface, text: &mut TextEngine, block: Aabb, k: f64) {
@@ -689,6 +748,24 @@ impl Sheet<'_> {
             );
         }
     }
+}
+
+/// One document titled `title` with a page for each of `pages`, all shaped by `text`: its fonts
+/// are loaded once and embedded once.
+pub(crate) fn pages_pdf_bytes(
+    pages: Vec<Sheet>,
+    title: String,
+    fit: PageFit,
+    text: &mut TextEngine,
+) -> Result<Vec<u8>> {
+    let mut document = Document::new();
+    document.set_metadata(Metadata::new().title(title).creator("cad".to_string()));
+    for mut page in pages {
+        page.render_page(&mut document, text, fit)?;
+    }
+    document
+        .finish()
+        .map_err(|e| anyhow!("generating PDF: {e}"))
 }
 
 /// Uniform scale centering `content` in the page rectangle `frame`, flipping +Y up to +Y down.
@@ -915,7 +992,7 @@ const LINE_PITCH: f64 = 5.0 / 3.0;
 const DESCENDER: f64 = 0.35;
 
 /// System fonts, shaping, and the faces already loaded for embedding.
-struct TextEngine {
+pub(crate) struct TextEngine {
     system: FontSystem,
     buffer: Buffer,
     family: Option<String>,
@@ -937,7 +1014,7 @@ struct GlyphRun {
 }
 
 impl TextEngine {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (system, family) = crate::fonts::new_font_system();
         let mut buffer = Buffer::new_empty(Metrics::new(Self::SHAPE_SIZE, Self::SHAPE_SIZE));
         buffer.set_wrap(Wrap::None);
@@ -1156,6 +1233,34 @@ mod tests {
         assert_eq!(captions, ["파일", "배치", "단위", "축척"]);
         let sheet = layout_sheet(&drawing, layout, &PdfOptions::default());
         assert_eq!(labels(sheet).0, ["FILE", "LAYOUT", "UNIT", "SCALE"]);
+    }
+
+    #[test]
+    fn a_model_sheet_is_clipped_to_its_frame_and_prints_the_scale_it_states() {
+        let path = Path::new("fixtures/local/demo-multi-sheet.dxf");
+        let drawing = crate::load::load_drawing(path, None).unwrap();
+        let pier = crate::sheets::detect_sheets(&drawing).sheets.remove(2);
+        let sheet = clipped_model_sheet(&drawing, pier.bbox, &pier, &PdfOptions::default());
+        assert_eq!(sheet.bbox, pier.bbox);
+        assert_eq!(sheet.title, "S-201 PIER ELEVATION");
+        assert_eq!(sheet.scale.as_deref(), Some("1:50"));
+        // Frame and title block with its five values, the pier, and two notes: nothing of the
+        // sheets beside it. The clip is half a point wider than the frame, for its border.
+        let passes: Vec<_> = sheet
+            .passes
+            .iter()
+            .map(|p| (p.clip, p.clip_pad_pt, p.shapes.len(), p.frame.is_some()))
+            .collect();
+        assert_eq!(passes, [(Some(pier.bbox), 0.5, 18, false)]);
+        assert_eq!(labels(sheet).0, ["FILE", "SHEET", "UNIT", "SCALE"]);
+
+        // A sheet that states no scale prints the one it is fitted at.
+        let unscaled = DetectedSheet {
+            scale: String::new(),
+            ..pier
+        };
+        let sheet = clipped_model_sheet(&drawing, unscaled.bbox, &unscaled, &PdfOptions::default());
+        assert_eq!(sheet.scale, None);
     }
 
     #[test]

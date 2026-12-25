@@ -279,7 +279,7 @@ const GRID: f64 = 1e-6;
 /// Canonical world outline on the [`GRID`]. Full circles and full ellipses stay analytic so
 /// non-uniform scaling never splits them into mismatched chords or merges them with polygons.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum OutlineKey {
+pub(crate) enum OutlineKey {
     /// `[cx, cy, a, b, (a - b) * cos(2θ), (a - b) * sin(2θ)]` in world coordinates.
     FullEllipse([i64; 6]),
     /// Open or closed curve: `(closed, [[x, y, bulge], ...])`.
@@ -289,7 +289,7 @@ enum OutlineKey {
 /// Returns `(dedupe_keys, hatch_boundary_keys)`. For `Hatch`, `dedupe_keys` uses the loops
 /// selected by `HatchStyle` (so `Normal` and `Ignore` hatches do not collapse), while
 /// `hatch_boundary_keys` keeps every loop so matching outline polylines do not double-count area.
-fn outline_keys(
+pub(crate) fn outline_keys(
     kind: &EntityKind,
     xform: Affine2d,
     joint: f64,
@@ -639,27 +639,27 @@ const BLOCK_DELTA_ID: u32 = 4;
 const LAYER_DELTA_ID: u32 = 5;
 const CHANGES_ID: u32 = 6;
 
-const COUNT_FMT: &str = "#,##0";
-const QUANTITY_FMT: &str = "#,##0.000";
+pub(crate) const COUNT_FMT: &str = "#,##0";
+pub(crate) const QUANTITY_FMT: &str = "#,##0.000";
 const NAME_WIDTH: f64 = 32.0;
 const NUMBER_WIDTH: f64 = 20.0;
 
 /// One table with its header on row 1; the TOTAL row, when present, is the last of `rows`.
-struct Table {
-    sheet_id: u32,
-    first_col: u32,
-    cols: Vec<Column>,
-    rows: Vec<Vec<EditValue>>,
-    has_total: bool,
+pub(crate) struct Table {
+    pub(crate) sheet_id: u32,
+    pub(crate) first_col: u32,
+    pub(crate) cols: Vec<Column>,
+    pub(crate) rows: Vec<Vec<EditValue>>,
+    pub(crate) has_total: bool,
 }
 
-struct Column {
-    header: String,
-    width: f64,
-    num_fmt: Option<&'static str>,
+pub(crate) struct Column {
+    pub(crate) header: String,
+    pub(crate) width: f64,
+    pub(crate) num_fmt: Option<&'static str>,
 }
 
-fn name_col(header: &str) -> Column {
+pub(crate) fn name_col(header: &str) -> Column {
     Column {
         header: header.to_owned(),
         width: NAME_WIDTH,
@@ -667,7 +667,7 @@ fn name_col(header: &str) -> Column {
     }
 }
 
-fn number_col(header: impl Into<String>, num_fmt: &'static str) -> Column {
+pub(crate) fn number_col(header: impl Into<String>, num_fmt: &'static str) -> Column {
     Column {
         header: header.into(),
         width: NUMBER_WIDTH,
@@ -675,11 +675,11 @@ fn number_col(header: impl Into<String>, num_fmt: &'static str) -> Column {
     }
 }
 
-fn text(s: &str) -> EditValue {
+pub(crate) fn text(s: &str) -> EditValue {
     EditValue::Text(s.to_owned())
 }
 
-fn int(n: usize) -> EditValue {
+pub(crate) fn int(n: usize) -> EditValue {
     EditValue::Number(n as f64)
 }
 
@@ -1115,6 +1115,14 @@ fn write_workbook(
     changes: Option<&[TextChange]>,
     dst: &Path,
 ) -> Result<()> {
+    let (workbook, styling) = build_workbook(report, delta, changes, ReportLang::En)?;
+    save_workbook(workbook, &styling, dst)
+}
+
+/// Save `workbook` with its `styling` at `dst`. An existing `dst` is replaced only if it is a
+/// readable workbook.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_workbook(workbook: XlsxWorkbook, styling: &[XlsxEdit], dst: &Path) -> Result<()> {
     if dst.exists() {
         XlsxWorkbook::open(dst).with_context(|| {
             format!(
@@ -1126,11 +1134,53 @@ fn write_workbook(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
-    let (workbook, styling) = build_workbook(report, delta, changes, ReportLang::En)?;
     workbook
-        .apply_edits_save(dst, &styling, EditOptions::default())
+        .apply_edits_save(dst, styling, EditOptions::default())
         .with_context(|| format!("cannot save {}", dst.display()))?;
     Ok(())
+}
+
+/// A workbook of one table per sheet, in order, each under a frozen header row: the bytes of
+/// the `.xlsx`. The tables get the sheet ids 1, 2, ... whatever theirs were.
+pub(crate) fn tables_xlsx_bytes(sheets: Vec<(&str, Table)>) -> Result<Vec<u8>> {
+    let (workbook, styling) = tables_workbook(sheets)?;
+    let (bytes, _) = workbook.apply_edits_bytes(&styling, EditOptions::default())?;
+    Ok(bytes)
+}
+
+/// [`tables_xlsx_bytes`] saved at `dst`, which is replaced only if it is a readable workbook.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_tables_xlsx(sheets: Vec<(&str, Table)>, dst: &Path) -> Result<()> {
+    let (workbook, styling) = tables_workbook(sheets)?;
+    save_workbook(workbook, &styling, dst)
+}
+
+fn tables_workbook(sheets: Vec<(&str, Table)>) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)> {
+    let (mut structure, mut values, mut styling) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cached = CalcDiff::default();
+    for (sheet_id, (name, mut table)) in (1..).zip(sheets) {
+        table.sheet_id = sheet_id;
+        structure.push(if sheet_id == 1 {
+            XlsxEdit::Sheet(SheetEdit::Rename {
+                sheet_id,
+                new_name: name.to_owned(),
+            })
+        } else {
+            add_sheet(name, sheet_id)
+        });
+        table.push_formats(&mut styling);
+        styling.push(XlsxEdit::Freeze(PaneEdit::Freeze {
+            sheet_id,
+            rows: 1,
+            cols: 0,
+        }));
+        table.push_values(&mut values, &mut cached.updates);
+    }
+    let opts = EditOptions::default();
+    let mut workbook = XlsxWorkbook::create_blank()?;
+    workbook.apply_in_memory(&structure, &CalcDiff::default(), opts)?;
+    workbook.apply_in_memory(&values, &cached, opts)?;
+    Ok((workbook, styling))
 }
 
 fn workbook_bytes(

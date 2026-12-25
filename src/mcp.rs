@@ -25,6 +25,7 @@ use crate::batch::collect_cad_files_in_scope;
 use crate::diff::{DiffOptions, LayerDelta, diff_drawings};
 use crate::geom;
 use crate::grep::grep_files;
+use crate::lint::{LintOptions, lint_drawing, load_lint_rules, write_lint_xlsx};
 use crate::load::load_drawing;
 use crate::markup::{
     Defect, DefectGeometry, append_defect, load_markup, lock_path_for, sidecar_path_for,
@@ -35,6 +36,7 @@ use crate::render::{
     PngOptions, RenderTheme, render_diff_png, render_drawing_png, write_drawing_svg,
 };
 use crate::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
+use crate::sheets::{detect_sheets, detect_sheets_in_files, write_sheets_pdf, write_sheets_xlsx};
 use crate::spatial::{Aabb, Point, VisitedLeaf, walk_all_leaves, walk_viewport};
 use crate::takeoff::{
     TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
@@ -226,6 +228,29 @@ fn tool_defs() -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::read_only(
+            "cad_lint",
+            "Check a drawing before it is issued: an assumed unit, entities on layer 0, duplicate              geometry, unclosed polylines, empty or broken text, and layer names when rules is              given. Findings come most severe first. Page with limit and offset.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(),
+                    "rules": text("JSON file inside the server root with allowed_layer_prefixes                                    and forbidden_layers"),
+                    "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
+        McpToolDef::read_only(
+            "cad_sheets",
+            "List the sheets of a drawing or of every drawing below a folder: Paper Space layouts,              or frames side by side in Model Space, each with its sheet number, title, scale,              revision, date, and bounds. File names in the result are relative to the server              root. Page with limit and offset.",
+            schema(
+                &["path"],
+                json!({
+                    "path": text("DWG/DXF file or directory inside the server root"),
+                    "input_unit": unit(), "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
         McpToolDef::write(
             "cad_markup_add",
             "Record a field defect in the drawing's .cad-markup.json sidecar.",
@@ -260,6 +285,7 @@ fn tool_defs() -> Vec<McpToolDef> {
                         "enum": [
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
                             "report_docx", "report_pdf", "png", "svg",
+                            "lint_xlsx", "sheets_pdf", "sheets_xlsx",
                         ],
                     },
                     "file": file(),
@@ -295,6 +321,8 @@ fn run_tool(scope: &PathScope, name: &str, args: &Value) -> McpResult<ToolCallRe
         }
         "cad_markup_list" => markup_list(&call)?,
         "cad_grep" => grep(&call)?,
+        "cad_lint" => lint(&call)?,
+        "cad_sheets" => sheets(&call)?,
         "cad_markup_add" => markup_add(&call)?,
         "cad_export" => export(&call)?,
         _ => return Err(McpError::unknown_tool(name)),
@@ -644,6 +672,39 @@ fn grep(call: &Call) -> McpResult<Value> {
     }))
 }
 
+fn lint(call: &Call) -> McpResult<Value> {
+    let (limit, offset) = call.page()?;
+    let rules = call.optional_path("rules")?;
+    let rules = rules.map(|path| load_lint_rules(&path)).transpose();
+    let rules = rules.map_err(failed)?;
+    let d = call.load(&call.path("file")?)?;
+    let report = lint_drawing(&d, &LintOptions { rules });
+    Ok(json!({
+        "file": report.file,
+        "unit": report.unit.short_name(),
+        "summary": report.summary,
+        "by_rule": report.by_rule,
+        "offset": offset,
+        "has_more": has_more(offset, limit, report.findings.len()),
+        "findings": page_of(&report.findings, offset, limit),
+    }))
+}
+
+fn sheets(call: &Call) -> McpResult<Value> {
+    let (limit, offset) = call.page()?;
+    let input_unit = call.unit("input_unit")?;
+    let files = collect_cad_files_in_scope(&call.path("path")?, call.scope).map_err(failed)?;
+    let report = detect_sheets_in_files(&files, call.scope.root(), input_unit);
+    Ok(json!({
+        "files_scanned": report.files_scanned,
+        "total_sheets": report.rows.len(),
+        "offset": offset,
+        "has_more": has_more(offset, limit, report.rows.len()),
+        "sheets": page_of(&report.rows, offset, limit),
+        "errors": report.errors,
+    }))
+}
+
 // ── Write tools ─────────────────────────────────────────────────────────────
 
 fn markup_add(call: &Call) -> McpResult<Value> {
@@ -696,13 +757,16 @@ enum ExportKind {
     ReportPdf,
     Png,
     Svg,
+    LintXlsx,
+    SheetsPdf,
+    SheetsXlsx,
 }
 
 impl ExportKind {
     const fn extension(self) -> &'static str {
         match self {
-            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf => "pdf",
-            Self::TakeoffXlsx | Self::DiffXlsx => "xlsx",
+            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf | Self::SheetsPdf => "pdf",
+            Self::TakeoffXlsx | Self::DiffXlsx | Self::LintXlsx | Self::SheetsXlsx => "xlsx",
             Self::ReportDocx => "docx",
             Self::Png => "png",
             Self::Svg => "svg",
@@ -788,6 +852,11 @@ fn export(call: &Call) -> McpResult<Value> {
             write_drawing_svg(&d, image.theme, &mut svg)
                 .and_then(|()| Ok(write_atomic_no_follow(&output, &svg)?))
         }
+        (ExportKind::LintXlsx, _) => {
+            write_lint_xlsx(&lint_drawing(&d, &LintOptions::default()), &output)
+        }
+        (ExportKind::SheetsPdf, _) => write_sheets_pdf(&d, &detect_sheets(&d), &page, &output),
+        (ExportKind::SheetsXlsx, _) => write_sheets_xlsx(&detect_sheets(&d).into(), &output),
     };
     let bytes = written.and_then(|()| Ok(std::fs::metadata(&output)?.len()));
     Ok(json!({ "output": output, "bytes": bytes.map_err(failed)? }))

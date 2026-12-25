@@ -5,6 +5,7 @@ pub mod diff;
 pub mod fonts;
 pub mod geom;
 pub mod grep;
+pub mod lint;
 pub mod load;
 pub mod markup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,6 +16,7 @@ pub mod render;
 pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
+pub mod sheets;
 pub mod spatial;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spike;

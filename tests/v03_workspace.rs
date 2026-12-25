@@ -1,5 +1,5 @@
 //! v0.3 workspace regressions for `cad serve`: an empty start, a served folder, browser uploads,
-//! tabs, sidecar ownership, the seven exports, and measured picks. Every request goes over real
+//! tabs, sidecar ownership, the ten exports, and measured picks. Every request goes over real
 //! loopback TCP.
 
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ use tokio::runtime::Runtime;
 const SHEETS: &str = "fixtures/local/demo-sheets";
 const GROUND: &str = "fixtures/open/contoso-cc0/Ground.dwg";
 const LEVEL_2: &str = "fixtures/open/contoso-cc0/Level_2.dwg";
+const MULTI_SHEET: &str = "fixtures/local/demo-multi-sheet.dxf";
 /// Part of every path below the directory that keeps the uploads of a server run.
 const SESSION_DIR: &str = "cad-session";
 
@@ -836,6 +837,9 @@ fn every_export_kind_downloads_with_a_fixed_ascii_name() {
     let server = Server::start(Some(&new), Some(&old));
     let plain = server.open(&[("file", Some("plan.dxf"), &lines_dxf(&[0]))]);
     assert_eq!(plain.json()["opened_tab"], "t2");
+    let sheets = fs::read(MULTI_SHEET).unwrap();
+    let sheets = server.open(&[("file", Some("sheets.dxf"), &sheets)]);
+    assert_eq!(sheets.json()["opened_tab"], "t3");
 
     const PDF: (&str, &[u8], &str) = ("pdf", b"%PDF-", "application/pdf");
     const XLSX: (&str, &[u8], &str) = (
@@ -856,11 +860,20 @@ fn every_export_kind_downloads_with_a_fixed_ascii_name() {
         ("drawing_pdf", PDF),
         ("report_docx", DOCX),
         ("report_pdf", PDF),
+        ("lint_xlsx", XLSX),
+        ("sheets_xlsx", XLSX),
+        ("sheets_pdf", PDF),
     ] {
-        for tab in ["t1", "t2"] {
+        for tab in ["t1", "t2", "t3"] {
             let reply = server.post(&format!("/api/export?kind={kind}&tab={tab}"));
-            if tab == "t2" && kind.starts_with("diff_") {
-                assert_eq!(reply.status, 400, "{kind}");
+            // A tab that compares nothing has no Diff, and one without sheets nothing to print.
+            let is_refused = match kind {
+                "diff_pdf" | "diff_xlsx" => tab != "t1",
+                "sheets_pdf" => tab != "t3",
+                _ => false,
+            };
+            if is_refused {
+                assert_eq!(reply.status, 400, "{kind} {tab}");
                 continue;
             }
             assert_eq!(reply.status, 200, "{kind} {tab}: {}", reply.text());
@@ -870,6 +883,43 @@ fn every_export_kind_downloads_with_a_fixed_ascii_name() {
             assert_eq!(reply.headers["content-disposition"], disposition, "{kind}");
         }
     }
+    // The three sheets of the upload print a page each, and its workbooks name it by its file
+    // name alone.
+    let pdf = server.post("/api/export?kind=sheets_pdf&tab=t3&lang=en");
+    let pages = b"/Type/Pages/Count 3";
+    assert!(pdf.body.windows(pages.len()).any(|w| w == pages));
+    for (kind, texts) in [
+        ("lint_xlsx", ["sheets.dxf", "심각도", "2.00 mm"]),
+        ("sheets_xlsx", ["sheets.dxf", "도면번호", "S-201"]),
+    ] {
+        let xlsx = server.post(&format!("/api/export?kind={kind}&tab=t3"));
+        assert_no_session_path(kind, &xlsx.body);
+        let found = workbook_texts(&format!("export_{kind}"), &xlsx.body);
+        for text in texts {
+            assert!(found.iter().any(|t| t == text), "{kind} {text}: {found:?}");
+        }
+    }
+    let info = server.get("/api/info?tab=t3").json();
+    assert_eq!(
+        info["lint"]["summary"],
+        json!({ "errors": 0, "warnings": 3, "infos": 0, "total": 3 })
+    );
+    let by_rule = json!({ "duplicate-geometry": 1, "layer-zero": 1, "unclosed-polyline": 1 });
+    assert_eq!(info["lint"]["by_rule"], by_rule);
+    assert_eq!(info["lint"]["findings"].as_array().unwrap().len(), 3);
+    let sheet = json!({
+        "index": 2, "sheet_no": "A-102", "title": "2F OFFICE PLAN", "scale": "1:100", "rev": "",
+        "date": "2026-12-25", "layout": "Model", "source": "block_frame",
+        "bbox": { "min_x": 90000.0, "min_y": 0.0, "max_x": 174100.0, "max_y": 59400.0 },
+    });
+    assert_eq!(info["sheets"].as_array().unwrap().len(), 3);
+    assert_eq!(info["sheets"][1], sheet);
+    let plain = server.get("/api/info?tab=t2").json();
+    assert_eq!(
+        (&plain["sheets"], &plain["lint"]["summary"]["total"]),
+        (&json!([]), &json!(0))
+    );
+
     // Without ?tab= the first tab is exported, and a folder scope is only for attributes.
     assert_eq!(server.post("/api/export?kind=diff_pdf").status, 200);
     assert_eq!(

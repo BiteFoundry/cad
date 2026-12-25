@@ -13,6 +13,7 @@ use smol_str::SmolStr;
 use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes_with_lang};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::geom;
+use crate::lint::{LintOptions, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
 use crate::markup::{MarkupFile, OwnershipError};
 use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, Unit};
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
@@ -20,6 +21,7 @@ use crate::render::{
     ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
 };
 use crate::report::{ReportOptions, inspection_docx_bytes, inspection_pdf_bytes};
+use crate::sheets::{SheetReport, detect_sheets, sheets_pdf_bytes, sheets_xlsx_bytes_with_lang};
 use crate::spatial::{
     Aabb, Affine2d, Point, VisitedLeaf, intersect_aabb, view_in, walk_layout_leaves,
     walk_layout_viewport, walk_viewport,
@@ -90,14 +92,23 @@ pub enum ExportKind {
     DrawingPdf,
     ReportDocx,
     ReportPdf,
+    LintXlsx,
+    SheetsPdf,
+    SheetsXlsx,
 }
 
 impl ExportKind {
     /// File extension and `Content-Type`.
     pub fn file_type(self) -> (&'static str, &'static str) {
         match self {
-            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf => ("pdf", "application/pdf"),
-            Self::DiffXlsx | Self::TakeoffXlsx | Self::AttrsXlsx => (
+            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf | Self::SheetsPdf => {
+                ("pdf", "application/pdf")
+            }
+            Self::DiffXlsx
+            | Self::TakeoffXlsx
+            | Self::AttrsXlsx
+            | Self::LintXlsx
+            | Self::SheetsXlsx => (
                 "xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             ),
@@ -128,6 +139,8 @@ pub struct TabCore {
     pub diff: Option<DiffReport>,
     pub takeoff: TakeoffReport,
     pub takeoff_delta: Option<TakeoffDiff>,
+    pub lint: LintReport,
+    pub sheets: SheetReport,
     /// The answer to `/api/info`.
     pub info: Value,
 }
@@ -152,8 +165,12 @@ pub fn build_tab_core(drawing: Drawing, old: Option<Drawing>, uploaded: bool) ->
     let mut takeoff_delta = old
         .as_ref()
         .map(|old| diff_takeoff(&compute_takeoff(old, options), &takeoff));
+    let mut lint = lint_drawing(&drawing, &LintOptions::default());
+    let mut sheets = detect_sheets(&drawing);
     if uploaded {
         takeoff.file.clone_from(&name);
+        lint.file.clone_from(&name);
+        sheets.file.clone_from(&name);
         if let (Some(diff), Some(delta), Some(old_name)) =
             (&mut diff, &mut takeoff_delta, &old_name)
         {
@@ -163,6 +180,8 @@ pub fn build_tab_core(drawing: Drawing, old: Option<Drawing>, uploaded: bool) ->
     }
     let mut info = info_json(&drawing, &takeoff, old.as_ref().zip(diff.as_ref()));
     info["uploaded"] = json!(uploaded);
+    info["lint"] = lint.info_json();
+    info["sheets"] = json!(sheets.sheets);
     TabCore {
         file_name: name,
         old_file_name: old_name,
@@ -171,6 +190,8 @@ pub fn build_tab_core(drawing: Drawing, old: Option<Drawing>, uploaded: bool) ->
         diff,
         takeoff,
         takeoff_delta,
+        lint,
+        sheets,
         info,
     }
 }
@@ -470,6 +491,15 @@ where
         ExportKind::ReportPdf => {
             inspection_pdf_bytes(&tab.drawing, &markup()?, report_opts, read_photo)
         }
+        ExportKind::LintXlsx => lint_xlsx_bytes_with_lang(&tab.lint, lang),
+        ExportKind::SheetsPdf => {
+            if tab.sheets.sheets.is_empty() {
+                let no_sheets = "no sheets were detected in this drawing";
+                return Err(ExportError::BadRequest(no_sheets.to_string()));
+            }
+            sheets_pdf_bytes(&tab.drawing, &tab.sheets, &pdf)
+        }
+        ExportKind::SheetsXlsx => sheets_xlsx_bytes_with_lang(&tab.sheets, lang),
     };
     bytes.map_err(internal)
 }

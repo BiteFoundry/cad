@@ -1,4 +1,4 @@
-//! M5 regressions: MCP tool catalog, read-only policy, all ten tools, and path confinement.
+//! M5 regressions: MCP tool catalog, read-only policy, all twelve tools, and path confinement.
 
 use std::fs;
 use std::io::Write;
@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 const PIER: &str = "local/sample-bridge-pier.dxf";
 const GROUND: &str = "open/contoso-cc0/Ground.dwg";
 const LEVEL_2: &str = "open/contoso-cc0/Level_2.dwg";
-const READ_TOOLS: [&str; 8] = [
+const MULTI_SHEET: &str = "local/demo-multi-sheet.dxf";
+const READ_TOOLS: [&str; 10] = [
     "cad_info",
     "cad_query",
     "cad_measure",
@@ -26,6 +27,8 @@ const READ_TOOLS: [&str; 8] = [
     "cad_render_png",
     "cad_markup_list",
     "cad_grep",
+    "cad_lint",
+    "cad_sheets",
 ];
 const WRITE_TOOLS: [&str; 2] = ["cad_markup_add", "cad_export"];
 
@@ -157,7 +160,7 @@ fn stdio_server_answers_on_the_cad_binary() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 10);
     assert_eq!(replies[1]["result"]["isError"], false);
 }
 
@@ -294,6 +297,122 @@ async fn grep_pages_matches_across_a_folder() {
 }
 
 #[tokio::test]
+async fn lint_pages_findings_and_reads_a_layer_standard() {
+    let server = Server::fixtures();
+    let first = server.ok("cad_lint", json!({ "file": GROUND })).await;
+    assert_eq!(first["unit"], "mm");
+    assert_eq!(first["by_rule"]["duplicate-geometry"], 641);
+    assert_eq!(first["by_rule"]["unit-assumed"], 1);
+    assert_eq!(first["summary"]["total"], 642);
+    assert_eq!(first["findings"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        (&first["offset"], &first["has_more"]),
+        (&json!(0), &json!(true))
+    );
+    let last = json!({ "file": GROUND, "limit": 100, "offset": 600 });
+    let last = server.ok("cad_lint", last).await;
+    assert_eq!(last["findings"].as_array().unwrap().len(), 42);
+    assert_eq!(last["has_more"], false);
+    // The findings are sorted, so the one about the whole drawing closes the list.
+    assert_eq!(last["findings"][41]["rule"], "unit-assumed");
+
+    let demo = server.ok("cad_lint", json!({ "file": MULTI_SHEET })).await;
+    let rules: Vec<_> = demo["findings"].as_array().unwrap().iter().collect();
+    let rules: Vec<_> = rules.iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    assert_eq!(
+        rules,
+        ["duplicate-geometry", "layer-zero", "unclosed-polyline"]
+    );
+    assert_eq!(demo["findings"][2]["detail"], "2.00 mm");
+
+    let root = root_with_pier("lint");
+    fs::write(
+        root.join("rules.json"),
+        r#"{ "allowed_layer_prefixes": ["A-"] }"#,
+    )
+    .unwrap();
+    fs::write(root.join("typo.json"), r#"{ "allowed_prefixes": ["A-"] }"#).unwrap();
+    let server = Server::new(&root, true);
+    let plain = server.ok("cad_lint", json!({ "file": "pier.dxf" })).await;
+    assert_eq!(plain["summary"]["errors"], 0);
+    let checked = json!({ "file": "pier.dxf", "rules": "rules.json" });
+    let checked = server.ok("cad_lint", checked).await;
+    assert!(
+        checked["summary"]["errors"].as_u64().unwrap() > 0,
+        "{checked}"
+    );
+    assert_eq!(checked["findings"][0]["rule"], "layer-name");
+    assert_eq!(checked["findings"][0]["severity"], "error");
+    for (rules, problem) in [
+        ("typo.json", "allowed_prefixes"),
+        ("../rules.json", "outside --root"),
+    ] {
+        let error = json!({ "file": "pier.dxf", "rules": rules });
+        let error = server.err("cad_lint", error).await;
+        assert!(error.contains(problem), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn sheets_lists_a_drawing_or_a_folder() {
+    let server = Server::fixtures();
+    let one = server
+        .ok("cad_sheets", json!({ "path": MULTI_SHEET }))
+        .await;
+    assert_eq!(
+        (&one["files_scanned"], &one["total_sheets"]),
+        (&json!(1), &json!(3))
+    );
+    let sheet = &one["sheets"][1];
+    assert_eq!(
+        Path::new(sheet["file"].as_str().unwrap()),
+        Path::new(MULTI_SHEET)
+    );
+    assert_eq!(sheet["index"], 2);
+    assert_eq!(sheet["sheet_no"], "A-102");
+    assert_eq!(
+        (&sheet["title"], &sheet["rev"]),
+        (&json!("2F OFFICE PLAN"), &json!(""))
+    );
+    assert_eq!(sheet["source"], "block_frame");
+    assert_eq!(sheet["bbox"]["min_x"], 90_000.0);
+    // The reported name works as the `file` of the other tools.
+    server
+        .ok("cad_info", json!({ "file": sheet["file"] }))
+        .await;
+
+    let page = json!({ "path": "local/demo-sheets", "limit": 2 });
+    let folder = server.ok("cad_sheets", page).await;
+    assert_eq!(
+        (&folder["files_scanned"], &folder["total_sheets"]),
+        (&json!(3), &json!(3))
+    );
+    assert_eq!(
+        (&folder["has_more"], &folder["errors"]),
+        (&json!(true), &json!([]))
+    );
+    let numbers: Vec<_> = folder["sheets"].as_array().unwrap().iter().collect();
+    let numbers: Vec<_> = numbers
+        .iter()
+        .map(|s| s["sheet_no"].as_str().unwrap())
+        .collect();
+    assert_eq!(numbers, ["A-101", "A-102"]);
+    assert_eq!(folder["sheets"][0]["source"], "layout");
+    let rest = json!({ "path": "local/demo-sheets", "offset": 2 });
+    let rest = server.ok("cad_sheets", rest).await;
+    assert_eq!(rest["sheets"][0]["sheet_no"], "S-201");
+    assert_eq!(rest["has_more"], false);
+
+    let none = server.ok("cad_sheets", json!({ "path": PIER })).await;
+    assert_eq!(
+        (&none["total_sheets"], &none["sheets"]),
+        (&json!(0), &json!([]))
+    );
+    let outside = server.err("cad_sheets", json!({ "path": ".." })).await;
+    assert!(outside.contains("outside --root"), "{outside}");
+}
+
+#[tokio::test]
 async fn render_png_returns_an_image_block() {
     let server = Server::fixtures();
     let plain = server
@@ -362,6 +481,8 @@ async fn export_writes_every_kind() {
     server.ok("cad_markup_add", crack()).await;
     let original = fs::read(root.join("pier.dxf")).unwrap();
     fs::copy(root.join("pier.dxf"), root.join("old.dxf")).unwrap();
+    let sheets = Path::new("fixtures").join(MULTI_SHEET);
+    fs::copy(sheets, root.join("sheets.dxf")).unwrap();
 
     for (kind, output) in [
         ("drawing_pdf", "drawing.pdf"),
@@ -372,8 +493,18 @@ async fn export_writes_every_kind() {
         ("report_docx", "report.docx"),
         ("png", "view.png"),
         ("svg", "view.svg"),
+        ("lint_xlsx", "lint.xlsx"),
+        ("sheets_xlsx", "sheets.xlsx"),
+        ("sheets_pdf", "sheets.pdf"),
     ] {
         let mut args = json!({ "kind": kind, "file": "pier.dxf", "output": output });
+        if kind == "sheets_pdf" {
+            // The pier has no sheets to print.
+            let error = server.err("cad_export", args.clone()).await;
+            assert!(error.contains("no sheets"), "{error}");
+            assert!(!root.join(output).exists());
+            args["file"] = json!("sheets.dxf");
+        }
         if kind.starts_with("diff") {
             let error = server.err("cad_export", args.clone()).await;
             assert!(error.contains("old_file"), "{error}");
@@ -388,10 +519,22 @@ async fn export_writes_every_kind() {
             path.canonicalize().unwrap()
         );
         match path.extension().unwrap().to_str().unwrap() {
-            "pdf" => assert!(bytes.starts_with(b"%PDF-")),
+            "pdf" => {
+                assert!(bytes.starts_with(b"%PDF-"));
+                // A page for each of the three sheets.
+                let pages = b"/Type/Pages/Count 3";
+                let has_three = bytes.windows(pages.len()).any(|w| w == pages);
+                assert_eq!(has_three, kind == "sheets_pdf", "{kind}");
+            }
             "xlsx" => {
                 let sheets = XlsxWorkbook::open(&path).unwrap().sheet_names().len();
-                assert_eq!(sheets, if kind == "diff_xlsx" { 6 } else { 3 });
+                let expected = match kind {
+                    "diff_xlsx" => 6,
+                    "lint_xlsx" => 2,
+                    "sheets_xlsx" => 1,
+                    _ => 3,
+                };
+                assert_eq!(sheets, expected, "{kind}");
             }
             "docx" => drop(DocxDocument::open(&path).unwrap()),
             "png" => assert!(bytes.starts_with(b"\x89PNG")),

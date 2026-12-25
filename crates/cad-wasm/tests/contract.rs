@@ -1,6 +1,6 @@
 //! The in-memory workspace answers as the HTTP API of `cad serve` does: tabs, same-named
 //! revisions, a folder sent file by file, viewport and pick, attributes and search, markup ETags,
-//! field photos, a registered font, and the seven exports.
+//! field photos, a registered font, and the ten exports.
 
 use std::fmt::Debug;
 use std::fs;
@@ -16,6 +16,7 @@ const LEVEL_2: &str = "fixtures/open/contoso-cc0/Level_2.dwg";
 const REV1: &str = "fixtures/local/demo-office-rev1.dxf";
 const REV2: &str = "fixtures/local/demo-office-rev2.dxf";
 const BRIDGE: &str = "fixtures/local/sample-bridge-pier.dxf";
+const MULTI_SHEET: &str = "fixtures/local/demo-multi-sheet.dxf";
 const FONT: &str = "web/fonts/cad-kr.ttf";
 const NOW: &str = "2026-12-25T00:00:00Z";
 
@@ -846,7 +847,7 @@ fn field_photos_are_stored_upright_as_jpeg_for_their_drawing_only() {
 }
 
 #[test]
-fn a_registered_font_and_the_time_go_into_the_seven_exports() {
+fn a_registered_font_and_the_time_go_into_the_ten_exports() {
     let mut ws = MemWorkspace::default();
     let no_font = ws.register_font(b"<html>404 Not Found</html>".to_vec());
     assert_eq!(status(no_font), 400);
@@ -893,9 +894,37 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
             400
         );
     }
-    for kind in ["takeoff_xlsx", "attrs_xlsx", "drawing_pdf"] {
+    for kind in [
+        "takeoff_xlsx",
+        "attrs_xlsx",
+        "drawing_pdf",
+        "lint_xlsx",
+        "sheets_xlsx",
+    ] {
         export(&ws, kind, &bridge, NOW, None);
     }
+    // The sheets of a drawing print a page each; a drawing without sheets has nothing to print.
+    let sheets = open(&mut ws, "demo-multi-sheet.dxf", &fixture(MULTI_SHEET));
+    let pdf = export(&ws, "sheets_pdf", &sheets, NOW, Some("ko"));
+    let pages = b"/Type/Pages/Count 3";
+    assert!(pdf.windows(pages.len()).any(|w| w == pages));
+    let no_sheets = ws.export_bytes("sheets_pdf", None, Some(&bridge), NOW, None, None);
+    let no_sheets = no_sheets.unwrap_err();
+    assert_eq!(no_sheets.status, 400);
+    assert!(no_sheets.message.contains("no sheets"), "{no_sheets:?}");
+    for kind in ["lint_xlsx", "sheets_xlsx"] {
+        export(&ws, kind, &sheets, NOW, Some("en"));
+    }
+    let info = ws.info_json(Some(&sheets)).unwrap();
+    let numbers: Vec<_> = info["sheets"].as_array().unwrap().iter().collect();
+    let numbers: Vec<_> = numbers.iter().map(|s| &s["sheet_no"]).collect();
+    assert_eq!(numbers, ["A-101", "A-102", "S-201"]);
+    assert_eq!(info["sheets"][0]["source"], "block_frame");
+    let by_rule = json!({ "duplicate-geometry": 1, "layer-zero": 1, "unclosed-polyline": 1 });
+    assert_eq!(info["lint"]["by_rule"], by_rule);
+    assert_eq!(info["lint"]["summary"]["total"], 3);
+    let info = ws.info_json(Some(&bridge)).unwrap();
+    assert_eq!(info["sheets"], json!([]));
     // The report embeds the photo as stored.
     let pdf = export(&ws, "report_pdf", &bridge, NOW, None);
     assert!(
