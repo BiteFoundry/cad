@@ -179,8 +179,11 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
     let layers: Vec<LayerTakeoffRow> = by_layer
         .into_values()
         .map(|(mut row, closed)| {
-            row.closed_polyline_area = geom::outermost_closed_area(&closed) * area_scale;
-            row.total_area = row.closed_polyline_area + row.hatch_area;
+            row.total_length = clean_zero(row.total_length);
+            row.closed_polyline_area =
+                clean_zero(geom::outermost_closed_area(&closed) * area_scale);
+            row.hatch_area = clean_zero(row.hatch_area);
+            row.total_area = clean_zero(row.closed_polyline_area + row.hatch_area);
             row
         })
         .collect();
@@ -191,10 +194,82 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
         unit_assumed: drawing.unit_assumed,
         out_unit,
         total_block_instances: blocks.iter().map(|b| b.count).sum(),
-        total_length: layers.iter().map(|l| l.total_length).sum(),
-        total_area: layers.iter().map(|l| l.total_area).sum(),
+        total_length: clean_zero(layers.iter().map(|l| l.total_length).sum()),
+        total_area: clean_zero(layers.iter().map(|l| l.total_area).sum()),
         blocks,
         layers,
+    }
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+impl TakeoffReport {
+    /// Return a copy whose lengths and areas are scaled to `target`, preserving `input_unit`.
+    pub fn in_unit(&self, target: Unit) -> Self {
+        if self.out_unit == target {
+            return self.clone();
+        }
+        let lin = self.out_unit.scale_to(target);
+        let area = lin * lin;
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| LayerTakeoffRow {
+                layer: l.layer.clone(),
+                entity_count: l.entity_count,
+                total_length: clean_zero(l.total_length * lin),
+                closed_polyline_area: clean_zero(l.closed_polyline_area * area),
+                hatch_area: clean_zero(l.hatch_area * area),
+                total_area: clean_zero(l.total_area * area),
+            })
+            .collect();
+        Self {
+            file: self.file.clone(),
+            input_unit: self.input_unit,
+            unit_assumed: self.unit_assumed,
+            out_unit: target,
+            blocks: self.blocks.clone(),
+            layers,
+            total_block_instances: self.total_block_instances,
+            total_length: clean_zero(self.total_length * lin),
+            total_area: clean_zero(self.total_area * area),
+        }
+    }
+}
+
+impl TakeoffDiff {
+    /// Return a copy whose length and area deltas are scaled to `target`.
+    pub fn in_unit(&self, target: Unit) -> Self {
+        if self.out_unit == target {
+            return self.clone();
+        }
+        let lin = self.out_unit.scale_to(target);
+        let area = lin * lin;
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| LayerDeltaRow {
+                layer: l.layer.clone(),
+                old_length: clean_zero(l.old_length * lin),
+                new_length: clean_zero(l.new_length * lin),
+                delta_length: clean_zero(l.delta_length * lin),
+                old_area: clean_zero(l.old_area * area),
+                new_area: clean_zero(l.new_area * area),
+                delta_area: clean_zero(l.delta_area * area),
+            })
+            .collect();
+        Self {
+            old_file: self.old_file.clone(),
+            new_file: self.new_file.clone(),
+            out_unit: target,
+            blocks: self.blocks.clone(),
+            layers,
+            delta_block_instances: self.delta_block_instances,
+            delta_length: clean_zero(self.delta_length * lin),
+            delta_area: clean_zero(self.delta_area * area),
+        }
     }
 }
 

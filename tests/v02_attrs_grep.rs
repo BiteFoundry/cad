@@ -565,3 +565,18 @@ fn minsert_with_direct_attributes_emits_one_row_per_cell() {
         ]
     );
 }
+
+#[test]
+fn attrs_xlsx_bytes_with_lang_localizes_fixed_headers() {
+    let report = extract_attrs(Path::new("fixtures/local/demo-sheets"), None).unwrap();
+    let ko = cad::attrs::attrs_xlsx_bytes_with_lang(&report, cad::report::ReportLang::Ko).unwrap();
+    let dir = work_dir("attrs_ko");
+    let path = dir.join("attrs-ko.xlsx");
+    fs::write(&path, ko).unwrap();
+    let wb = XlsxWorkbook::open(&path).unwrap();
+    let sheet = wb.read_sheet(wb.sheet_names()[0]).unwrap();
+    assert_eq!(
+        &headers(&sheet)[..7],
+        ["파일", "배치", "블록", "레이어", "핸들", "X", "Y"]
+    );
+}

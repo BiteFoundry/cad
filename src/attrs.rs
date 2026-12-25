@@ -19,6 +19,7 @@ use crate::batch::{collect_cad_files, display_name, map_cad_files};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::Unit;
 use crate::model::{AttrInstance, Drawing, FileError};
+use crate::report::ReportLang;
 
 /// One `INSERT` with attributes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,15 +121,15 @@ pub fn group_attr_rows(
     }
 }
 
-/// Fixed columns and their widths; one column per tag follows.
-const COLUMNS: [(&str, f64); 7] = [
-    ("File", 40.0),
-    ("Layout", 16.0),
-    ("Block", 28.0),
-    ("Layer", 24.0),
-    ("Handle", 12.0),
-    ("X", 16.0),
-    ("Y", 16.0),
+/// Fixed columns (EN, KO, width); one column per tag follows.
+const COLUMNS: [(&str, &str, f64); 7] = [
+    ("File", "파일", 40.0),
+    ("Layout", "배치", 16.0),
+    ("Block", "블록", 28.0),
+    ("Layer", "레이어", 24.0),
+    ("Handle", "핸들", 12.0),
+    ("X", "X", 16.0),
+    ("Y", "Y", 16.0),
 ];
 const TAG_WIDTH: f64 = 24.0;
 
@@ -146,22 +147,27 @@ pub fn write_attrs_xlsx(report: &AttrsReport, dst: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
-    let (workbook, styling) = attrs_workbook(report)?;
+    let (workbook, styling) = attrs_workbook(report, ReportLang::En)?;
     workbook
         .apply_edits_save(dst, &styling, EditOptions::default())
         .with_context(|| format!("cannot save {}", dst.display()))?;
     Ok(())
 }
 
-/// [`write_attrs_xlsx`] as the bytes of the workbook.
+/// [`write_attrs_xlsx`] as the bytes of the workbook, labelled in English.
 pub fn attrs_xlsx_bytes(report: &AttrsReport) -> Result<Vec<u8>> {
-    let (workbook, styling) = attrs_workbook(report)?;
+    attrs_xlsx_bytes_with_lang(report, ReportLang::En)
+}
+
+/// [`write_attrs_xlsx`] as the bytes of the workbook, with fixed headers labelled in `lang`.
+pub fn attrs_xlsx_bytes_with_lang(report: &AttrsReport, lang: ReportLang) -> Result<Vec<u8>> {
+    let (workbook, styling) = attrs_workbook(report, lang)?;
     let (bytes, _) = workbook.apply_edits_bytes(&styling, EditOptions::default())?;
     Ok(bytes)
 }
 
 /// The workbook with its sheets and values, and the styling edits that finish it.
-fn attrs_workbook(report: &AttrsReport) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)> {
+fn attrs_workbook(report: &AttrsReport, lang: ReportLang) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)> {
     let no_attributes = [BlockAttrSheet {
         block_name: SmolStr::new_static("Attributes"),
         tags: Vec::new(),
@@ -188,18 +194,22 @@ fn attrs_workbook(report: &AttrsReport) -> Result<(XlsxWorkbook, Vec<XlsxEdit>)>
                 sheet_id: Some(sheet_id),
             }
         }));
-        push_values(sheet_id, sheet, &mut values);
+        push_values(sheet_id, sheet, lang, &mut values);
         push_styling(sheet_id, sheet, &mut styling);
     }
 
     let opts = EditOptions::default();
     let mut workbook = XlsxWorkbook::create_blank()?;
     workbook.apply_in_memory(&structure, &CalcDiff::default(), opts)?;
-    workbook.apply_in_memory(&values, &CalcDiff::default(), opts)?;
+    workbook.apply_in_memory(&values, &cached_empty(), opts)?;
     Ok((workbook, styling))
 }
 
-fn push_values(sheet_id: u32, sheet: &BlockAttrSheet, edits: &mut Vec<XlsxEdit>) {
+fn cached_empty() -> CalcDiff {
+    CalcDiff::default()
+}
+
+fn push_values(sheet_id: u32, sheet: &BlockAttrSheet, lang: ReportLang, edits: &mut Vec<XlsxEdit>) {
     let text = |s: &str| EditValue::Text(s.to_owned());
     let mut push_row = |row: u32, cells: Vec<Option<EditValue>>| {
         for (col, value) in (1..).zip(cells) {
@@ -210,7 +220,7 @@ fn push_values(sheet_id: u32, sheet: &BlockAttrSheet, edits: &mut Vec<XlsxEdit>)
             }));
         }
     };
-    let fixed = COLUMNS.iter().map(|(header, _)| *header);
+    let fixed = COLUMNS.iter().map(|(en, ko, _)| lang.pick(en, ko));
     let header = fixed.chain(sheet.tags.iter().map(SmolStr::as_str));
     push_row(1, header.map(|h| Some(text(h))).collect());
     for (row, attrs) in (2..).zip(&sheet.rows) {
@@ -244,7 +254,7 @@ fn push_styling(sheet_id: u32, sheet: &BlockAttrSheet, edits: &mut Vec<XlsxEdit>
         },
         patch,
     };
-    let widths = COLUMNS.iter().map(|(_, width)| *width);
+    let widths = COLUMNS.iter().map(|(_, _, width)| *width);
     let widths = widths.chain(sheet.tags.iter().map(|_| TAG_WIDTH));
     for (col, size) in (1..).zip(widths) {
         edits.push(XlsxEdit::Columns(AxisEdit::Resize {

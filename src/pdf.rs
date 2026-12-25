@@ -357,6 +357,14 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
     let mut callouts: Vec<&DiffCluster> = report.clusters.iter().collect();
     callouts.sort_by_key(|c| std::cmp::Reverse(c.item_count));
     callouts.truncate(MAX_CALLOUTS);
+    for cluster in &callouts {
+        bbox = bbox.union(Aabb::new(
+            cluster.min_x,
+            cluster.min_y,
+            cluster.max_x,
+            cluster.max_y,
+        ));
+    }
 
     let (old, new) = (
         file_name(Path::new(&report.old_file)),
@@ -576,8 +584,9 @@ impl Sheet<'_> {
             border.max_x,
             border.max_y,
         );
-        let frame = Aabb::new(border.min_x, border.min_y, border.max_x, block.min_y)
-            .expand(-3.0 * PT_PER_MM * k);
+        let draw_area = Aabb::new(border.min_x, border.min_y, border.max_x, block.min_y);
+        let frame = draw_area.expand(-3.0 * PT_PER_MM * k);
+        let callout_bounds = draw_area.expand(-2.0 * k);
 
         let to_page = content.map(|b| fit_to_frame(b, frame));
         let scale = to_page.map_or_else(|| "-".to_string(), |m| scale_label(self.unit, m.a));
@@ -611,7 +620,7 @@ impl Sheet<'_> {
                 }
             }
             for cluster in &self.callouts {
-                draw_callout(&mut surface, &mut text, cluster, to_page, k);
+                draw_callout(&mut surface, &mut text, cluster, to_page, callout_bounds, k);
             }
         }
         stroke_rect(&mut surface, border, hairline(INK, 1.0));
@@ -862,16 +871,23 @@ fn flatten_curve(kind: &EntityKind, xform: Affine2d) -> Option<(Vec<Point>, bool
     })
 }
 
-/// Dashed highlight box with a small tag around one change cluster.
+/// Dashed highlight box with a small tag around one change cluster, clamped inside `bounds`.
 fn draw_callout(
     s: &mut Surface,
     text: &mut TextEngine,
     cluster: &DiffCluster,
     to_page: Affine2d,
+    bounds: Aabb,
     k: f64,
 ) {
-    let area = Aabb::new(cluster.min_x, cluster.min_y, cluster.max_x, cluster.max_y);
-    let area = to_page.apply_aabb(area).expand(4.0 * k);
+    let raw = Aabb::new(cluster.min_x, cluster.min_y, cluster.max_x, cluster.max_y);
+    let raw = to_page.apply_aabb(raw).expand(4.0 * k);
+    let area = Aabb::new(
+        raw.min_x.max(bounds.min_x),
+        raw.min_y.max(bounds.min_y),
+        raw.max_x.min(bounds.max_x),
+        raw.max_y.min(bounds.max_y),
+    );
     let pen = Pen {
         rgba: with_alpha(CALLOUT, 200),
         width_pt: 0.6 * k,
@@ -879,8 +895,16 @@ fn draw_callout(
     };
     stroke_rect(s, area, pen.stroke());
     let tag = format!("#{} ({})", cluster.id, cluster.item_count);
-    let tag_at = Point::new(area.min_x, area.min_y - 2.0 * k);
-    text.label(s, &tag, tag_at, 6.0 * k, f64::INFINITY, CALLOUT);
+    let tag_size = 6.0 * k;
+    let above_y = area.min_y - 2.0 * k;
+    let tag_y = if above_y - tag_size >= bounds.min_y {
+        above_y
+    } else {
+        (area.min_y + tag_size + 1.5 * k).min(bounds.max_y - 1.5 * k)
+    };
+    let tag_x = area.min_x.min((bounds.max_x - 16.0 * k).max(bounds.min_x));
+    let max_w = (bounds.max_x - tag_x).max(8.0 * k);
+    text.label(s, &tag, Point::new(tag_x, tag_y), tag_size, max_w, CALLOUT);
 }
 
 /// Capital letter height of common sans-serif fonts, as a fraction of the font size. CAD text

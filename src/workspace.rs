@@ -10,11 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use smol_str::SmolStr;
 
-use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes};
+use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes_with_lang};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::geom;
 use crate::markup::{MarkupFile, OwnershipError};
-use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace};
+use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, Unit};
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
 use crate::render::{
     ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
@@ -449,11 +449,16 @@ where
         ExportKind::DiffPdf => diff_pdf_bytes(diff()?.0, &pdf),
         ExportKind::DiffXlsx => {
             let (diff, delta) = diff()?;
-            diff_xlsx_bytes_with_lang(&tab.takeoff, delta, &diff.text_changes, lang)
+            let takeoff_m = tab.takeoff.in_unit(Unit::Meters);
+            let delta_m = delta.in_unit(Unit::Meters);
+            diff_xlsx_bytes_with_lang(&takeoff_m, &delta_m, &diff.text_changes, lang)
         }
-        ExportKind::TakeoffXlsx => takeoff_xlsx_bytes_with_lang(&tab.takeoff, None, lang),
+        ExportKind::TakeoffXlsx => {
+            let takeoff_m = tab.takeoff.in_unit(Unit::Meters);
+            takeoff_xlsx_bytes_with_lang(&takeoff_m, None, lang)
+        }
         ExportKind::AttrsXlsx => {
-            attrs_xlsx_bytes(&attrs_from_drawing(&tab.file_name, &tab.drawing))
+            attrs_xlsx_bytes_with_lang(&attrs_from_drawing(&tab.file_name, &tab.drawing), lang)
         }
         ExportKind::DrawingPdf => match layout {
             Some(layout) => layout_pdf_bytes(&tab.drawing, layout, &pdf),

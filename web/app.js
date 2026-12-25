@@ -1580,7 +1580,16 @@ function pickDetails(hit) {
   if (hit.area > 0) entries.push([t("propArea"), areaLabel(hit.area)]);
   if (hit.text !== undefined) entries.push([t("propText"), hit.text]);
   if (hit.diff_status) entries.push([t("propDiff"), diffLabel(hit.diff_status)]);
-  return [el("h2", { textContent: t("entityHeading") }), rows(entries)];
+  const copyBtn = el("button", {
+    type: "button",
+    className: "text-btn",
+    textContent: t("copyProps"),
+    onclick: () => {
+      const text = entries.map(([k, v]) => `${k}: ${v}`).join("\n");
+      navigator.clipboard?.writeText(text).then(() => toast(t("copiedProps")), () => {});
+    },
+  });
+  return [el("h2", {}, el("span", { textContent: t("entityHeading") }), copyBtn), rows(entries)];
 }
 
 function defectEditor(tab, defect) {

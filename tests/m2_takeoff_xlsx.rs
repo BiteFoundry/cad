@@ -1112,3 +1112,28 @@ fn outermost_closed_area_keeps_partial_overlaps_and_equal_squares() {
         1e-2,
     );
 }
+
+#[test]
+fn in_unit_converts_mm_takeoff_and_delta_to_meters_without_negative_zero() {
+    let old = takeoff("fixtures/local/demo-office-rev1.dxf");
+    let new = takeoff("fixtures/local/demo-office-rev2.dxf");
+    assert_eq!(new.out_unit, Unit::Millimeters);
+    for row in &new.layers {
+        assert!(
+            !row.closed_polyline_area.is_sign_negative(),
+            "negative zero on {}",
+            row.layer
+        );
+    }
+    let meters = new.in_unit(Unit::Meters);
+    assert_eq!(meters.input_unit, Unit::Millimeters);
+    assert_eq!(meters.out_unit, Unit::Meters);
+    let wall = meters.layers.iter().find(|r| r.layer == "A-WALL").unwrap();
+    assert_close(wall.total_length, 103.2, 1e-6);
+    assert_close(wall.total_area, 96.0, 1e-6);
+
+    let delta_m = diff_takeoff(&old, &new).in_unit(Unit::Meters);
+    assert_eq!(delta_m.out_unit, Unit::Meters);
+    let wall_d = delta_m.layers.iter().find(|r| r.layer == "A-WALL").unwrap();
+    assert_close(wall_d.new_area, 96.0, 1e-6);
+}

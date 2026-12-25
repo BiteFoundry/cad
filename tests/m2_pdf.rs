@@ -476,6 +476,43 @@ fn diff_draws_every_status_in_z_order_with_korean_text() {
 }
 
 #[test]
+fn diff_callouts_stay_inside_outer_sheet_border() {
+    let old = load_drawing(Path::new("fixtures/local/demo-office-rev1.dxf"), None).unwrap();
+    let new = load_drawing(Path::new("fixtures/local/demo-office-rev2.dxf"), None).unwrap();
+    let report = cad::diff::diff_drawings(&old, &new, cad::diff::DiffOptions::default());
+    let pdf = cad::pdf::diff_pdf_bytes(&report, &PdfOptions::default()).unwrap();
+    let tokens = page_tokens(&pdf);
+    let (page_w, page_h) = PageFit::default().size_pt(2.0);
+    let margin = 10.0 * (72.0 / 25.4);
+    let mut dashed = false;
+    let mut checked = 0usize;
+    for i in 0..tokens.len() {
+        if tokens[i] == "d" && i >= 2 {
+            dashed = tokens[i - 2] != "[]";
+        }
+        if dashed && (tokens[i] == "m" || tokens[i] == "l") && i >= 2 {
+            let x: f64 = tokens[i - 2].parse().unwrap();
+            let y: f64 = tokens[i - 1].parse().unwrap();
+            assert!(
+                x >= margin - 0.5 && x <= (f64::from(page_w) - margin) + 0.5,
+                "callout x={x} escaped outer border [{margin}, {}]",
+                f64::from(page_w) - margin
+            );
+            assert!(
+                y >= margin - 0.5 && y <= (f64::from(page_h) - margin) + 0.5,
+                "callout y={y} escaped outer border [{margin}, {}]",
+                f64::from(page_h) - margin
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 8,
+        "expected dashed callout rectangles, got {checked} points"
+    );
+}
+
+#[test]
 fn empty_diff_exports_title_block_only() {
     let mut report = diff_report();
     report.items.clear();

@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::attrs::{
-    AttrsReport, attrs_from_drawing, attrs_xlsx_bytes, drawing_attr_rows, group_attr_rows,
+    AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
@@ -1105,7 +1105,7 @@ async fn export(
     };
     let (extension, content_type) = kind.file_type();
     let bytes = blocking(move || match &exported {
-        Exported::FolderAttrs(report) => attrs_xlsx_bytes(report).map_err(internal),
+        Exported::FolderAttrs(report) => attrs_xlsx_bytes_with_lang(report, lang).map_err(internal),
         Exported::Tab(tab) => {
             let markup = || Ok(load_markup(&tab.path, tab.core.drawing.unit)?.file);
             let photo = |photo: &str| Ok(fs::read(resolve_photo_path(&tab.path, photo)?)?);

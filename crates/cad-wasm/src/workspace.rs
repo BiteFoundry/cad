@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use cad::attrs::{
-    AttrsReport, attrs_from_drawing, attrs_xlsx_bytes, drawing_attr_rows, group_attr_rows,
+    AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
 use cad::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use cad::load::load_drawing_bytes;
@@ -604,7 +604,7 @@ impl MemWorkspace {
         let scope = parse_or_default("scope", scope)?;
         let lang: ReportLang = parse_or_default("lang", lang)?;
         if kind == ExportKind::AttrsXlsx && scope == Scope::Folder {
-            return attrs_xlsx_bytes(&self.attrs(scope, None)?).map_err(internal);
+            return attrs_xlsx_bytes_with_lang(&self.attrs(scope, None)?, lang).map_err(internal);
         }
         let tab = self.tab(tab)?;
         let report = ReportOptions {
