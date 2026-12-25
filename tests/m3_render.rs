@@ -599,6 +599,7 @@ fn query(view: Aabb) -> ViewportQuery {
         px_h: 1000,
         visible_layers: None,
         overscan: 1.3,
+        plot_style: Default::default(),
     }
 }
 
@@ -989,6 +990,7 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
         px_h: 1000,
         visible_layers: None,
         overscan: 1.0,
+        plot_style: Default::default(),
     };
     let cadv = parse(&pack_layout_viewport_cadv(
         &drawing,

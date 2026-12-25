@@ -15,14 +15,18 @@ use cosmic_text::{
 };
 use smol_str::SmolStr;
 use tiny_skia::{
-    FillRule, IntSize, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
-    Transform,
+    ColorU8, FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, Path, PathBuilder,
+    Pattern, Pixmap, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use crate::diff::{DiffLeaf, DiffReport, DiffStatus};
 use crate::fonts;
 use crate::geom;
-use crate::model::{Drawing, EffectiveStyle, EntityKind, LayoutSpace, ResolvedLineType, Rgba};
+use crate::model::{
+    Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba,
+};
+use crate::plot_style::{PlotStyleSpec, apply_plot_style};
+use crate::shx;
 use crate::spatial::{self, Aabb, Affine2d, Point};
 
 /// Dark ink for white-on-black CAD colors on white paper.
@@ -137,6 +141,8 @@ pub struct PngOptions {
     /// When `None`, fits `drawing.world_bbox`.
     pub bbox: Option<Aabb>,
     pub overlays: Vec<OverlayMarker>,
+    /// Anything but `None` plots on white paper, whatever the theme.
+    pub plot_style: PlotStyleSpec,
 }
 
 impl Default for PngOptions {
@@ -147,6 +153,7 @@ impl Default for PngOptions {
             theme: RenderTheme::Light,
             bbox: None,
             overlays: Vec::new(),
+            plot_style: PlotStyleSpec::None,
         }
     }
 }
@@ -157,15 +164,19 @@ pub fn render_drawing_png(drawing: &Drawing, opts: &PngOptions) -> Result<Vec<u8
     let mut shapes = Vec::new();
     spatial::walk_viewport(drawing, canvas.world_view(), 0.0, &mut |leaf| {
         if leaf.style.visible {
-            shapes.push(Shape::themed(
-                &leaf.entity.kind,
-                leaf.xform,
-                &leaf.style,
-                opts.theme,
-            ));
+            let (kind, xform) = (&leaf.entity.kind, leaf.xform);
+            // A plotted color is final: the theme does not adjust it again.
+            let (style, is_plot_styled) =
+                apply_plot_style(&leaf.style, &opts.plot_style, Rgba::WHITE);
+            let shape = if is_plot_styled {
+                Shape::plain(kind, xform, &style)
+            } else {
+                Shape::themed(kind, xform, &style, opts.theme)
+            };
+            shapes.push(shape.with_shx(drawing));
         }
     });
-    canvas.draw_shapes(&shapes);
+    canvas.draw_shapes(&shapes, Some(drawing));
     canvas.finish(&opts.overlays)
 }
 
@@ -175,7 +186,7 @@ pub fn render_diff_png(report: &DiffReport, opts: &PngOptions) -> Result<Vec<u8>
     let view = canvas.world_view();
     for pass in DIFF_PASSES {
         let is_shown = |leaf: &DiffLeaf| leaf.style.visible && leaf.world_bbox.intersects(view);
-        canvas.draw_shapes(&diff_shapes(report, pass, is_shown));
+        canvas.draw_shapes(&diff_shapes(report, pass, is_shown), None);
     }
     canvas.finish(&opts.overlays)
 }
@@ -194,6 +205,7 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
         if leaf.style.visible {
             bbox = bbox.union(leaf.world_bbox);
             let shape = Shape::themed(&leaf.entity.kind, leaf.xform, &leaf.style, theme);
+            let shape = shape.with_shx(drawing);
             layers.entry(shape.layer.clone()).or_default().push(shape);
         }
     });
@@ -287,24 +299,30 @@ pub struct ViewportQuery {
     pub visible_layers: Option<HashSet<String>>,
     /// Overscan multiplier around `view` (default `1.3`).
     pub overscan: f64,
+    /// Anything but `None` sets [`CADV_FLAG_PLOT_STYLE`]. A Diff is never plotted.
+    pub plot_style: PlotStyleSpec,
 }
+
+/// `flags` bit 1 of a `CADV` header (bit 0 is `diff_mode`): the colors are plotted ones, to be
+/// drawn as they are on white paper.
+pub const CADV_FLAG_PLOT_STYLE: u16 = 0x0002;
+/// Bit 7 of the `diffState` byte of a style, whose low 4 bits are the Diff status: its fills are
+/// wipeout masks, drawn in the color of the ground.
+pub const STYLE_MASK: u8 = 0x80;
 
 /// Pack visible geometry for a drawing into a `CADV` v1 little-endian binary payload.
 /// `layer_id` indexes the sorted `drawing.layers`; `u16::MAX` marks a layer missing there.
 pub fn pack_drawing_viewport_cadv(drawing: &Drawing, query: &ViewportQuery) -> Vec<u8> {
     let mut packer = CadvPacker::new(query, drawing.layers.keys());
+    packer.wipeout_frame = drawing.wipeout_frame != 0;
     let (view, min_extent) = (packer.view, packer.min_extent());
     spatial::walk_viewport(drawing, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
-            let rgba = leaf.style.rgba;
-            let kind = &leaf.entity.kind;
-            packer.add(
-                &Shape::new(kind, leaf.xform, &leaf.style, rgba, rgba, 1.0),
-                0,
-            );
+            let shape = query.plotted(drawing, &leaf.entity.kind, leaf.xform, &leaf.style);
+            packer.add(&shape, 0);
         }
     });
-    packer.finish(0)
+    packer.finish(query.plot_flag())
 }
 
 /// Pack a Paper Space `layout` into a `CADV` v1 payload as [`pack_drawing_viewport_cadv`] packs
@@ -316,6 +334,7 @@ pub fn pack_layout_viewport_cadv(
     query: &ViewportQuery,
 ) -> Vec<u8> {
     let mut packer = CadvPacker::new(query, drawing.layers.keys());
+    packer.wipeout_frame = drawing.wipeout_frame != 0;
     let (view, min_extent) = (packer.view, packer.min_extent());
     for vp in &layout.viewports {
         let to_paper = vp.model_to_paper;
@@ -325,7 +344,7 @@ pub fn pack_layout_viewport_cadv(
             spatial::walk_viewport(drawing, model_view, model_extent, &mut |leaf| {
                 if query.shows(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer) {
                     let on_paper = leaf.xform.then(to_paper);
-                    let shape = Shape::plain(&leaf.entity.kind, on_paper, &leaf.style);
+                    let shape = query.plotted(drawing, &leaf.entity.kind, on_paper, &leaf.style);
                     packer.add_clipped(&shape, 0, Some(vp.clip_rect));
                 }
             });
@@ -345,18 +364,19 @@ pub fn pack_layout_viewport_cadv(
                 verts: corners.map(|(x, y)| (Point::new(x, y), 0.0)).into(),
                 closed: true,
             };
-            packer.add(&Shape::plain(&frame, Affine2d::IDENTITY, &style), 0);
+            let frame = query.plotted(drawing, &frame, Affine2d::IDENTITY, &style);
+            packer.add(&frame, 0);
             packer.next_layer();
         }
     }
     packer.begin_paper_space();
     spatial::walk_layout_viewport(drawing, layout, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
-            let shape = Shape::plain(&leaf.entity.kind, leaf.xform, &leaf.style);
+            let shape = query.plotted(drawing, &leaf.entity.kind, leaf.xform, &leaf.style);
             packer.add(&shape, 0);
         }
     });
-    packer.finish(0)
+    packer.finish(query.plot_flag())
 }
 
 /// Pack visible geometry for a [`DiffReport`] into a `CADV` v1 little-endian binary payload (`diff_mode = true`).
@@ -389,6 +409,25 @@ impl ViewportQuery {
         match &self.visible_layers {
             Some(layers) => layers.contains(style.layer.as_str()),
             None => style.visible,
+        }
+    }
+
+    /// A leaf of `drawing` as its `CADV` sends it: in the color it is plotted with.
+    fn plotted<'a>(
+        &self,
+        drawing: &Drawing,
+        kind: &'a EntityKind,
+        xform: Affine2d,
+        style: &EffectiveStyle,
+    ) -> Shape<'a> {
+        let (style, _) = apply_plot_style(style, &self.plot_style, Rgba::WHITE);
+        Shape::plain(kind, xform, &style).with_shx(drawing)
+    }
+
+    fn plot_flag(&self) -> u16 {
+        match self.plot_style {
+            PlotStyleSpec::None => 0,
+            _ => CADV_FLAG_PLOT_STYLE,
         }
     }
 }
@@ -437,6 +476,9 @@ struct Shape<'a> {
     layer: SmolStr,
     pen: Pen,
     fill: Rgba,
+    /// The strokes of a text whose SHX fonts are registered, in world coordinates. Such a text
+    /// is linework: no output draws it with a TrueType font.
+    strokes: Option<Vec<(Point, Point)>>,
 }
 
 impl<'a> Shape<'a> {
@@ -465,7 +507,17 @@ impl<'a> Shape<'a> {
                 linetype,
             },
             fill: with_alpha(fill, (f32::from(fill.a) * opacity).round() as u8),
+            strokes: None,
         }
+    }
+
+    /// With the text of `drawing` in the SHX fonts of its style, when they are registered.
+    fn with_shx(mut self, drawing: &Drawing) -> Self {
+        self.strokes = shx_strokes(drawing, self.kind, self.xform);
+        if self.strokes.is_some() {
+            self.pen.linetype = ResolvedLineType::Solid;
+        }
+        self
     }
 
     /// In the color of its style, as the `CADV` of a drawing sends it.
@@ -491,13 +543,36 @@ impl<'a> Shape<'a> {
         matches!(self.kind, EntityKind::Hatch { .. })
     }
 
+    /// A text drawn with a TrueType font.
     fn is_text(&self) -> bool {
-        matches!(self.kind, EntityKind::Text { .. })
+        matches!(self.kind, EntityKind::Text { .. }) && self.strokes.is_none()
+    }
+
+    /// The masked polygon of a wipeout, in the space `to_out` maps world points to.
+    fn mask(&self, to_out: Affine2d) -> Option<Vec<Point>> {
+        let EntityKind::Wipeout { boundary } = self.kind else {
+            return None;
+        };
+        let xform = self.xform.then(to_out);
+        Some(boundary.iter().map(|&p| xform.apply(p)).collect())
     }
 
     /// Flattened curves, or the filled loops of a hatch, in the space `to_out` maps world points
-    /// to, and whether each one closes (without repeating its first point). Empty for text.
+    /// to, and whether each one closes (without repeating its first point). The strokes of an
+    /// SHX text; empty for any other text.
     fn contours(&self, to_out: Affine2d, flatness: f64) -> Vec<(Vec<Point>, bool)> {
+        if let Some(strokes) = &self.strokes {
+            // Strokes that follow one another are one polyline.
+            let mut lines: Vec<(Vec<Point>, bool)> = Vec::new();
+            for &(a, b) in strokes {
+                let (a, b) = (to_out.apply(a), to_out.apply(b));
+                match lines.last_mut() {
+                    Some((pts, _)) if pts.last() == Some(&a) => pts.push(b),
+                    _ => lines.push((vec![a, b], false)),
+                }
+            }
+            return lines;
+        }
         let xform = self.xform.then(to_out);
         let (mut pts, closed) = match self.kind {
             EntityKind::Line { a, b } => (vec![xform.apply(*a), xform.apply(*b)], false),
@@ -582,13 +657,10 @@ impl<'a> Shape<'a> {
         else {
             return None;
         };
-        let below_first = (content.lines().count().max(1) - 1) as f64 * LINE_PITCH;
-        let first_baseline = match align.v_align {
-            1 => below_first + DESCENDER,
-            2 => (below_first - 1.0) / 2.0,
-            3 => -1.0,
-            _ => 0.0,
-        };
+        if self.strokes.is_some() {
+            return None;
+        }
+        let first_baseline = first_baseline(content, align.v_align);
         Some(TextBlock {
             place: Affine2d::from_insert(*pos, Point::ZERO, *height, *height, *rotation)
                 .then(self.xform)
@@ -601,6 +673,95 @@ impl<'a> Shape<'a> {
                 .collect(),
         })
     }
+}
+
+/// Height of the first baseline of a text in text heights; the others follow `LINE_PITCH` apart.
+fn first_baseline(content: &str, v_align: u8) -> f64 {
+    let below_first = (content.lines().count().max(1) - 1) as f64 * LINE_PITCH;
+    match v_align {
+        1 => below_first + DESCENDER,
+        2 => (below_first - 1.0) / 2.0,
+        3 => -1.0,
+        _ => 0.0,
+    }
+}
+
+/// The strokes of a `Text` placed by `xform`, in the SHX fonts of its text style. `None` for any
+/// other entity, and for a text with a line that the registered fonts cannot draw whole, which is
+/// left to a TrueType font.
+pub(crate) fn shx_strokes(
+    drawing: &Drawing,
+    kind: &EntityKind,
+    xform: Affine2d,
+) -> Option<Vec<(Point, Point)>> {
+    let EntityKind::Text {
+        pos,
+        height,
+        rotation,
+        align,
+        content,
+        text_style,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let style = text_style.as_deref().unwrap_or("Standard");
+    let style = drawing.text_styles.get(style)?;
+    let (font, big_font) = (style.font_file.as_str(), style.big_font_file.as_str());
+    // Text coordinates: x along the baseline, y up, in units of the text height.
+    let place = Affine2d::from_insert(*pos, Point::ZERO, *height, *height, *rotation).then(xform);
+    let first = first_baseline(content, align.v_align);
+    let mut strokes = Vec::new();
+    for (i, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let width_factor = style.width_factor;
+        let shaped =
+            shx::shape_text_strokes(line, 1.0, width_factor, font, big_font, &drawing.code_page)?;
+        let left = match align.h_align {
+            1 => -shaped.width / 2.0,
+            2 => -shaped.width,
+            _ => 0.0,
+        };
+        let baseline = first - i as f64 * LINE_PITCH;
+        let at = |(x, y): (f64, f64)| place.apply(Point::new(left + x, baseline + y));
+        strokes.extend(shaped.segments.iter().map(|&(a, b)| (at(a), at(b))));
+    }
+    Some(strokes)
+}
+
+/// Maps the pixels of an image, counted from its top-left corner with rows running down, to where
+/// a `RasterImage` of `height_px` rows shows them.
+pub(crate) fn image_to_world(
+    origin: Point,
+    u_vec: Point,
+    v_vec: Point,
+    height_px: f64,
+) -> Affine2d {
+    Affine2d {
+        a: u_vec.x,
+        b: -v_vec.x,
+        c: u_vec.y,
+        d: -v_vec.y,
+        tx: origin.x + v_vec.x * height_px,
+        ty: origin.y + v_vec.y * height_px,
+    }
+}
+
+/// The pixels of a PNG or JPEG file. `None` for a file that cannot be decoded.
+fn decode_image(image: &EmbeddedImage) -> Option<Pixmap> {
+    let rgba = image::load_from_memory(&image.bytes).ok()?.into_rgba8();
+    let size = IntSize::from_wh(rgba.width(), rgba.height())?;
+    let mut data = rgba.into_raw();
+    // tiny-skia keeps every color multiplied by its alpha.
+    for px in data.as_chunks_mut::<4>().0 {
+        let [r, g, b, a] = *px;
+        let color = ColorU8::from_rgba(r, g, b, a).premultiply();
+        *px = [color.red(), color.green(), color.blue(), color.alpha()];
+    }
+    Pixmap::from_vec(data, size)
 }
 
 struct TextBlock<'a> {
@@ -660,6 +821,10 @@ fn fit(content: Option<Aabb>, width: f64, height: f64, margin: f64) -> Affine2d 
 struct Canvas {
     pixmap: Pixmap,
     to_px: Affine2d,
+    /// What a wipeout masks with.
+    background: Rgba,
+    /// The decoded image of each `image_id` drawn so far; `None` for one that cannot be decoded.
+    images: HashMap<u32, Option<Pixmap>>,
 }
 
 impl Canvas {
@@ -680,13 +845,18 @@ impl Canvas {
         let mut pixmap = IntSize::from_wh(width, height)
             .and_then(|size| Pixmap::from_vec(buf, size))
             .ok_or_else(too_large)?;
-        let bg = opts.theme.background();
+        let bg = match opts.plot_style {
+            PlotStyleSpec::None => opts.theme.background(),
+            _ => Rgba::WHITE,
+        };
         pixmap.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
         let (width, height) = (f64::from(width), f64::from(height));
         let margin = 0.04 * width.min(height);
         Ok(Self {
             pixmap,
             to_px: fit(opts.bbox.or(world_bbox), width, height, margin),
+            background: bg,
+            images: HashMap::new(),
         })
     }
 
@@ -708,9 +878,31 @@ impl Canvas {
         )
     }
 
-    /// Hatch fills in drawing order, then batched linework, then text on top.
-    fn draw_shapes(&mut self, shapes: &[Shape]) {
+    /// The shapes in drawing order, as runs that each end with a wipeout: the run is drawn, then
+    /// the wipeout masks it, with its frame when `drawing` plots wipeout frames.
+    fn draw_shapes(&mut self, shapes: &[Shape], drawing: Option<&Drawing>) {
+        for run in shapes.split_inclusive(|shape| matches!(shape.kind, EntityKind::Wipeout { .. }))
+        {
+            self.draw_run(run, drawing);
+            let Some((mask, pts)) = run.last().and_then(|s| Some((s, s.mask(self.to_px)?))) else {
+                continue;
+            };
+            let contours = [(pts, true)];
+            self.fill_contours(&contours, self.background);
+            if drawing.is_some_and(|drawing| drawing.wipeout_frame == 1) {
+                let mut frame = PathBuilder::new();
+                self.add_visible(&mut frame, &contours);
+                self.stroke(frame, mask.pen);
+            }
+        }
+    }
+
+    /// Images, then hatch fills in drawing order, then batched linework, then text on top.
+    fn draw_run(&mut self, shapes: &[Shape], drawing: Option<&Drawing>) {
         const FLATNESS_PX: f64 = 0.1;
+        for shape in shapes {
+            self.draw_image(shape, drawing.map_or(&[], |drawing| &drawing.images));
+        }
         let mut strokes: BTreeMap<(u32, u32, u8), (Pen, PathBuilder)> = BTreeMap::new();
         for shape in shapes {
             let contours = shape.contours(self.to_px, FLATNESS_PX);
@@ -749,6 +941,55 @@ impl Canvas {
                 }
             }
         }
+    }
+
+    /// The picture of a `RasterImage`, inside its clip polygon when it has one. An image that
+    /// cannot be decoded is left out.
+    fn draw_image(&mut self, shape: &Shape, images: &[EmbeddedImage]) {
+        let EntityKind::RasterImage {
+            origin,
+            u_vec,
+            v_vec,
+            size_px,
+            clip,
+            image_id,
+        } = shape.kind
+        else {
+            return;
+        };
+        let decoded = self.images.entry(*image_id).or_insert_with(|| {
+            let image = images.get(*image_id as usize);
+            image.and_then(decode_image)
+        });
+        let Some(image) = decoded else { return };
+        let to_px = shape.xform.then(self.to_px);
+        let (width, height) = (f64::from(size_px.0), f64::from(size_px.1));
+        let m = image_to_world(*origin, *u_vec, *v_vec, height).then(to_px);
+        let outline: Vec<Point> = match clip {
+            Some(clip) => clip.iter().map(|&p| to_px.apply(p)).collect(),
+            None => [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+                .map(|(x, y)| m.apply(Point::new(x, y)))
+                .into(),
+        };
+        let mut path = PathBuilder::new();
+        add_contour(&mut path, &outline, true);
+        let Some(path) = path.finish() else { return };
+        // The file may hold other pixels than the entity counts: it is stretched over them.
+        let (sx, sy) = (
+            width / f64::from(image.width()),
+            height / f64::from(image.height()),
+        );
+        let [a, b, c, d, tx, ty] =
+            [m.a * sx, m.b * sy, m.c * sx, m.d * sy, m.tx, m.ty].map(|v| v as f32);
+        let transform = Transform::from_row(a, c, b, d, tx, ty);
+        let quality = FilterQuality::Bilinear;
+        let paint = Paint {
+            shader: Pattern::new(image.as_ref(), SpreadMode::Pad, quality, 1.0, transform),
+            ..Paint::default()
+        };
+        let no_transform = Transform::identity();
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, no_transform, None);
     }
 
     fn finish(mut self, overlays: &[OverlayMarker]) -> Result<Vec<u8>> {
@@ -1175,7 +1416,14 @@ struct CadvPacker<'a> {
     text_cnt: u32,
     /// First style id belonging to direct Paper Space entities (`0` when single-pass).
     paper_style_start: u32,
+    /// The first style id after each wipeout: what follows is drawn in a pass above its mask.
+    passes: Vec<u32>,
+    /// Whether the boundary of a wipeout is drawn.
+    wipeout_frame: bool,
 }
+
+/// Text lower than this on screen is not sent.
+const MIN_TEXT_PX: f64 = 5.0;
 
 impl<'a> CadvPacker<'a> {
     fn new(query: &ViewportQuery, sorted_layers: impl Iterator<Item = &'a SmolStr>) -> Self {
@@ -1207,6 +1455,8 @@ impl<'a> CadvPacker<'a> {
             texts: Vec::new(),
             text_cnt: 0,
             paper_style_start: 0,
+            passes: Vec::new(),
+            wipeout_frame: false,
         }
     }
 
@@ -1265,12 +1515,28 @@ impl<'a> CadvPacker<'a> {
             }
             return;
         }
-        let contours = shape.contours(to_local, (self.world_per_px * 0.5).max(1e-6));
+        // The strokes of a text as low as the texts `add_text` leaves out.
+        if let EntityKind::Text { height, .. } = shape.kind
+            && height * shape.xform.det().abs().sqrt() / self.world_per_px < MIN_TEXT_PX
+        {
+            return;
+        }
+        let mask = shape.mask(to_local);
+        let is_mask = mask.is_some();
+        if is_mask {
+            // What a wipeout masks is in the passes before its own.
+            self.next_layer();
+            self.passes.push(self.segs.len() as u32);
+        }
+        let contours = match mask {
+            Some(pts) => vec![(pts, true)],
+            None => shape.contours(to_local, (self.world_per_px * 0.5).max(1e-6)),
+        };
         if contours.is_empty() {
             return;
         }
         let local_clip = clip.map(|clip| to_local.apply_aabb(clip));
-        if shape.is_hatch() {
+        if shape.is_hatch() || is_mask {
             let loops = contours.iter().map(|(pts, _)| match local_clip {
                 Some(r) => Cow::Owned(clip_polygon(pts, r)),
                 None => Cow::Borrowed(&pts[..]),
@@ -1279,7 +1545,8 @@ impl<'a> CadvPacker<'a> {
                 .filter(|pts| local_clip.is_none() || pts.len() >= 3)
                 .collect();
             if !loops.is_empty() {
-                let style_id = self.style_id(shape, shape.fill, diff_state);
+                let state = diff_state | if is_mask { STYLE_MASK } else { 0 };
+                let style_id = self.style_id(shape, shape.fill, state);
                 put_u32(&mut self.fills, style_id);
                 put_u32(&mut self.fills, loops.len() as u32);
                 for pts in &loops {
@@ -1288,6 +1555,9 @@ impl<'a> CadvPacker<'a> {
                 }
                 self.fill_cnt += 1;
             }
+        }
+        if is_mask && !self.wipeout_frame {
+            return;
         }
         let style_id = self.style_id(shape, shape.pen.rgba, diff_state);
         let segs = &mut self.segs[style_id as usize];
@@ -1306,7 +1576,6 @@ impl<'a> CadvPacker<'a> {
     /// Text is sent as position, height, and rotation, so mirrored text is turned readable within
     /// the same box: its up vector stays and its horizontal alignment flips.
     fn add_text(&mut self, shape: &Shape, to_local: Affine2d, diff_state: u8) {
-        const MIN_TEXT_PX: f64 = 5.0;
         let EntityKind::Text {
             pos,
             height,
@@ -1362,18 +1631,28 @@ impl<'a> CadvPacker<'a> {
         put_u32(&mut out, (seg_bytes / SEG_LEN) as u32);
         put_u32(&mut out, self.fill_cnt);
         put_u32(&mut out, self.text_cnt);
-        let split =
-            if self.paper_style_start > 0 && (self.paper_style_start as usize) < self.segs.len() {
-                self.paper_style_start
-            } else {
-                0
-            };
+        let style_cnt = self.segs.len() as u32;
+        let split = if self.paper_style_start > 0 && self.paper_style_start < style_cnt {
+            self.paper_style_start
+        } else {
+            0
+        };
+        // `passCount` and the boundaries after the texts: none without a wipeout, which leaves
+        // the payload as it was before there were passes.
+        let mut passes = self.passes;
+        if !passes.is_empty() {
+            passes.push(split);
+        }
+        passes.retain(|&first| 0 < first && first < style_cnt);
+        passes.sort_unstable();
+        passes.dedup();
         put_u32(&mut out, split);
-        put_u32(&mut out, 0);
+        put_u32(&mut out, passes.len() as u32);
         out.extend(self.styles);
         self.segs.iter().for_each(|segs| out.extend(segs));
         out.extend(self.fills);
         out.extend(self.texts);
+        passes.iter().for_each(|&first| put_u32(&mut out, first));
         out
     }
 }

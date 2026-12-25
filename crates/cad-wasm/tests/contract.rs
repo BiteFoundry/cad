@@ -197,7 +197,7 @@ fn a_drawing_opens_as_a_tab_known_by_its_file_name() {
         all["max_x"].as_f64().unwrap(),
         all["max_y"].as_f64().unwrap(),
     );
-    let cadv = ws.viewport_cadv(Some(&dwg), view, 1440, 900, None, None, None);
+    let cadv = ws.viewport_cadv(Some(&dwg), view, 1440, 900, None, None, None, None);
     assert!(seg_cnt(&cadv.unwrap()) > 1000);
 
     let closed = ws.close_tab("t1").unwrap();
@@ -232,7 +232,7 @@ fn revisions_with_one_name_compare_and_swap_in_place() {
     // The removed line is not in the newer drawing itself.
     assert!(status_at_40(&ws, &diff, "normal").is_null());
     let view = Aabb::new(0.0, 30.0, 100.0, 50.0);
-    let cadv = |mode| ws.viewport_cadv(Some(&diff), view, 1000, 200, Some(mode), None, None);
+    let cadv = |mode| ws.viewport_cadv(Some(&diff), view, 1000, 200, Some(mode), None, None, None);
     assert_eq!(seg_cnt(&cadv("diff").unwrap()), 1);
     assert_eq!(seg_cnt(&cadv("normal").unwrap()), 0);
 
@@ -477,7 +477,7 @@ fn the_demo_sheets_folder_lists_title_blocks_and_finds_text() {
     assert_eq!(rows, 3);
     let found = ws.grep_json("SLAB", Some("folder"), None).unwrap();
     assert!(!found["matches"].as_array().unwrap().is_empty());
-    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW, None, None);
+    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW, None, None, None);
     assert!(xlsx.unwrap().starts_with(b"PK\x03\x04"));
 }
 
@@ -487,7 +487,7 @@ fn pick_finds_exactly_what_the_viewport_shows() {
     let tab = open(&mut ws, "lines.dxf", &plan());
     let shown = |y: f64, layers: Option<&str>| {
         let view = Aabb::new(0.0, y - 1.0, 100.0, y + 1.0);
-        let cadv = ws.viewport_cadv(Some(&tab), view, 1000, 20, None, layers, None);
+        let cadv = ws.viewport_cadv(Some(&tab), view, 1000, 20, None, layers, None, None);
         seg_cnt(&cadv.unwrap())
     };
     let pick = |x: f64, y: f64, layers: Option<&str>| {
@@ -539,15 +539,15 @@ fn pick_finds_exactly_what_the_viewport_shows() {
     let view = Aabb::new(0.0, 0.0, 100.0, 100.0);
     let infinite = Aabb::new(0.0, 0.0, f64::INFINITY, 100.0);
     assert_eq!(
-        status(ws.viewport_cadv(Some(&tab), infinite, 100, 100, None, None, None)),
+        status(ws.viewport_cadv(Some(&tab), infinite, 100, 100, None, None, None, None)),
         400
     );
     assert_eq!(
-        status(ws.viewport_cadv(Some(&tab), view, 100, 100, Some("x-ray"), None, None)),
+        status(ws.viewport_cadv(Some(&tab), view, 100, 100, Some("x-ray"), None, None, None)),
         400
     );
     assert_eq!(
-        status(ws.viewport_cadv(Some("t9"), view, 100, 100, None, None, None)),
+        status(ws.viewport_cadv(Some("t9"), view, 100, 100, None, None, None, None)),
         404
     );
     assert_eq!(
@@ -568,14 +568,14 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
         10 40\n20 -10\n10 60\n20 -10\n10 60\n20 10\n10 40\n20 10";
     let view = Aabb::new(0.0, -20.0, 100.0, 100.0);
     let cadv = |ws: &MemWorkspace, tab: &str, mode: Option<&str>, layout: Option<&str>| {
-        ws.viewport_cadv(Some(tab), view, 1000, 1000, mode, None, layout)
+        ws.viewport_cadv(Some(tab), view, 1000, 1000, mode, None, layout, None)
     };
     let pick = |ws: &MemWorkspace, tab: &str, x: f64, y: f64, layout: Option<&str>| {
         let hit = ws.pick_json(Some(tab), x, y, 0.5, None, None, layout);
         hit.map(|hit| hit["hit"].clone())
     };
     let pdf = |ws: &MemWorkspace, tab: &str, layout: Option<&str>| {
-        ws.export_bytes("drawing_pdf", None, Some(tab), NOW, None, layout)
+        ws.export_bytes("drawing_pdf", None, Some(tab), NOW, None, layout, None)
     };
 
     let mut ws = MemWorkspace::default();
@@ -637,7 +637,15 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
     assert_ne!(sheet.len(), model.len());
     assert_eq!(status(pdf(&ws, &tab, Some("Nope"))), 400);
     // Only the drawing PDF is of a layout.
-    let takeoff = ws.export_bytes("takeoff_xlsx", None, Some(&tab), NOW, None, Some("Nope"));
+    let takeoff = ws.export_bytes(
+        "takeoff_xlsx",
+        None,
+        Some(&tab),
+        NOW,
+        None,
+        Some("Nope"),
+        None,
+    );
     assert!(takeoff.unwrap().starts_with(b"PK\x03\x04"));
 
     // A layout of a Diff tab is drawn plain, as the newer drawing has it.
@@ -878,7 +886,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
 
     let export = |ws: &MemWorkspace, kind: &str, tab: &str, now: &str, lang: Option<&str>| {
         let bytes = ws
-            .export_bytes(kind, None, Some(tab), now, lang, None)
+            .export_bytes(kind, None, Some(tab), now, lang, None, None)
             .unwrap();
         let file_type = export_file_type(kind).unwrap();
         let magic: &[u8] = match file_type["extension"].as_str().unwrap() {
@@ -891,7 +899,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     for kind in ["diff_pdf", "diff_xlsx", "diff_docx"] {
         export(&ws, kind, &diff, NOW, None);
         assert_eq!(
-            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None, None)),
+            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None, None, None)),
             400
         );
     }
@@ -909,7 +917,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     let pdf = export(&ws, "sheets_pdf", &sheets, NOW, Some("ko"));
     let pages = b"/Type/Pages/Count 3";
     assert!(pdf.windows(pages.len()).any(|w| w == pages));
-    let no_sheets = ws.export_bytes("sheets_pdf", None, Some(&bridge), NOW, None, None);
+    let no_sheets = ws.export_bytes("sheets_pdf", None, Some(&bridge), NOW, None, None, None);
     let no_sheets = no_sheets.unwrap_err();
     assert_eq!(no_sheets.status, 400);
     assert!(no_sheets.message.contains("no sheets"), "{no_sheets:?}");
@@ -929,7 +937,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     // The schedules of a drawing are a sheet each; a drawing without tables has no workbook.
     let schedules = open(&mut ws, "demo-schedule-table.dxf", &fixture(SCHEDULES));
     export(&ws, "tables_xlsx", &schedules, NOW, None);
-    let no_tables = ws.export_bytes("tables_xlsx", None, Some(&bridge), NOW, None, None);
+    let no_tables = ws.export_bytes("tables_xlsx", None, Some(&bridge), NOW, None, None, None);
     let no_tables = no_tables.unwrap_err();
     assert_eq!(no_tables.status, 400);
     assert!(no_tables.message.contains("no tables"), "{no_tables:?}");
@@ -957,7 +965,15 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     assert_ne!(docx, docx_en);
     export(&ws, "report_pdf", &bridge, NOW, Some("en"));
     assert_eq!(
-        status(ws.export_bytes("report_pdf", None, Some(&bridge), NOW, Some("fr"), None)),
+        status(ws.export_bytes(
+            "report_pdf",
+            None,
+            Some(&bridge),
+            NOW,
+            Some("fr"),
+            None,
+            None
+        )),
         400
     );
 
@@ -965,19 +981,35 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     assert_eq!(export_file_type("report_pdf").unwrap(), pdf_type);
     assert_eq!(status(export_file_type("report_txt")), 400);
     assert_eq!(
-        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW, None, None)),
+        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW, None, None, None)),
         400
     );
     assert_eq!(
-        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None, None)),
+        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None, None, None)),
         404
     );
     // Only the attributes of the open folder export without a tab.
     assert_eq!(
-        status(ws.export_bytes("takeoff_xlsx", Some("folder"), Some("t9"), NOW, None, None)),
+        status(ws.export_bytes(
+            "takeoff_xlsx",
+            Some("folder"),
+            Some("t9"),
+            NOW,
+            None,
+            None,
+            None
+        )),
         404
     );
-    let folder_attrs = ws.export_bytes("attrs_xlsx", Some("folder"), Some("t9"), NOW, None, None);
+    let folder_attrs = ws.export_bytes(
+        "attrs_xlsx",
+        Some("folder"),
+        Some("t9"),
+        NOW,
+        None,
+        None,
+        None,
+    );
     assert!(folder_attrs.unwrap().starts_with(b"PK\x03\x04"));
 
     // A photo the markup refers to but the session does not hold fails the report plainly.
@@ -991,11 +1023,141 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
         .unwrap();
     for kind in ["report_pdf", "report_docx"] {
         let failed = ws
-            .export_bytes(kind, None, Some(&bridge), NOW, None, None)
+            .export_bytes(kind, None, Some(&bridge), NOW, None, None, None)
             .unwrap_err();
         assert_eq!(failed.status, 500);
         assert!(failed.message.contains("C-01"), "{failed:?}");
     }
+}
+
+/// A DXF file from `<code> <value>` lines.
+fn dxf(body: &str) -> Vec<u8> {
+    let lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+    let pairs = lines.map(|l| l.split_once(' ').unwrap());
+    let text: String = pairs
+        .map(|(code, value)| format!("{code}\r\n{value}\r\n"))
+        .collect();
+    text.into_bytes()
+}
+
+/// An `AutoCAD-86 shapes 1.0` font whose `L` is one stroke.
+fn shapes_font() -> Vec<u8> {
+    let records: [(u16, &[u8]); 2] = [
+        (0, b"TEST\0\x0A\x02\0\0"),
+        (u16::from(b'L'), &[0, 0x84, 2, 8, 6, -8i8 as u8, 0]),
+    ];
+    let mut file = b"AutoCAD-86 shapes 1.0\r\n\x1A".to_vec();
+    let u16s =
+        |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    file.extend(u16s(&[0, u16::from(b'L'), records.len() as u16]));
+    for (number, record) in records {
+        file.extend(u16s(&[number, record.len() as u16]));
+    }
+    for (_, record) in records {
+        file.extend(record);
+    }
+    file
+}
+
+#[test]
+fn a_folder_brings_the_xrefs_fonts_and_plot_styles_its_drawings_name() {
+    // The host names a drawing below its own folder, and one above the folder that was sent.
+    let host = dxf("0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 refs\\A.dxf
+        0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 OUT\n70 4\n10 0\n20 0\n1 ..\\..\\outside.dxf
+        0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 INSERT\n5 10\n8 0\n2 A\n10 50\n20 0
+        0 INSERT\n5 12\n8 0\n2 OUT\n10 0\n20 0
+        0 ENDSEC\n0 EOF");
+    let wall = dxf("0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 1
+        0 LAYER\n2 WALL\n70 0\n62 1\n6 CONTINUOUS
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 LINE\n5 24\n8 WALL\n10 0\n20 10\n11 0\n21 90
+        0 TEXT\n5 25\n8 WALL\n10 5\n20 5\n40 2.5\n1 WALL TYPE 3
+        0 ENDSEC\n0 EOF");
+    let mut ws = MemWorkspace::default();
+    ws.begin_folder(None);
+    for (path, bytes) in [
+        ("site/plans/host.dxf", &host[..]),
+        ("site/plans/refs/A.dxf", &wall[..]),
+        (r"site\fonts\TXT.SHX", &shapes_font()[..]),
+        ("site/broken.ctb", b"not a plot style table"),
+    ] {
+        ws.push_folder_file(path, bytes.to_vec());
+    }
+    let workspace = ws.finish_folder().unwrap()["workspace"].clone();
+    // A sidecar opens no tab and is no drawing of the folder.
+    let files = json!(["site/plans/host.dxf", "site/plans/refs/A.dxf"]);
+    assert_eq!(workspace["folder"]["files"], files);
+    assert_eq!(workspace["shx_fonts"], json!(["txt"]));
+    assert_eq!(workspace.get("plot_styles"), None);
+    // The text of the XREF is found in the drawing that shows it, and in its own.
+    let found = ws.grep_json("wall type", Some("folder"), None).unwrap();
+    let files: Vec<_> = found["matches"].as_array().unwrap().iter().collect();
+    let files: Vec<_> = files.iter().map(|m| &m["file"]).collect();
+    assert_eq!(files, ["site/plans/host.dxf", "site/plans/refs/A.dxf"]);
+
+    let opened = ws.open_folder_file("site/plans/host.dxf").unwrap();
+    let tab = opened["tab_id"].as_str().unwrap().to_owned();
+    let layers = |ws: &MemWorkspace| -> Vec<String> {
+        let info = ws.info_json(Some(&tab)).unwrap();
+        let layers = info["layers"].as_array().unwrap().iter();
+        layers
+            .map(|l| l["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(layers(&ws), ["0", "A|WALL"]);
+    let info = ws.info_json(Some(&tab)).unwrap();
+    let escaped = json!([{ "block": "OUT", "path": "..\\..\\outside.dxf" }]);
+    assert_eq!(info["unresolved_xrefs"], escaped);
+    assert_eq!(info["images"], json!([]));
+    assert_eq!(status(ws.image(Some(&tab), 0)), 404);
+    // Read again in another unit, the drawing still finds what it names in the folder.
+    ws.set_tab_unit(&tab, "m").unwrap();
+    assert_eq!(layers(&ws), ["0", "A|WALL"]);
+
+    // A plot style is named for a viewport and for an export.
+    let view = Aabb::new(0.0, 0.0, 100.0, 100.0);
+    let flags = |plot_style| {
+        let cadv = ws.viewport_cadv(Some(&tab), view, 1000, 1000, None, None, None, plot_style);
+        cadv.map(|cadv| u16::from_le_bytes([cadv[6], cadv[7]]))
+    };
+    assert_eq!(flags(None).unwrap(), 0);
+    assert_eq!(flags(Some("monochrome")).unwrap(), 2);
+    assert_eq!(status(flags(Some("office.ctb"))), 400);
+    let plotted = ws.export_bytes(
+        "drawing_pdf",
+        None,
+        Some(&tab),
+        NOW,
+        None,
+        None,
+        Some("grayscale"),
+    );
+    assert!(plotted.unwrap().starts_with(b"%PDF-"));
+    let unknown = ws.export_bytes(
+        "drawing_pdf",
+        None,
+        Some(&tab),
+        NOW,
+        None,
+        None,
+        Some("x.ctb"),
+    );
+    assert_eq!(status(unknown), 400);
+
+    assert_eq!(status(ws.register_plot_style("named.stb", b"")), 400);
+    assert_eq!(status(ws.register_plot_style("broken.ctb", b"junk")), 400);
+    assert_eq!(status(ws.register_shx("junk.shx", b"junk")), 400);
+    let registered = ws.register_shx("Big.shx", &shapes_font()).unwrap();
+    assert_eq!(
+        registered,
+        json!({ "name": "big", "shx_fonts": ["big", "txt"] })
+    );
 }
 
 #[test]

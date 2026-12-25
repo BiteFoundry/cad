@@ -41,6 +41,28 @@ impl WasmEngine {
         self.ws.register_font(bytes.to_vec()).map_err(thrown)
     }
 
+    /// `POST /api/plot-style`: keep the `.ctb` table `bytes` under its file `name`.
+    pub fn register_plot_style(&mut self, name: &str, bytes: &[u8]) -> Js<String> {
+        text(self.ws.register_plot_style(name, bytes))
+    }
+
+    /// `POST /api/fonts/shx`: register the SHX font `bytes` under its file `name`.
+    pub fn register_shx(&mut self, name: &str, bytes: &[u8]) -> Js<String> {
+        text(self.ws.register_shx(name, bytes))
+    }
+
+    /// `GET /api/image/{tab}/{id}`: the bytes of the PNG or JPEG file of a raster image.
+    pub fn image_bytes(&self, tab: Option<String>, id: usize) -> Js<Vec<u8>> {
+        let image = self.ws.image(tab.as_deref(), id).map_err(thrown)?;
+        Ok(image.1.to_vec())
+    }
+
+    /// The `Content-Type` of [`Self::image_bytes`].
+    pub fn image_mime(&self, tab: Option<String>, id: usize) -> Js<String> {
+        let image = self.ws.image(tab.as_deref(), id).map_err(thrown)?;
+        Ok(image.0.to_owned())
+    }
+
     /// `GET /api/workspace`.
     pub fn workspace_json(&self) -> String {
         self.ws.workspace_json().to_string()
@@ -113,7 +135,8 @@ impl WasmEngine {
     }
 
     /// `GET /api/viewport`: the `CADV` bytes of `view`, which is
-    /// `[min_x, min_y, max_x, max_y]`.
+    /// `[min_x, min_y, max_x, max_y]`. `plot_style` is `monochrome`, `grayscale`, or the name of
+    /// a registered `.ctb` table.
     #[allow(clippy::too_many_arguments)]
     pub fn viewport_cadv(
         &self,
@@ -124,6 +147,7 @@ impl WasmEngine {
         mode: Option<String>,
         layers: Option<String>,
         layout: Option<String>,
+        plot_style: Option<String>,
     ) -> Js<Vec<u8>> {
         let view = match *view {
             [min_x, min_y, max_x, max_y] => Aabb::new(min_x, min_y, max_x, max_y),
@@ -131,10 +155,10 @@ impl WasmEngine {
             _ => Aabb::new(f64::NAN, f64::NAN, f64::NAN, f64::NAN),
         };
         let (tab, mode, layers) = (tab.as_deref(), mode.as_deref(), layers.as_deref());
-        let layout = layout.as_deref();
+        let (layout, plot) = (layout.as_deref(), plot_style.as_deref());
         let cadv = self
             .ws
-            .viewport_cadv(tab, view, px_w, px_h, mode, layers, layout);
+            .viewport_cadv(tab, view, px_w, px_h, mode, layers, layout, plot);
         cadv.map_err(thrown)
     }
 
@@ -210,7 +234,9 @@ impl WasmEngine {
 
     /// `POST /api/export`: the bytes of the export `kind`. `timestamp_utc` is the time now as
     /// `YYYY-MM-DDTHH:MM:SSZ`. `lang` is `"en"` or `"ko"` (defaults to `"ko"` when omitted).
-    /// `layout` is the Paper Space layout a `drawing_pdf` prints.
+    /// `layout` is the Paper Space layout a `drawing_pdf` prints, and `plot_style` what the PDFs
+    /// of the drawing are plotted with.
+    #[allow(clippy::too_many_arguments)]
     pub fn export_bytes(
         &self,
         kind: &str,
@@ -219,12 +245,13 @@ impl WasmEngine {
         timestamp_utc: &str,
         lang: Option<String>,
         layout: Option<String>,
+        plot_style: Option<String>,
     ) -> Js<Vec<u8>> {
         let (scope, tab, lang) = (scope.as_deref(), tab.as_deref(), lang.as_deref());
-        let layout = layout.as_deref();
+        let (layout, plot) = (layout.as_deref(), plot_style.as_deref());
         let bytes = self
             .ws
-            .export_bytes(kind, scope, tab, timestamp_utc, lang, layout);
+            .export_bytes(kind, scope, tab, timestamp_utc, lang, layout, plot);
         bytes.map_err(thrown)
     }
 

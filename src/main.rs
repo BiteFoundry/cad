@@ -11,6 +11,7 @@ use cad::lint::{LintOptions, Severity, lint_drawing, load_lint_rules, write_lint
 use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
+use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg};
 use cad::report::{ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf};
 use cad::sanitize::{SanitizeOptions, write_sanitized};
@@ -102,6 +103,9 @@ enum Command {
         /// Page size for PDF export (a4|a3|letter[:landscape|:portrait]|WxHmm).
         #[arg(long, default_value = "a3", value_parser = parse_page_fit)]
         fit: PageFit,
+        /// Plot style: monochrome, grayscale, or the path of a .ctb table.
+        #[arg(long)]
+        ctb: Option<String>,
     },
     /// Render a drawing to PNG and/or streaming SVG.
     Render {
@@ -124,6 +128,10 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
+        /// Plot style of the PNG, on white paper: monochrome, grayscale, or the path of a .ctb
+        /// table.
+        #[arg(long)]
+        ctb: Option<String>,
     },
     /// Generate A4 DOCX and/or PDF field defect inspection reports from a drawing and markup sidecar.
     Report {
@@ -172,6 +180,9 @@ enum Command {
         /// replaces a file of the same extension inside --root.
         #[arg(long)]
         mcp_allow_write: bool,
+        /// Plot style the viewer starts with: monochrome, grayscale, or the path of a .ctb table.
+        #[arg(long)]
+        ctb: Option<String>,
     },
     /// Extract block attributes (including title blocks) across a drawing or folder into Excel.
     Attrs {
@@ -355,7 +366,7 @@ fn check_output_collisions(inputs: &[&Path], outputs: &[&Path]) -> Result<()> {
 
 fn main() -> Result<()> {
     let Some(cmd) = Cli::parse().cmd else {
-        return run_serve(None, None, 0, true, None, None, false);
+        return run_serve(None, None, 0, true, None, None, false, None);
     };
     match cmd {
         Command::Info {
@@ -398,7 +409,8 @@ fn main() -> Result<()> {
             out,
             input_unit,
             fit,
-        } => run_pdf(&file, &out, input_unit, fit),
+            ctb,
+        } => run_pdf(&file, &out, input_unit, fit, ctb.as_deref()),
         Command::Render {
             file,
             png,
@@ -407,6 +419,7 @@ fn main() -> Result<()> {
             height,
             theme,
             input_unit,
+            ctb,
         } => run_render(
             &file,
             png.as_deref(),
@@ -415,6 +428,7 @@ fn main() -> Result<()> {
             height,
             theme,
             input_unit,
+            ctb.as_deref(),
         ),
         Command::Report {
             file,
@@ -441,7 +455,20 @@ fn main() -> Result<()> {
             root,
             input_unit,
             mcp_allow_write,
-        } => run_serve(file, diff, port, open, root, input_unit, mcp_allow_write),
+            ctb,
+        } => {
+            let ctb = ctb.as_deref();
+            run_serve(
+                file,
+                diff,
+                port,
+                open,
+                root,
+                input_unit,
+                mcp_allow_write,
+                ctb,
+            )
+        }
         Command::Attrs {
             path,
             xlsx,
@@ -510,6 +537,38 @@ fn main() -> Result<()> {
     }
 }
 
+/// What `--ctb` names: `monochrome`, `grayscale`, or the `.ctb` table at a path, under its file
+/// name.
+fn cli_plot_style(ctb: &str) -> Result<(String, PlotStyleSpec)> {
+    let builtin = match ctb {
+        "monochrome" => Some(PlotStyleSpec::Monochrome),
+        "grayscale" => Some(PlotStyleSpec::Grayscale),
+        _ => None,
+    };
+    if let Some(spec) = builtin {
+        return Ok((ctb.to_owned(), spec));
+    }
+    let bytes = std::fs::read(ctb).with_context(|| format!("cannot read {ctb}"))?;
+    let name = Path::new(ctb).file_name().unwrap_or_default();
+    let name = name.to_string_lossy().into_owned();
+    let table = load_ctb_bytes(&name, &bytes)?;
+    Ok((name, table))
+}
+
+/// Read a drawing to plot: with the XREFs and raster images found in its own directory, and with
+/// the `.shx` fonts there registered.
+fn load_with_sidecars(file: &Path, input_unit: Option<Unit>) -> Result<Drawing> {
+    let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    // Without its directory the drawing is not there either, which reading it says.
+    let Ok(scope) = bitefoundry_runtime::PathScope::new(dir, true) else {
+        return cad::load::load_drawing(file, input_unit);
+    };
+    cad::workspace::read_dir_sidecars(dir);
+    cad::workspace::load_drawing_in_scope(file, input_unit, &scope)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_serve(
     file: Option<PathBuf>,
     diff_old: Option<PathBuf>,
@@ -518,7 +577,9 @@ fn run_serve(
     root: Option<PathBuf>,
     input_unit: Option<Unit>,
     mcp_allow_write: bool,
+    ctb: Option<&str>,
 ) -> Result<()> {
+    let plot_style = ctb.map(cli_plot_style).transpose()?;
     let root = match (root, &file) {
         (Some(root), _) => root,
         // The folder itself, so that /mcp does not reach its parent.
@@ -530,7 +591,7 @@ fn run_serve(
         (None, None) => std::env::current_dir()?,
     };
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(cad::serve::run_server(ServeArgs {
+    let args = ServeArgs {
         file,
         diff_old,
         input_unit,
@@ -538,7 +599,8 @@ fn run_serve(
         open,
         root,
         mcp_allow_write,
-    }))
+    };
+    rt.block_on(cad::serve::run_server_plotting(args, plot_style))
 }
 
 fn run_info(file: &Path, input_unit: Option<Unit>, json: bool) -> Result<()> {
@@ -680,11 +742,19 @@ fn run_takeoff(
     Ok(())
 }
 
-fn run_pdf(file: &Path, out: &Path, input_unit: Option<Unit>, fit: PageFit) -> Result<()> {
+fn run_pdf(
+    file: &Path,
+    out: &Path,
+    input_unit: Option<Unit>,
+    fit: PageFit,
+    ctb: Option<&str>,
+) -> Result<()> {
     check_output_collisions(&[file], &[out])?;
-    let drawing = cad::load::load_drawing(file, input_unit)?;
+    let plot_style = ctb.map(cli_plot_style).transpose()?;
+    let drawing = load_with_sidecars(file, input_unit)?;
     let opts = PdfOptions {
         fit,
+        plot_style: plot_style.map_or(PlotStyleSpec::None, |(_, spec)| spec),
         ..PdfOptions::default()
     };
     write_drawing_pdf(&drawing, &opts, out)?;
@@ -692,6 +762,7 @@ fn run_pdf(file: &Path, out: &Path, input_unit: Option<Unit>, fit: PageFit) -> R
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_render(
     file: &Path,
     png_out: Option<&Path>,
@@ -700,6 +771,7 @@ fn run_render(
     height: u32,
     theme: RenderTheme,
     input_unit: Option<Unit>,
+    ctb: Option<&str>,
 ) -> Result<()> {
     if png_out.is_none() && svg_out.is_none() {
         bail!("specify at least one of --png <path> or --svg <path>");
@@ -713,7 +785,8 @@ fn run_render(
     }
     check_output_collisions(&[file], &outputs)?;
 
-    let drawing = cad::load::load_drawing(file, input_unit)?;
+    let plot_style = ctb.map(cli_plot_style).transpose()?;
+    let drawing = load_with_sidecars(file, input_unit)?;
     if let Some(png_dst) = png_out {
         let opts = PngOptions {
             width,
@@ -721,6 +794,7 @@ fn run_render(
             theme,
             bbox: None,
             overlays: Vec::new(),
+            plot_style: plot_style.map_or(PlotStyleSpec::None, |(_, spec)| spec),
         };
         let bytes = render_drawing_png(&drawing, &opts)?;
         std::fs::write(png_dst, bytes)

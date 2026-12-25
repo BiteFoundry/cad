@@ -11,18 +11,20 @@ use cad::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
 use cad::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
-use cad::load::load_drawing_bytes;
+use cad::load::{ResolveFile, load_drawing_bytes_with_resolver};
 use cad::markup::{
     MarkupFile, check_owner_name, encode_field_photo, photos_dir_name, sha256_hex,
     validate_relative_photo_path,
 };
 use cad::model::{FileError, Unit};
+use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
-    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, build_tab_core,
-    dedup_folder_name, export_tab_bytes, folder_upload_name, is_cad_name, pick_entity,
-    resolve_layout, sanitize_name, table_page_json, viewport_cadv,
+    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, add_sidecar_lists,
+    build_tab_core, dedup_folder_name, export_tab_bytes, folder_sidecar_name, folder_upload_name,
+    is_cad_name, pick_entity, register_sidecar, resolve_folder_asset, resolve_layout,
+    resolve_plot_style, sanitize_name, table_page_json, viewport_cadv,
 };
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -79,6 +81,7 @@ fn shown(mode: Option<&str>, layers: Option<&str>, layout: Option<&str>) -> MemR
         layers: layers.map(str::to_owned),
         mode: parse_or_default("mode", mode)?,
         layout: layout.map(str::to_owned),
+        plot_style: None,
     })
 }
 
@@ -110,6 +113,8 @@ pub struct MemWorkspace {
     markups: HashMap<String, Vec<u8>>,
     /// The stored JPEG of each field photo, by `(storage_key, file name)`.
     photos: HashMap<(String, String), Vec<u8>>,
+    /// The `.ctb` tables by file name: registered, or sent with a folder.
+    plot_styles: HashMap<String, PlotStyleSpec>,
 }
 
 /// The folder being sent, file by file.
@@ -118,6 +123,8 @@ struct StagingFolder {
     label: Option<String>,
     /// Each path below the folder, with the bytes of the file.
     files: Vec<(String, Vec<u8>)>,
+    /// The plot style tables, fonts, and images among them, by path below the folder.
+    sidecars: HashMap<String, Arc<[u8]>>,
 }
 
 struct MemTab {
@@ -148,6 +155,28 @@ struct MemFolder {
     /// Every text of every drawing.
     texts: Vec<GrepMatch>,
     errors: Vec<FileError>,
+    /// The other files that a drawing of the folder may name, by path below the folder.
+    sidecars: HashMap<String, Arc<[u8]>>,
+}
+
+/// Finds what the drawing `host` of a folder names as an XREF or a raster image among the
+/// `files` and `sidecars` of that folder.
+fn folder_resolver<'a>(
+    files: &'a [MemFolderEntry],
+    sidecars: &'a HashMap<String, Arc<[u8]>>,
+    host: &'a str,
+) -> impl FnMut(&str) -> Option<(String, Arc<[u8]>)> + 'a {
+    let base_dir = host.rsplit_once('/').map_or("", |(dir, _)| dir);
+    move |req| {
+        let drawings = files.iter().map(|file| file.name.as_str());
+        let names = sidecars.keys().map(String::as_str);
+        let found = resolve_folder_asset(drawings, names, base_dir, req)?;
+        let drawing = files.iter().find(|file| file.name == found);
+        let bytes = drawing
+            .map(|file| &file.bytes)
+            .or_else(|| sidecars.get(found))?;
+        Some((found.to_owned(), bytes.clone()))
+    }
 }
 
 /// A drawing as the page sent it: its file name there, and its bytes.
@@ -158,23 +187,35 @@ type Sent<'a> = (&'a str, Arc<[u8]>);
 /// `<content hash>/<name>`: two revisions with one name stay apart, and the same file sent again
 /// finds its markup. A drawing of the open folder has the `storage_key` of its folder entry.
 /// Either way `/api/info` names that `<content hash>/<name>` as `content_key`, which stays the
-/// same when the page is loaded again: the page keeps saved markup under it.
+/// same when the page is loaded again: the page keeps saved markup under it. `resolve` finds the
+/// XREFs and raster images of a drawing of the open folder, which is read under its path below
+/// the folder; a drawing sent on its own has none.
 fn load_tab(
     new: Sent,
     old: Option<Sent>,
     storage_key: Option<String>,
     unit: Option<Unit>,
+    resolve: Option<&mut ResolveFile>,
 ) -> MemResult<MemTab> {
-    let load = |(sent_as, bytes): &Sent| {
-        let name = sanitize_name(sent_as, "drawing");
+    let in_folder = resolve.is_some();
+    let mut resolve = resolve;
+    let mut load = |(sent_as, bytes): &Sent| {
+        let name = match in_folder {
+            true => (*sent_as).to_owned(),
+            false => sanitize_name(sent_as, "drawing"),
+        };
         if !is_cad_name(&name) {
             let message = format!("{name} is not a .dwg or .dxf drawing");
             return Err(bad_request(message));
         }
-        load_drawing_bytes(&name, bytes, unit).map_err(|e| bad_request(format!("{e:#}")))
+        let loaded = match &mut resolve {
+            Some(resolve) => load_drawing_bytes_with_resolver(&name, bytes, unit, resolve),
+            None => load_drawing_bytes_with_resolver(&name, bytes, unit, &mut |_| None),
+        };
+        loaded.map_err(|e| bad_request(format!("{e:#}")))
     };
     let drawing = load(&new)?;
-    let old_drawing = old.as_ref().map(load).transpose()?;
+    let old_drawing = old.as_ref().map(&mut load).transpose()?;
     let mut core = build_tab_core(drawing, old_drawing, true);
     let content_key = format!("{}/{}", &sha256_hex(&new.1)[..16], core.file_name);
     core.info["content_key"] = json!(content_key);
@@ -192,6 +233,36 @@ impl MemWorkspace {
     /// Use the font file `bytes` for the text of PDF and report exports, returning its face count.
     pub fn register_font(&mut self, bytes: Vec<u8>) -> MemResult<usize> {
         cad::fonts::register_font_bytes(bytes).map_err(bad_request)
+    }
+
+    /// `POST /api/plot-style`: keep a `.ctb` table under its file name, which `plot_style` then
+    /// names for a viewport or an export.
+    pub fn register_plot_style(&mut self, name: &str, bytes: &[u8]) -> MemResult<Value> {
+        let name = sanitize_name(name, "plot.ctb");
+        let table = load_ctb_bytes(&name, bytes).map_err(|e| bad_request(format!("{e:#}")))?;
+        self.plot_styles.insert(name.clone(), table);
+        let mut names: Vec<&String> = self.plot_styles.keys().collect();
+        names.sort_unstable();
+        Ok(json!({ "name": name, "plot_styles": names }))
+    }
+
+    /// `POST /api/fonts/shx`: register an SHX font under its file name, for the text styles that
+    /// name it.
+    pub fn register_shx(&mut self, name: &str, bytes: &[u8]) -> MemResult<Value> {
+        let name = cad::shx::register_shx_bytes(name, bytes).map_err(bad_request)?;
+        Ok(json!({ "name": name, "shx_fonts": cad::shx::registered_shx_names() }))
+    }
+
+    /// `GET /api/image/{tab}/{id}`: the `Content-Type` and the bytes of the PNG or JPEG file of
+    /// the raster image `id`, as `images` of `/api/info` numbers it.
+    pub fn image(&self, tab: Option<&str>, id: usize) -> MemResult<(&'static str, Arc<[u8]>)> {
+        let image = self.tab(tab)?.core.drawing.images.get(id);
+        let image = image.ok_or_else(|| not_found(format!("no image {id}")))?;
+        Ok((image.mime, image.bytes.clone()))
+    }
+
+    fn plot_style(&self, plot_style: Option<&str>) -> MemResult<PlotStyleSpec> {
+        resolve_plot_style(plot_style, &self.plot_styles).map_err(bad_request)
     }
 
     /// `GET /api/workspace`.
@@ -213,10 +284,12 @@ impl MemWorkspace {
                 "files": folder.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
             })
         };
-        json!({
+        let mut workspace = json!({
             "tabs": self.tabs.iter().map(tab).collect::<Vec<_>>(),
             "folder": self.folder.as_ref().map(folder),
-        })
+        });
+        add_sidecar_lists(&mut workspace, &self.plot_styles);
+        workspace
     }
 
     /// Give `tab` the next id and put it at `index`.
@@ -248,7 +321,7 @@ impl MemWorkspace {
 
     /// `POST /api/open` with `file`: open one drawing as a tab.
     pub fn open_file(&mut self, name: &str, bytes: &[u8]) -> MemResult<Value> {
-        let tab = load_tab((name, bytes.into()), None, None, None)?;
+        let tab = load_tab((name, bytes.into()), None, None, None, None)?;
         Ok(self.opened(tab))
     }
 
@@ -261,7 +334,7 @@ impl MemWorkspace {
         new_bytes: &[u8],
     ) -> MemResult<Value> {
         let old = (old_name, old_bytes.into());
-        let tab = load_tab((new_name, new_bytes.into()), Some(old), None, None)?;
+        let tab = load_tab((new_name, new_bytes.into()), Some(old), None, None, None)?;
         Ok(self.opened(tab))
     }
 
@@ -271,20 +344,26 @@ impl MemWorkspace {
     pub fn begin_folder(&mut self, folder_name: Option<String>) {
         self.staging_folder = Some(StagingFolder {
             label: folder_name,
-            files: Vec::new(),
+            ..StagingFolder::default()
         });
     }
 
     /// One file of the folder being sent, under its `path` below the folder.
     pub fn push_folder_file(&mut self, path: &str, bytes: Vec<u8>) {
         let staging = self.staging_folder.get_or_insert_default();
-        staging.files.push((path.to_owned(), bytes));
+        match folder_sidecar_name(path) {
+            Some(name) => drop(staging.sidecars.insert(name, bytes.into())),
+            None => staging.files.push((path.to_owned(), bytes)),
+        }
     }
 
-    /// Open the folder that was sent, reading every drawing once for its attributes and its texts.
-    /// The folder that was open stays when none of the files is a drawing.
+    /// Open the folder that was sent, reading every drawing once for its attributes and its texts,
+    /// with the XREFs and raster images it names among the files of the folder. The `.shx` fonts
+    /// and `.ctb` tables of the folder are registered. The folder that was open stays when none of
+    /// the files is a drawing.
     pub fn finish_folder(&mut self) -> MemResult<Value> {
-        let StagingFolder { label, files: sent } = self.staging_folder.take().unwrap_or_default();
+        let staging = self.staging_folder.take().unwrap_or_default();
+        let (label, sent, sidecars) = (staging.label, staging.files, staging.sidecars);
         self.next_folder_seq += 1;
         let seq = self.next_folder_seq;
         let mut files: Vec<MemFolderEntry> = Vec::new();
@@ -307,9 +386,14 @@ impl MemWorkspace {
         if files.is_empty() {
             return Err(bad_request("no .dwg or .dxf drawing was sent"));
         }
+        for (name, bytes) in &sidecars {
+            self.plot_styles.extend(register_sidecar(name, bytes));
+        }
         let (mut rows, mut texts, mut errors) = (Vec::new(), Vec::new(), Vec::new());
         for file in &files {
-            match load_drawing_bytes(&file.name, &file.bytes, None) {
+            let mut resolve = folder_resolver(&files, &sidecars, &file.name);
+            let (name, bytes) = (&file.name, &file.bytes);
+            match load_drawing_bytes_with_resolver(name, bytes, None, &mut resolve) {
                 Ok(drawing) => {
                     rows.extend(drawing_attr_rows(&file.name, &drawing));
                     texts.extend(collect_drawing_texts(&file.name, &drawing));
@@ -326,6 +410,7 @@ impl MemWorkspace {
             texts,
             errors,
             files,
+            sidecars,
         });
         Ok(json!({ "opened_tab": null, "workspace": self.workspace_json() }))
     }
@@ -351,7 +436,13 @@ impl MemWorkspace {
             return Err(bad_request("this tab does not compare two drawings"));
         };
         let old = (tab.core.file_name.as_str(), tab.source_bytes.clone());
-        let swapped = load_tab((old_name, old_bytes.clone()), Some(old), None, tab.unit)?;
+        let swapped = load_tab(
+            (old_name, old_bytes.clone()),
+            Some(old),
+            None,
+            tab.unit,
+            None,
+        )?;
         self.tabs.remove(at);
         let tab_id = self.insert(at, swapped);
         Ok(json!({ "tab_id": tab_id, "workspace": self.workspace_json() }))
@@ -374,7 +465,23 @@ impl MemWorkspace {
             .old_file_name
             .as_deref()
             .zip(tab.old_source_bytes.clone());
-        let mut reloaded = load_tab(new, old, Some(tab.storage_key.clone()), Some(unit))?;
+        // A drawing of the open folder is read again with what it names there.
+        let entry = self.folder.as_ref().and_then(|folder| {
+            let mut files = folder.files.iter();
+            Some((
+                folder,
+                files.find(|file| file.storage_key == tab.storage_key)?,
+            ))
+        });
+        let key = Some(tab.storage_key.clone());
+        let mut reloaded = match entry {
+            Some((folder, entry)) => {
+                let mut resolve = folder_resolver(&folder.files, &folder.sidecars, &entry.name);
+                let new = (entry.name.as_str(), new.1);
+                load_tab(new, old, key, Some(unit), Some(&mut resolve))?
+            }
+            None => load_tab(new, old, key, Some(unit), None)?,
+        };
         reloaded.id = id.to_owned();
         reloaded.core.info["tab_id"] = json!(id);
         let info = reloaded.core.info.clone();
@@ -385,8 +492,11 @@ impl MemWorkspace {
     /// `POST /api/folder/open`: open the drawing `file` of the open folder as a tab, or name the
     /// tab that already shows it.
     pub fn open_folder_file(&mut self, file: &str) -> MemResult<Value> {
-        let files = self.folder.iter().flat_map(|folder| &folder.files);
-        let Some(entry) = files.into_iter().find(|entry| entry.name == file) else {
+        let entry = self.folder.as_ref().and_then(|folder| {
+            let entry = folder.files.iter().find(|entry| entry.name == file)?;
+            Some((folder, entry))
+        });
+        let Some((folder, entry)) = entry else {
             return Err(not_found(format!("no {file} in the open folder")));
         };
         let is_open =
@@ -395,7 +505,11 @@ impl MemWorkspace {
             Some(open) => open.id.clone(),
             None => {
                 let key = Some(entry.storage_key.clone());
-                let tab = load_tab((&entry.name, entry.bytes.clone()), None, key, None)?;
+                let sent = (entry.name.as_str(), entry.bytes.clone());
+                let tab = {
+                    let mut resolve = folder_resolver(&folder.files, &folder.sidecars, sent.0);
+                    load_tab(sent, None, key, None, Some(&mut resolve))?
+                };
                 self.insert(self.tabs.len(), tab)
             }
         };
@@ -431,12 +545,15 @@ impl MemWorkspace {
         mode: Option<&str>,
         layers: Option<&str>,
         layout: Option<&str>,
+        plot_style: Option<&str>,
     ) -> MemResult<Vec<u8>> {
         let tab = self.tab(tab)?;
         let (view, shown) = (finite_view(view)?, shown(mode, layers, layout)?);
         let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
-        let cadv = viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN, layout);
-        Ok(cadv)
+        let (core, plot) = (&tab.core, self.plot_style(plot_style)?);
+        Ok(viewport_cadv(
+            core, view, px_w, px_h, &shown, OVERSCAN, layout, &plot,
+        ))
     }
 
     /// `GET /api/pick`.
@@ -604,6 +721,8 @@ impl MemWorkspace {
     /// `POST /api/export`: the bytes of the export `kind`. The attributes of the open folder need
     /// no tab. `timestamp_utc` is the time now as `YYYY-MM-DDTHH:MM:SSZ`, which a `.docx` holds.
     /// `layout` is the Paper Space layout a `drawing_pdf` prints; other kinds do not read it.
+    /// `plot_style` is what the PDFs of the drawing are plotted with.
+    #[allow(clippy::too_many_arguments)]
     pub fn export_bytes(
         &self,
         kind: &str,
@@ -612,6 +731,7 @@ impl MemWorkspace {
         timestamp_utc: &str,
         lang: Option<&str>,
         layout: Option<&str>,
+        plot_style: Option<&str>,
     ) -> MemResult<Vec<u8>> {
         let kind: ExportKind = parse("kind", kind)?;
         let scope = parse_or_default("scope", scope)?;
@@ -635,7 +755,8 @@ impl MemWorkspace {
         };
         let layout = layout.filter(|_| kind == ExportKind::DrawingPdf);
         let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
-        let bytes = export_tab_bytes(kind, &tab.core, layout, &report, markup, photo);
+        let plot = self.plot_style(plot_style)?;
+        let bytes = export_tab_bytes(kind, &tab.core, layout, &report, &plot, markup, photo);
         bytes.map_err(|e| match e {
             ExportError::BadRequest(message) => bad_request(message),
             ExportError::Conflict(message) => MemError::new(409, message),

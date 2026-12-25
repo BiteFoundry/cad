@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::body::Bytes;
 use axum::extract::multipart::MultipartError;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Query, State};
+use axum::extract::{
+    DefaultBodyLimit, FromRequest, Multipart, Path as UrlPath, Query, Request, State,
+};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -39,19 +41,23 @@ use crate::attrs::{
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
-use crate::load::load_drawing;
+use crate::load::{load_drawing, load_drawing_bytes_with_resolver};
 use crate::markup::{
     MarkupFile, OwnershipError, SaveCondition, SaveError, load_markup, photos_dir_for,
     resolve_photo_path, save_markup, store_field_photo,
 };
 use crate::mcp::{self, AgentAction, Camera3d, LiveViewerBridge};
-use crate::model::Unit;
+use crate::model::{Drawing, Unit};
+use crate::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use crate::report::{ReportLang, ReportOptions};
+use crate::shx;
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
-    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, build_tab_core,
-    dedup_folder_name, export_tab_bytes, file_name, folder_upload_name, is_cad_name, pick_entity,
-    resolve_layout, sanitize_name, table_page_json, viewport_cadv,
+    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, add_sidecar_lists,
+    build_tab_core, dedup_folder_name, export_tab_bytes, file_name, folder_sidecar_name,
+    folder_upload_name, is_cad_name, load_drawing_in_scope, pick_entity, read_dir_sidecars,
+    register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name,
+    table_page_json, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -104,6 +110,15 @@ pub struct ServeArgs {
 
 /// Start the local hardened CAD viewer HTTP server (`127.0.0.1:<port>`).
 pub async fn run_server(args: ServeArgs) -> Result<()> {
+    run_server_plotting(args, None).await
+}
+
+/// [`run_server`] with the plot style of `--ctb`: `monochrome`, `grayscale`, or a `.ctb` table
+/// under its file name. `/api/workspace` names it as `plot_style`, for the page to start with.
+pub async fn run_server_plotting(
+    args: ServeArgs,
+    plot_style: Option<(String, PlotStyleSpec)>,
+) -> Result<()> {
     let open = args.open;
     let served = match &args.file {
         None => "CAD workspace".to_owned(),
@@ -115,6 +130,13 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
         false => "read-only",
     };
     let server = Server::bind(args).await?;
+    if let Some((name, spec)) = plot_style {
+        let mut state = server.ws.write();
+        if matches!(spec, PlotStyleSpec::Table(_)) {
+            state.plot_styles.insert(name.clone(), spec);
+        }
+        state.plot_style = Some(name);
+    }
     let origin = format!("http://{}", server.addr);
     println!("Serving {served} at {origin} (Ctrl+C to stop)");
     println!("MCP: {origin}/mcp ({access})");
@@ -289,6 +311,12 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/photos/{name}", get(get_photo))
         .route("/api/report", post(post_report))
         .route("/api/export", post(post_export))
+        .route(
+            "/api/plot-style",
+            get(get_plot_styles).post(post_plot_style),
+        )
+        .route("/api/fonts/shx", post(post_shx_font).layer(open_limit))
+        .route("/api/image/{tab}/{id}", get(get_image))
         .route("/api/agent-events", get(get_agent_events))
         .route("/api/agent-info", get(get_agent_info))
         .route("/api/agent-open", post(post_agent_open))
@@ -322,6 +350,10 @@ struct WorkspaceState {
     next_folder_seq: u64,
     tabs: Vec<Arc<TabEntry>>,
     folder: Option<Arc<FolderState>>,
+    /// The `.ctb` tables by file name: uploaded, or found beside a drawing or in a folder.
+    plot_styles: HashMap<String, PlotStyleSpec>,
+    /// What `--ctb` named.
+    plot_style: Option<String>,
 }
 
 struct TabEntry {
@@ -334,6 +366,10 @@ struct TabEntry {
     old_path: Option<PathBuf>,
     /// The unit the drawings were read in, when `--input-unit` or the page chose one.
     unit: Option<Unit>,
+    /// The uploaded folder the drawing was opened from, where its XREFs and images are.
+    folder: Option<Arc<FolderState>>,
+    /// The `.ctb` tables beside a drawing on disk.
+    plot_styles: Vec<(String, PlotStyleSpec)>,
     core: TabCore,
 }
 
@@ -352,6 +388,35 @@ struct FolderState {
     /// Every text of every drawing.
     texts: Vec<GrepMatch>,
     errors: Vec<FileError>,
+    /// The other files of an uploaded folder that a drawing may name, by path below the folder.
+    sidecars: HashMap<String, Arc<[u8]>>,
+    /// The `.ctb` tables of the folder.
+    plot_styles: Vec<(String, PlotStyleSpec)>,
+}
+
+impl FolderState {
+    /// Read the drawing this uploaded folder keeps at `path`, with the XREFs and raster images
+    /// it names among the files of the folder.
+    fn load(&self, path: &Path, input_unit: Option<Unit>) -> Result<Drawing> {
+        let host = self.files.iter().find(|file| file.path == path);
+        let base_dir = host.and_then(|file| file.name.rsplit_once('/'));
+        let base_dir = base_dir.map_or("", |(dir, _)| dir);
+        let mut resolve = |req: &str| {
+            let drawings = self.files.iter().map(|file| file.name.as_str());
+            let sidecars = self.sidecars.keys().map(String::as_str);
+            let found = resolve_folder_asset(drawings, sidecars, base_dir, req)?;
+            if let Some(bytes) = self.sidecars.get(found) {
+                return Some((found.to_owned(), bytes.clone()));
+            }
+            // A drawing is named by where it is kept, as the one being read is.
+            let file = self.files.iter().find(|file| file.name == found)?;
+            let bytes = fs::read(&file.path).ok()?;
+            Some((file.path.display().to_string(), bytes.into()))
+        };
+        let name = path.display().to_string();
+        let bytes = fs::read(path).map_err(|e| anyhow!("cannot read {name}: {e}"))?;
+        load_drawing_bytes_with_resolver(&name, &bytes, input_unit, &mut resolve)
+    }
 }
 
 /// Where this server run keeps uploads. The directory is made by the first upload, and `Drop`
@@ -398,6 +463,7 @@ impl Drop for SessionTempDir {
 impl Workspace {
     fn load(args: &ServeArgs) -> Result<Self> {
         let mut state = WorkspaceState::default();
+        let scope = PathScope::new(&args.root, true)?;
         match &args.file {
             None => {}
             Some(dir) if dir.is_dir() => {
@@ -406,16 +472,17 @@ impl Workspace {
                     "--diff compares two drawings, but {} is a folder",
                     dir.display()
                 );
-                state.folder = Some(Arc::new(local_folder(dir, args.input_unit)?));
+                state.open_folder(local_folder(dir, args.input_unit)?);
             }
             Some(file) => {
-                let tab = load_tab(file, args.diff_old.as_deref(), false, args.input_unit)?;
+                let old = args.diff_old.as_deref();
+                let tab = load_tab(file, old, false, args.input_unit, &scope, None)?;
                 state.insert(0, tab);
             }
         }
         Ok(Self {
             input_unit: args.input_unit,
-            scope: PathScope::new(&args.root, true)?,
+            scope,
             mcp_allow_write: args.mcp_allow_write,
             agent_feed: AgentFeed::default(),
             viewer_state: RwLock::default(),
@@ -493,7 +560,8 @@ impl Workspace {
     fn upload_tab(&self, new: &Sent, old: Option<&Sent>) -> Api<TabEntry> {
         let path = self.store_upload(new)?;
         let old_path = old.map(|old| self.store_upload(old)).transpose()?;
-        load_tab(&path, old_path.as_deref(), true, self.input_unit).map_err(bad_request)
+        let old_path = old_path.as_deref();
+        load_tab(&path, old_path, true, self.input_unit, &self.scope, None).map_err(bad_request)
     }
 
     /// Keep each drawing of an uploaded folder in a directory of its own, so that `A/plan.dwg`
@@ -511,7 +579,13 @@ impl Workspace {
         };
         let mut entries: Vec<FolderEntry> = Vec::new();
         let mut used = HashSet::new();
+        let mut sidecars = HashMap::new();
+        let mut plot_styles = Vec::new();
         for (raw, bytes) in paths.iter().zip(files) {
+            if let Some(name) = folder_sidecar_name(raw) {
+                plot_styles.extend(register_sidecar(&name, bytes));
+                sidecars.insert(name, Arc::from(&bytes[..]));
+            }
             let Some(name) = folder_upload_name(raw) else {
                 continue;
             };
@@ -528,7 +602,9 @@ impl Workspace {
             return Err(ApiError::bad_request("no .dwg or .dxf drawing was sent"));
         }
         let label = label.unwrap_or_else(|| format!("열린 도면 ({}개)", entries.len()));
-        Ok(load_folder(label, true, entries, self.input_unit))
+        let mut folder = load_folder(label, true, entries, self.input_unit);
+        (folder.sidecars, folder.plot_styles) = (sidecars, plot_styles);
+        Ok(folder)
     }
 }
 
@@ -557,8 +633,15 @@ impl WorkspaceState {
         let id = format!("t{}", self.next_id);
         tab.id.clone_from(&id);
         tab.core.info["tab_id"] = json!(id);
+        self.plot_styles.extend(tab.plot_styles.iter().cloned());
         self.tabs.insert(index, Arc::new(tab));
         id
+    }
+
+    /// Make `folder` the open folder, with its `.ctb` tables.
+    fn open_folder(&mut self, folder: FolderState) {
+        self.plot_styles.extend(folder.plot_styles.iter().cloned());
+        self.folder = Some(Arc::new(folder));
     }
 
     /// The tab that shows `path` on its own, not compared with an older revision.
@@ -764,14 +847,25 @@ impl AgentFeed {
 /// Read a drawing, and the older revision it is compared with, into a tab that
 /// [`WorkspaceState::insert`] then gives its id. An upload is known by its file name alone, so
 /// the session directory shows in no error, report, or workbook.
+///
+/// The XREFs and raster images a drawing names are read from the uploaded `folder` it was opened
+/// from, or for a drawing on disk from beside it, inside `scope`. A drawing sent on its own has
+/// nothing beside it. The `.shx` fonts beside a drawing on disk are registered.
 fn load_tab(
     path: &Path,
     old_path: Option<&Path>,
     uploaded: bool,
     input_unit: Option<Unit>,
+    scope: &PathScope,
+    folder: Option<Arc<FolderState>>,
 ) -> Result<TabEntry> {
     let load = |path: &Path| {
-        load_drawing(path, input_unit).map_err(|e| {
+        let loaded = match (&folder, uploaded) {
+            (Some(folder), _) => folder.load(path, input_unit),
+            (None, false) => load_drawing_in_scope(path, input_unit, scope),
+            (None, true) => load_drawing(path, input_unit),
+        };
+        loaded.map_err(|e| {
             if !uploaded {
                 return e;
             }
@@ -786,6 +880,11 @@ fn load_tab(
         canonical_path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
         old_path: old_path.map(Path::to_path_buf),
         unit: input_unit,
+        plot_styles: match path.parent() {
+            Some(dir) if !uploaded => read_dir_sidecars(dir),
+            _ => Vec::new(),
+        },
+        folder,
         core: build_tab_core(drawing, old, uploaded),
     })
 }
@@ -807,7 +906,9 @@ fn local_folder(dir: &Path, input_unit: Option<Unit>) -> Result<FolderState> {
         name => name,
     };
     let entries = files.iter().map(entry).collect();
-    Ok(load_folder(label, false, entries, input_unit))
+    let mut folder = load_folder(label, false, entries, input_unit);
+    folder.plot_styles = read_dir_sidecars(root);
+    Ok(folder)
 }
 
 /// Read every drawing once, on all cores, for its attributes and its texts.
@@ -836,6 +937,8 @@ fn load_folder(
         texts: texts.into_iter().flatten().collect(),
         errors,
         files,
+        sidecars: HashMap::new(),
+        plot_styles: Vec::new(),
     }
 }
 
@@ -857,10 +960,15 @@ fn workspace_json(state: &WorkspaceState) -> Value {
             "files": folder.files.iter().map(|file| &file.name).collect::<Vec<_>>(),
         })
     };
-    json!({
+    let mut workspace = json!({
         "tabs": state.tabs.iter().map(tab).collect::<Vec<_>>(),
         "folder": state.folder.as_ref().map(folder),
-    })
+    });
+    add_sidecar_lists(&mut workspace, &state.plot_styles);
+    if let Some(plot_style) = &state.plot_style {
+        workspace["plot_style"] = json!(plot_style);
+    }
+    workspace
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────────
@@ -924,7 +1032,7 @@ type Sent = (String, Bytes);
 
 enum Opened {
     Tab(Box<TabEntry>),
-    Folder(FolderState),
+    Folder(Box<FolderState>),
 }
 
 fn form_error(e: MultipartError) -> ApiError {
@@ -957,7 +1065,7 @@ async fn post_open(State(ws): State<Arc<Workspace>>, mut form: Multipart) -> Api
     let opened = blocking(move || {
         if texts.get("mode").is_some_and(|mode| mode == "folder") {
             let folder = loader.upload_folder(texts.remove("folder_name"), &paths, &files)?;
-            return Ok(Opened::Folder(folder));
+            return Ok(Opened::Folder(Box::new(folder)));
         }
         let old_and_new = drawings.remove("old").zip(drawings.remove("new"));
         let tab = match (drawings.remove("file"), old_and_new) {
@@ -978,7 +1086,7 @@ async fn post_open(State(ws): State<Arc<Workspace>>, mut form: Multipart) -> Api
             Some(state.insert(end, *tab))
         }
         Opened::Folder(folder) => {
-            state.folder = Some(Arc::new(folder));
+            state.open_folder(*folder);
             None
         }
     };
@@ -1010,9 +1118,11 @@ async fn post_swap(
             "this tab does not compare two drawings",
         ));
     };
+    let loader = ws.clone();
     let swapped = blocking(move || {
-        let (new, old) = (old_path, &original.path);
-        load_tab(&new, Some(old), original.core.uploaded, original.unit).map_err(bad_request)
+        let (new, old, tab) = (old_path, &original.path, &original);
+        let (uploaded, folder) = (tab.core.uploaded, tab.folder.clone());
+        load_tab(&new, Some(old), uploaded, tab.unit, &loader.scope, folder).map_err(bad_request)
     })
     .await?;
     let mut state = ws.write();
@@ -1038,9 +1148,11 @@ async fn post_unit(
         return Err(ApiError::bad_request("unit must be mm, cm, m, in, or ft"));
     };
     let original = ws.tab(Some(&id))?;
+    let loader = ws.clone();
     let mut tab = blocking(move || {
-        let old = original.old_path.as_deref();
-        load_tab(&original.path, old, original.core.uploaded, Some(unit)).map_err(bad_request)
+        let (tab, old) = (&original, original.old_path.as_deref());
+        let (uploaded, folder) = (tab.core.uploaded, tab.folder.clone());
+        load_tab(&tab.path, old, uploaded, Some(unit), &loader.scope, folder).map_err(bad_request)
     })
     .await?;
     let mut state = ws.write();
@@ -1066,7 +1178,7 @@ async fn post_folder_open(
     State(ws): State<Arc<Workspace>>,
     Json(FolderOpen { file }): Json<FolderOpen>,
 ) -> Api<Json<Value>> {
-    let (path, uploaded) = {
+    let (path, folder) = {
         let state = ws.read();
         let folder = state.folder.as_ref();
         let entry = folder.and_then(|folder| folder.files.iter().find(|entry| entry.name == file));
@@ -1077,11 +1189,15 @@ async fn post_folder_open(
             let reply = json!({ "tab_id": tab.id, "workspace": workspace_json(&state) });
             return Ok(Json(reply));
         }
-        (entry.path.clone(), folder.uploaded)
+        (entry.path.clone(), folder.clone())
     };
-    let input_unit = ws.input_unit;
-    let tab =
-        blocking(move || load_tab(&path, None, uploaded, input_unit).map_err(bad_request)).await?;
+    let loader = ws.clone();
+    let tab = blocking(move || {
+        let (uploaded, unit) = (folder.uploaded, loader.input_unit);
+        let folder = uploaded.then_some(folder);
+        load_tab(&path, None, uploaded, unit, &loader.scope, folder).map_err(bad_request)
+    })
+    .await?;
     let mut state = ws.write();
     // A double click sends this twice: the request that loaded second names the first one's tab.
     let tab_id = match state.plain_tab(&tab.path) {
@@ -1176,7 +1292,8 @@ async fn post_agent_open(
                 return Ok(Err(reply));
             }
         }
-        let tab = load_tab(&path, None, false, loader.input_unit).map_err(bad_request)?;
+        let unit = loader.input_unit;
+        let tab = load_tab(&path, None, false, unit, &loader.scope, None).map_err(bad_request)?;
         Ok(Ok(tab))
     })
     .await?;
@@ -1241,11 +1358,15 @@ async fn get_viewport(
         params.max_y,
     ))?;
     let (px_w, px_h) = (params.px_w, params.px_h);
+    let plot_style = resolve_plot_style(shown.plot_style.as_deref(), &ws.read().plot_styles);
+    let plot_style = plot_style.map_err(ApiError::bad_request)?;
     let pack = move || {
         let layout = resolve_layout(&tab.core.drawing, shown.layout.as_deref());
         let layout = layout.map_err(ApiError::bad_request)?;
-        let cadv = viewport_cadv(&tab.core, view, px_w, px_h, &shown, OVERSCAN, layout);
-        Ok(cadv)
+        let (core, plot) = (&tab.core, &plot_style);
+        Ok(viewport_cadv(
+            core, view, px_w, px_h, &shown, OVERSCAN, layout, plot,
+        ))
     };
     let bytes = blocking(pack).await?;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response())
@@ -1444,20 +1565,100 @@ struct ExportParams {
     lang: ReportLang,
     /// The Paper Space layout a `drawing_pdf` prints; other kinds do not read it.
     layout: Option<String>,
+    /// The plot style of the PDFs of the drawing, as `/api/viewport` reads it. The JSON field
+    /// `plot_style` of the body says the same.
+    plot_style: Option<String>,
 }
 
 async fn post_export(
     State(ws): State<Arc<Workspace>>,
-    Query(ExportParams {
-        kind,
-        scope,
-        tab,
-        lang,
-        layout,
-    }): Query<ExportParams>,
+    Query(mut params): Query<ExportParams>,
+    body: Bytes,
 ) -> Api<Response> {
-    let layout = layout.filter(|_| kind == ExportKind::DrawingPdf);
-    export(&ws, kind, scope, tab.as_deref(), lang, layout, "cad-export").await
+    params.layout = (params.layout).filter(|_| params.kind == ExportKind::DrawingPdf);
+    let body: Option<Value> = serde_json::from_slice(&body).ok();
+    let field = body.and_then(|body| Some(body["plot_style"].as_str()?.to_owned()));
+    params.plot_style = field.or(params.plot_style);
+    export(&ws, params, "cad-export").await
+}
+
+#[derive(Debug, Deserialize)]
+struct NameParam {
+    name: Option<String>,
+}
+
+/// The file an upload was sent as: the `file` field of a form, or the body, which `?name=` names.
+async fn sent_file(name: Option<String>, request: Request) -> Api<Sent> {
+    let content_type = request.headers().get(header::CONTENT_TYPE);
+    let is_form = content_type
+        .and_then(|sent| sent.to_str().ok())
+        .is_some_and(|sent| sent.starts_with("multipart/form-data"));
+    if !is_form {
+        let body = Bytes::from_request(request, &()).await;
+        let body = body.map_err(|e| ApiError::bad_request(e.to_string()))?;
+        return Ok((name.unwrap_or_default(), body));
+    }
+    let form = Multipart::from_request(request, &()).await;
+    let mut form = form.map_err(|e| ApiError::bad_request(e.to_string()))?;
+    while let Some(field) = form.next_field().await.map_err(form_error)? {
+        if field.name() == Some("file") {
+            let sent_as = field.file_name().unwrap_or_default().to_owned();
+            let bytes = field.bytes().await.map_err(form_error)?;
+            return Ok((name.unwrap_or(sent_as), bytes));
+        }
+    }
+    Err(ApiError::bad_request("expected the field: file"))
+}
+
+fn plot_style_names(state: &WorkspaceState) -> Vec<&String> {
+    let mut names: Vec<&String> = state.plot_styles.keys().collect();
+    names.sort_unstable();
+    names
+}
+
+async fn get_plot_styles(State(ws): State<Arc<Workspace>>) -> Json<Value> {
+    Json(json!({ "plot_styles": plot_style_names(&ws.read()) }))
+}
+
+/// Keep a `.ctb` table under its file name, which `plot_style` then names in `/api/viewport`
+/// and `/api/export`.
+async fn post_plot_style(
+    State(ws): State<Arc<Workspace>>,
+    Query(NameParam { name }): Query<NameParam>,
+    request: Request,
+) -> Api<Json<Value>> {
+    let (name, bytes) = sent_file(name, request).await?;
+    let name = sanitize_name(&name, "plot.ctb");
+    let table = load_ctb_bytes(&name, &bytes).map_err(bad_request)?;
+    let mut state = ws.write();
+    state.plot_styles.insert(name.clone(), table);
+    Ok(Json(
+        json!({ "name": name, "plot_styles": plot_style_names(&state) }),
+    ))
+}
+
+/// Register an SHX font under its file name, for the text styles that name it.
+async fn post_shx_font(
+    Query(NameParam { name }): Query<NameParam>,
+    request: Request,
+) -> Api<Json<Value>> {
+    let (name, bytes) = sent_file(name, request).await?;
+    let name = shx::register_shx_bytes(&name, &bytes).map_err(ApiError::bad_request)?;
+    Ok(Json(
+        json!({ "name": name, "shx_fonts": shx::registered_shx_names() }),
+    ))
+}
+
+/// The PNG or JPEG file of the raster image `id` of a tab, as `images` of `/api/info` numbers it.
+async fn get_image(
+    State(ws): State<Arc<Workspace>>,
+    UrlPath((tab, id)): UrlPath<(String, usize)>,
+) -> Api<Response> {
+    let tab = ws.tab(Some(&tab))?;
+    let Some(image) = tab.core.drawing.images.get(id) else {
+        return Err(ApiError::not_found(format!("no image {id}")));
+    };
+    Ok(([(header::CONTENT_TYPE, image.mime)], image.bytes.to_vec()).into_response())
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1483,16 +1684,15 @@ async fn post_report(
         ReportFormat::Docx => ExportKind::ReportDocx,
         ReportFormat::Pdf => ExportKind::ReportPdf,
     };
-    export(
-        &ws,
+    let params = ExportParams {
         kind,
-        Scope::Tab,
-        tab.as_deref(),
+        scope: Scope::Tab,
+        tab,
         lang,
-        None,
-        "inspection-report",
-    )
-    .await
+        layout: None,
+        plot_style: None,
+    };
+    export(&ws, params, "inspection-report").await
 }
 
 /// What an export prints: a tab, or the attributes of the open folder, which need no tab.
@@ -1503,20 +1703,22 @@ enum Exported {
 
 /// The download is named `<download>.<extension>` in plain ASCII, which every header accepts; the
 /// browser names the saved file after the drawing.
-async fn export(
-    ws: &Workspace,
-    kind: ExportKind,
-    scope: Scope,
-    tab: Option<&str>,
-    lang: ReportLang,
-    layout: Option<String>,
-    download: &str,
-) -> Api<Response> {
+async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Response> {
+    let ExportParams {
+        kind,
+        scope,
+        tab,
+        lang,
+        layout,
+        plot_style,
+    } = params;
     let exported = if kind == ExportKind::AttrsXlsx && scope == Scope::Folder {
         Exported::FolderAttrs(ws.attrs(scope, None)?)
     } else {
-        Exported::Tab(ws.tab(tab)?)
+        Exported::Tab(ws.tab(tab.as_deref())?)
     };
+    let plot_style = resolve_plot_style(plot_style.as_deref(), &ws.read().plot_styles);
+    let plot_style = plot_style.map_err(ApiError::bad_request)?;
     let (extension, content_type) = kind.file_type();
     let bytes = blocking(move || match &exported {
         Exported::FolderAttrs(report) => attrs_xlsx_bytes_with_lang(report, lang).map_err(internal),
@@ -1529,7 +1731,8 @@ async fn export(
             };
             let layout = resolve_layout(&tab.core.drawing, layout.as_deref());
             let layout = layout.map_err(ApiError::bad_request)?;
-            let bytes = export_tab_bytes(kind, &tab.core, layout, &report, markup, photo);
+            let core = &tab.core;
+            let bytes = export_tab_bytes(kind, core, layout, &report, &plot_style, markup, photo);
             bytes.map_err(|e| match e {
                 ExportError::BadRequest(message) => ApiError::bad_request(message),
                 ExportError::Conflict(message) => ApiError::conflict(message),

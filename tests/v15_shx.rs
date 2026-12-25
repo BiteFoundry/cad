@@ -1,12 +1,9 @@
-#[path = "../src/shx.rs"]
-mod shx;
-
 // v0.15 SHX stroke fonts: synthetic `shapes`, `unifont`, and `bigfont` files, every pen command, and
 // the registry a text style's fonts are looked up in. No font file is bundled.
 
 use std::f64::consts::FRAC_PI_8;
 
-use shx::{
+use cad::shx::{
     ShxFont, ShxStrokes, clear_shx_registry, layout_text_with_fonts, register_shx_bytes,
     registered_shx_names, shape_text_strokes,
 };

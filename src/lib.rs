@@ -20,6 +20,7 @@ pub mod sanitize;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
 pub mod sheets;
+pub mod shx;
 pub mod spatial;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spike;

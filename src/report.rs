@@ -363,6 +363,7 @@ fn render(
         theme: RenderTheme::Light,
         bbox,
         overlays,
+        ..PngOptions::default()
     };
     Picture::new(render_drawing_png(drawing, &opts)?)
 }

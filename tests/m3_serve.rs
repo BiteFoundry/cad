@@ -296,6 +296,7 @@ fn ground_info_and_viewport_match_the_drawing() {
             px_h: 900,
             visible_layers: None,
             overscan: 1.3,
+            plot_style: Default::default(),
         },
     );
     assert_eq!(reply.body[..48], expected[..48]);

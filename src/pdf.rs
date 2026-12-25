@@ -12,7 +12,8 @@ use bitefoundry_runtime::write_atomic_config;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Wrap, fontdb};
 use krilla::Document;
 use krilla::color::rgb;
-use krilla::geom::{Path as PdfPath, PathBuilder, Point as PdfPoint, Transform};
+use krilla::geom::{Path as PdfPath, PathBuilder, Point as PdfPoint, Size, Transform};
+use krilla::image::Image;
 use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
@@ -23,9 +24,10 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 use crate::diff::{DiffCluster, DiffLeaf, DiffReport, DiffStatus};
 use crate::geom;
 use crate::model::{
-    Drawing, EffectiveStyle, EntityKind, LayoutSpace, ResolvedLineType, Rgba, Unit,
+    Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba, Unit,
 };
-use crate::render::paper_ink;
+use crate::plot_style::{PlotStyleSpec, apply_plot_style};
+use crate::render::{image_to_world, paper_ink, shx_strokes};
 use crate::report::ReportLang;
 use crate::sheets::DetectedSheet;
 use crate::spatial::{self, Aabb, Affine2d, Point, VisitedLeaf};
@@ -156,6 +158,8 @@ pub struct PdfOptions {
     pub title: Option<String>,
     /// Language of the title block and the Diff legend.
     pub lang: ReportLang,
+    /// How the indexed colors of a drawing are plotted. A Diff is never plotted.
+    pub plot_style: PlotStyleSpec,
 }
 
 /// English labels, as the CLI and MCP print them; [`ReportLang`] itself defaults to Korean.
@@ -165,6 +169,7 @@ impl Default for PdfOptions {
             fit: PageFit::default(),
             title: None,
             lang: ReportLang::En,
+            plot_style: PlotStyleSpec::None,
         }
     }
 }
@@ -188,7 +193,7 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
             return;
         }
         bbox = bbox.union(leaf.world_bbox);
-        shapes.push(leaf_shape(&leaf, leaf.xform));
+        shapes.push(leaf_shape(drawing, &leaf, leaf.xform, &opts.plot_style));
     });
     let file = file_name(&drawing.source_path);
     let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
@@ -231,7 +236,7 @@ pub(crate) fn clipped_model_sheet<'a>(
     let mut shapes = Vec::new();
     spatial::walk_viewport(drawing, clip, 0.0, &mut |leaf| {
         if leaf.style.visible {
-            shapes.push(leaf_shape(&leaf, leaf.xform));
+            shapes.push(leaf_shape(drawing, &leaf, leaf.xform, &opts.plot_style));
         }
     });
     let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
@@ -259,15 +264,40 @@ pub(crate) fn clipped_model_sheet<'a>(
     }
 }
 
-/// A leaf placed by `xform`, in the ink it prints with.
-fn leaf_shape<'a>(leaf: &VisitedLeaf<'a>, xform: Affine2d) -> Shape<'a> {
+/// The pen `style` prints with: as `plot_style` plots it, which is final, else as ink on white
+/// paper.
+fn plot_pen(style: &EffectiveStyle, plot_style: &PlotStyleSpec) -> Pen {
+    let (style, is_plot_styled) = apply_plot_style(style, plot_style, Rgba::WHITE);
+    let rgba = if is_plot_styled {
+        style.rgba
+    } else {
+        paper_ink(style.rgba)
+    };
+    Pen::new(&style, rgba, 1.0)
+}
+
+/// A leaf of `drawing` placed by `xform`, in the ink it prints with.
+fn leaf_shape<'a>(
+    drawing: &'a Drawing,
+    leaf: &VisitedLeaf<'a>,
+    xform: Affine2d,
+    plot_style: &PlotStyleSpec,
+) -> Shape<'a> {
+    let kind = &leaf.entity.kind;
     // Pattern hatches print as a tint so the linework and text under them stay legible.
-    let is_pattern = matches!(leaf.entity.kind, EntityKind::Hatch { solid: false, .. });
+    let is_pattern = matches!(kind, EntityKind::Hatch { solid: false, .. });
+    let image = match kind {
+        EntityKind::RasterImage { image_id, .. } => drawing.images.get(*image_id as usize),
+        _ => None,
+    };
     Shape {
-        kind: &leaf.entity.kind,
+        kind,
         xform,
-        pen: Pen::new(&leaf.style, paper_ink(leaf.style.rgba), 1.0),
+        pen: plot_pen(&leaf.style, plot_style),
         fill_opacity: if is_pattern { 0.25 } else { 1.0 },
+        strokes: shx_strokes(drawing, kind, xform),
+        image,
+        mask_frame: drawing.wipeout_frame == 1,
     }
 }
 
@@ -303,7 +333,8 @@ pub(crate) fn layout_sheet<'a>(
             let mut shapes = Vec::new();
             spatial::walk_viewport(drawing, model_view, 0.0, &mut |leaf| {
                 if leaf.style.visible && !vp.is_layer_frozen(&leaf.style.layer) {
-                    shapes.push(leaf_shape(&leaf, leaf.xform.then(vp.model_to_paper)));
+                    let on_paper = leaf.xform.then(vp.model_to_paper);
+                    shapes.push(leaf_shape(drawing, &leaf, on_paper, &opts.plot_style));
                 }
             });
             shapes
@@ -312,7 +343,7 @@ pub(crate) fn layout_sheet<'a>(
         };
         let style = spatial::resolve_effective_style(drawing, &vp.style, None);
         let frame = (vp.visible && style.visible)
-            .then(|| (vp.clip_rect, Pen::new(&style, paper_ink(style.rgba), 1.0)));
+            .then(|| (vp.clip_rect, plot_pen(&style, &opts.plot_style)));
         if !shapes.is_empty() || frame.is_some() {
             passes.push(Pass {
                 clip: vp.active.then_some(vp.clip_rect),
@@ -325,7 +356,7 @@ pub(crate) fn layout_sheet<'a>(
     let mut shapes = Vec::new();
     spatial::walk_layout_leaves(drawing, layout, &mut |leaf| {
         if leaf.style.visible {
-            shapes.push(leaf_shape(&leaf, leaf.xform));
+            shapes.push(leaf_shape(drawing, &leaf, leaf.xform, &opts.plot_style));
         }
     });
     passes.push(Pass {
@@ -386,6 +417,9 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
                     xform: leaf.xform,
                     pen: Pen::new(&leaf.style, rgba, width_factor),
                     fill_opacity: 0.25,
+                    strokes: None,
+                    image: None,
+                    mask_frame: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -569,6 +603,12 @@ struct Shape<'a> {
     xform: Affine2d,
     pen: Pen,
     fill_opacity: f32,
+    /// The strokes of a text whose SHX fonts are registered, placed by `xform`.
+    strokes: Option<Vec<(Point, Point)>>,
+    /// The file a `RasterImage` shows.
+    image: Option<&'a EmbeddedImage>,
+    /// Whether the boundary of a wipeout is printed.
+    mask_frame: bool,
 }
 
 struct Field {
@@ -845,8 +885,79 @@ fn stroke_rect(s: &mut Surface, r: Aabb, stroke: Stroke) {
     }
 }
 
-/// Draw one pass: hatch fills in drawing order, then batched linework, then text on top.
+/// Draw one pass in drawing order, as runs that each end with a wipeout: the run is drawn, then
+/// the wipeout masks it in the white of the paper.
 fn draw_shapes(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: Affine2d) {
+    for run in shapes.split_inclusive(|shape| matches!(shape.kind, EntityKind::Wipeout { .. })) {
+        draw_run(s, text, run, to_page);
+        let Some(mask) = run.last() else { continue };
+        let EntityKind::Wipeout { boundary } = mask.kind else {
+            continue;
+        };
+        let xform = mask.xform.then(to_page);
+        let pts: Vec<Point> = boundary.iter().map(|&p| xform.apply(p)).collect();
+        let mut path = PathBuilder::new();
+        add_contour(&mut path, &pts, true);
+        let Some(path) = path.finish() else { continue };
+        s.set_stroke(None);
+        s.set_fill(Some(fill(Rgba::WHITE, 1.0, FillRule::NonZero)));
+        s.draw_path(&path);
+        if mask.mask_frame {
+            stroke_path(s, &path, mask.pen.stroke());
+        }
+    }
+}
+
+/// The picture of a `RasterImage`, inside its clip polygon when it has one. A file that is not
+/// the PNG or JPEG it is named as is left out.
+fn draw_image(s: &mut Surface, shape: &Shape, to_page: Affine2d) {
+    let EntityKind::RasterImage {
+        origin,
+        u_vec,
+        v_vec,
+        size_px,
+        clip,
+        ..
+    } = shape.kind
+    else {
+        return;
+    };
+    let Some(file) = shape.image else { return };
+    let data = file.bytes.to_vec().into();
+    let image = match file.mime {
+        "image/png" => Image::from_png(data, true),
+        _ => Image::from_jpeg(data, true),
+    };
+    let size = Size::from_wh(size_px.0 as f32, size_px.1 as f32);
+    let (Ok(image), Some(size)) = (image, size) else {
+        return;
+    };
+    let xform = shape.xform.then(to_page);
+    let clip = clip.as_ref().and_then(|clip| {
+        let pts: Vec<Point> = clip.iter().map(|&p| xform.apply(p)).collect();
+        let mut path = PathBuilder::new();
+        add_contour(&mut path, &pts, true);
+        path.finish()
+    });
+    if let Some(clip) = &clip {
+        s.push_clip_path(clip, &FillRule::NonZero);
+    }
+    let m = image_to_world(*origin, *u_vec, *v_vec, f64::from(size_px.1)).then(xform);
+    let [a, b, c, d, tx, ty] = [m.a, m.b, m.c, m.d, m.tx, m.ty].map(|v| v as f32);
+    s.push_transform(&Transform::from_row(a, c, b, d, tx, ty));
+    s.draw_image(image, size);
+    s.pop();
+    if clip.is_some() {
+        s.pop();
+    }
+}
+
+/// Draw one run: images, then hatch fills in drawing order, then batched linework, then text on
+/// top.
+fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: Affine2d) {
+    for shape in shapes {
+        draw_image(s, shape, to_page);
+    }
     let mut strokes: BTreeMap<(u32, u32, u8), (Pen, PathBuilder)> = BTreeMap::new();
     let mut batch = |pen: Pen, pts: &[Point], closed: bool| {
         let (_, path) = strokes
@@ -855,6 +966,16 @@ fn draw_shapes(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page
         add_contour(path, pts, closed);
     };
     for shape in shapes {
+        if let Some(text_strokes) = &shape.strokes {
+            let pen = Pen {
+                linetype: ResolvedLineType::Solid,
+                ..shape.pen
+            };
+            for &(a, b) in text_strokes {
+                batch(pen, &[to_page.apply(a), to_page.apply(b)], false);
+            }
+            continue;
+        }
         let xform = shape.xform.then(to_page);
         let EntityKind::Hatch { style, loops, .. } = shape.kind else {
             if let Some((pts, closed)) = flatten_curve(shape.kind, xform) {
@@ -887,7 +1008,7 @@ fn draw_shapes(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page
             stroke_path(s, &path, pen.stroke());
         }
     }
-    for shape in shapes {
+    for shape in shapes.iter().filter(|shape| shape.strokes.is_none()) {
         text.draw_entity(s, shape, to_page);
     }
 }

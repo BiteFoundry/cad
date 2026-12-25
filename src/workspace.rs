@@ -2,7 +2,7 @@
 //! `crates/cad-wasm`: loading a tab, `/api/info`, viewport packing, picking, exports, and the names
 //! uploads are kept under.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -17,14 +17,15 @@ use crate::lint::{LintOptions, LintReport, lint_drawing, lint_xlsx_bytes_with_la
 use crate::markup::{MarkupFile, OwnershipError};
 use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, Unit};
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
+use crate::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use crate::render::{
     ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
 };
 use crate::report::{ReportOptions, diff_docx_bytes, inspection_docx_bytes, inspection_pdf_bytes};
 use crate::sheets::{SheetReport, detect_sheets, sheets_pdf_bytes, sheets_xlsx_bytes_with_lang};
 use crate::spatial::{
-    Aabb, Affine2d, Point, VisitedLeaf, intersect_aabb, view_in, walk_layout_leaves,
-    walk_layout_viewport, walk_viewport,
+    Aabb, Affine2d, Point, VisitedLeaf, intersect_aabb, view_in, walk_all_leaves,
+    walk_layout_leaves, walk_layout_viewport, walk_viewport,
 };
 use crate::tables::{TableReport, extract_tables, tables_xlsx_bytes};
 use crate::takeoff::{
@@ -50,6 +51,26 @@ pub struct Visibility {
     /// A Paper Space layout by name; Model Space when left out, empty, or `Model`.
     #[serde(default)]
     pub layout: Option<String>,
+    /// The plot style `/api/viewport` draws with, as [`resolve_plot_style`] reads it.
+    #[serde(default)]
+    pub plot_style: Option<String>,
+}
+
+/// The plot style a request names: none when left out, empty, or `none`; `monochrome`;
+/// `grayscale`; or one of the `uploaded` `.ctb` tables by its file name.
+pub fn resolve_plot_style(
+    param: Option<&str>,
+    uploaded: &HashMap<String, PlotStyleSpec>,
+) -> std::result::Result<PlotStyleSpec, String> {
+    match param {
+        None | Some("") | Some("none") => Ok(PlotStyleSpec::None),
+        Some("monochrome") => Ok(PlotStyleSpec::Monochrome),
+        Some("grayscale") => Ok(PlotStyleSpec::Grayscale),
+        Some(name) => {
+            let table = uploaded.get(name).cloned();
+            table.ok_or_else(|| format!("unknown plot style: {name}"))
+        }
+    }
 }
 
 impl Visibility {
@@ -257,6 +278,12 @@ pub fn info_json(
         "world_bbox": world_bbox.map(bbox_json),
         "layers": layers.collect::<Vec<_>>(),
         "takeoff": takeoff,
+        "default_ctb": default_ctb(drawing),
+        "unresolved_xrefs": drawing.unresolved_xrefs.iter().map(|xref| {
+            json!({ "block": xref.block, "path": xref.path })
+        }).collect::<Vec<_>>(),
+        "unresolved_images": drawing.unresolved_images,
+        "images": image_placements(drawing),
     });
     if let Some((old, report)) = diff {
         let layers = report.by_layer.keys().map(|name| {
@@ -271,6 +298,54 @@ pub fn info_json(
         info["text_changes"] = json!(report.text_changes);
     }
     info
+}
+
+/// The `.ctb` table that the first layout to name one plots with.
+fn default_ctb(drawing: &Drawing) -> Option<&SmolStr> {
+    let sheets = drawing
+        .layouts
+        .iter()
+        .filter_map(|l| l.plot_style_sheet.as_ref());
+    sheets
+        .into_iter()
+        .find(|sheet| sheet.to_ascii_lowercase().ends_with(".ctb"))
+}
+
+/// Where Model Space shows each raster image, through the INSERTs around it: `id` is what
+/// `GET /api/image/{tab}/{id}` serves, a pixel is `u_vec` wide and `v_vec` high from the
+/// lower-left corner `origin`, and `clip` is the shown polygon when not the whole image.
+fn image_placements(drawing: &Drawing) -> Vec<Value> {
+    let mut placements = Vec::new();
+    walk_all_leaves(drawing, &mut |leaf| {
+        let EntityKind::RasterImage {
+            origin,
+            u_vec,
+            v_vec,
+            size_px,
+            clip,
+            image_id,
+        } = &leaf.entity.kind
+        else {
+            return;
+        };
+        let Some(image) = drawing.images.get(*image_id as usize) else {
+            return;
+        };
+        let m = leaf.xform;
+        let at = |p: Point| {
+            let p = m.apply(p);
+            [p.x, p.y]
+        };
+        let along = |v: Point| [m.a * v.x + m.b * v.y, m.c * v.x + m.d * v.y];
+        let clip = clip.as_ref();
+        placements.push(json!({
+            "id": image_id, "mime": image.mime, "origin": at(*origin),
+            "u_vec": along(*u_vec), "v_vec": along(*v_vec), "size_px": size_px,
+            "clip": clip.map(|clip| clip.iter().map(|&p| at(p)).collect::<Vec<_>>()),
+            "layer": leaf.style.layer,
+        }));
+    });
+    placements
 }
 
 pub(crate) fn file_name(path: &Path) -> String {
@@ -337,7 +412,9 @@ pub fn table_page_json(
 }
 
 /// The `CADV` payload of what `shown` shows of `tab` inside `view`: of the Paper Space `layout`
-/// when there is one, which is never drawn as a Diff.
+/// when there is one, which is never drawn as a Diff. `plot_style` is what
+/// [`resolve_plot_style`] made of `shown.plot_style`.
+#[allow(clippy::too_many_arguments)]
 pub fn viewport_cadv(
     tab: &TabCore,
     view: Aabb,
@@ -346,6 +423,7 @@ pub fn viewport_cadv(
     shown: &Visibility,
     overscan: f64,
     layout: Option<&LayoutSpace>,
+    plot_style: &PlotStyleSpec,
 ) -> Vec<u8> {
     let query = ViewportQuery {
         view,
@@ -353,6 +431,7 @@ pub fn viewport_cadv(
         px_h,
         visible_layers: shown.layer_set(),
         overscan,
+        plot_style: plot_style.clone(),
     };
     match (layout, tab.diff_for(shown.mode)) {
         (Some(layout), _) => pack_layout_viewport_cadv(&tab.drawing, layout, &query),
@@ -503,12 +582,14 @@ pub fn pick_entity(
 /// no other kind, is of the Paper Space `layout` when there is one. `load_markup` gives the tab's
 /// markup and is called for the two inspection reports only; a markup that belongs to another
 /// drawing is a [`ExportError::Conflict`]. `read_photo` gives the bytes of a defect's
-/// `photo_path`, and a photo it cannot give fails the report.
+/// `photo_path`, and a photo it cannot give fails the report. The PDFs of the drawing and of its
+/// sheets are plotted with `plot_style`.
 pub fn export_tab_bytes<LM, RP>(
     kind: ExportKind,
     tab: &TabCore,
     layout: Option<&LayoutSpace>,
     report_opts: &ReportOptions,
+    plot_style: &PlotStyleSpec,
     load_markup: LM,
     read_photo: RP,
 ) -> std::result::Result<Vec<u8>, ExportError>
@@ -533,6 +614,7 @@ where
     let lang = report_opts.lang;
     let pdf = PdfOptions {
         lang,
+        plot_style: plot_style.clone(),
         ..PdfOptions::default()
     };
     let bytes = match kind {
@@ -609,17 +691,162 @@ pub fn sanitize_name(raw: &str, fallback: &str) -> String {
     if name.is_empty() { fallback } else { name }.to_owned()
 }
 
+/// A plot style table, an SHX font, or an image that a folder holds beside its drawings.
+pub fn is_sidecar_name(name: &str) -> bool {
+    let extension = Path::new(name).extension().and_then(|e| e.to_str());
+    let sidecars = ["ctb", "shx", "png", "jpg", "jpeg"];
+    extension.is_some_and(|e| {
+        sidecars
+            .iter()
+            .any(|sidecar| e.eq_ignore_ascii_case(sidecar))
+    })
+}
+
 /// The name, with `/` separators, of a drawing uploaded as the path `raw` below its folder, or
 /// `None` for a file that is not a drawing. The path may come from Windows or from Unix; `.`,
 /// `..`, and a drive prefix are dropped, so the name stays below the folder.
 pub fn folder_upload_name(raw: &str) -> Option<String> {
+    folder_name(raw).filter(|name| is_cad_name(name))
+}
+
+/// [`folder_upload_name`] for a file that [`is_sidecar_name`]. A sidecar opens no tab.
+pub fn folder_sidecar_name(raw: &str) -> Option<String> {
+    folder_name(raw).filter(|name| is_sidecar_name(name))
+}
+
+/// Which file of an open folder a drawing in its folder `base_dir` names as `req`, an XREF or an
+/// image path as the drawing stores it. `drawings` and `sidecars` are the names of the folder's
+/// files. `req` is tried below `base_dir`, then below the folder, then by its file name alone
+/// whatever the letter case, which is how a path from another machine is found.
+pub fn resolve_folder_asset<'a>(
+    drawings: impl Iterator<Item = &'a str>,
+    sidecars: impl Iterator<Item = &'a str>,
+    base_dir: &str,
+    req: &str,
+) -> Option<&'a str> {
+    let names: Vec<&str> = drawings.chain(sidecars).collect();
+    let is_part = |part: &&str| !(part.is_empty() || *part == ".");
+    let parts: Vec<&str> = req.split(['/', '\\']).filter(is_part).collect();
+    let leaf = *parts.last()?;
+    let mut below: Vec<&str> = base_dir.split('/').filter(is_part).collect();
+    // A path that climbs out of the folder names nothing in it.
+    let mut is_inside = true;
+    for part in &parts {
+        match *part {
+            ".." => is_inside &= below.pop().is_some(),
+            part => below.push(part),
+        }
+    }
+    let named = |path: String| names.iter().copied().find(|name| **name == path);
+    let is_leaf = |name: &&str| {
+        name.rsplit('/')
+            .next()
+            .is_some_and(|l| l.eq_ignore_ascii_case(leaf))
+    };
+    (named(below.join("/")).filter(|_| is_inside))
+        .or_else(|| named(parts.join("/")))
+        .or_else(|| names.iter().copied().find(is_leaf))
+}
+
+/// Read the drawing at `path` with the XREFs and raster images it names: each is looked for by
+/// its path from the drawing's directory, then by its file name in that directory, and read only
+/// from inside `scope`. One that is elsewhere is reported as unresolved.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_drawing_in_scope(
+    path: &Path,
+    input_unit: Option<Unit>,
+    scope: &bitefoundry_runtime::PathScope,
+) -> Result<Drawing> {
+    let read = |path: &Path| std::fs::read(path);
+    let bytes = read(path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+    let host = std::fs::canonicalize(path).ok();
+    let dir = host.as_deref().and_then(Path::parent);
+    let mut resolve = |req: &str| {
+        let req = req.replace('\\', "/");
+        let leaf = req.rsplit('/').next().unwrap_or_default();
+        // A path with a drive is from another machine: only its file name is looked for.
+        let relative = [req.as_str(), leaf]
+            .into_iter()
+            .filter(|path| !path.contains(':'));
+        relative.into_iter().find_map(|relative| {
+            // Built part by part: a canonical Windows path takes neither `/` nor `..`.
+            let mut candidate = dir?.to_path_buf();
+            for part in relative.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => drop(candidate.pop()),
+                    part => candidate.push(part),
+                }
+            }
+            let found = scope.resolve(&candidate, false).ok()?;
+            let bytes = read(&found).ok()?;
+            // The drawing itself keeps the name it was opened by, which is how a cycle is told.
+            let name = if host.as_ref() == Some(&found) {
+                path
+            } else {
+                found.as_path()
+            };
+            Some((name.display().to_string(), bytes.into()))
+        })
+    };
+    let name = path.display().to_string();
+    crate::load::load_drawing_bytes_with_resolver(&name, &bytes, input_unit, &mut resolve)
+}
+
+/// Take up the sidecar `name` of a folder: an `.shx` font is registered, and a `.ctb` table is
+/// returned with its file name. `None` for any other file, and for one that is not what its
+/// extension says.
+pub fn register_sidecar(name: &str, bytes: &[u8]) -> Option<(String, PlotStyleSpec)> {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = leaf.to_ascii_lowercase();
+    if lower.ends_with(".shx") {
+        // A file that is no font is passed over, as a text without its font is drawn anyway.
+        let _ = crate::shx::register_shx_bytes(leaf, bytes);
+    }
+    let table = lower
+        .ends_with(".ctb")
+        .then(|| load_ctb_bytes(leaf, bytes).ok());
+    Some((leaf.to_owned(), table??))
+}
+
+/// [`register_sidecar`] for the `.shx` and `.ctb` files in `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_dir_sidecars(dir: &Path) -> Vec<(String, PlotStyleSpec)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let tables = files.filter_map(|file| {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let is_sidecar = lower.ends_with(".shx") || lower.ends_with(".ctb");
+        let bytes = is_sidecar.then(|| std::fs::read(file.path()).ok())??;
+        register_sidecar(&name, &bytes)
+    });
+    tables.collect()
+}
+
+/// Name the `.ctb` tables of a workspace as `plot_styles` and the registered SHX fonts as
+/// `shx_fonts` in its `/api/workspace` answer. Each is left out while there is none, so that a
+/// workspace without them answers as it did before v0.15.
+pub fn add_sidecar_lists(workspace: &mut Value, plot_styles: &HashMap<String, PlotStyleSpec>) {
+    let mut tables: Vec<&String> = plot_styles.keys().collect();
+    tables.sort_unstable();
+    if !tables.is_empty() {
+        workspace["plot_styles"] = json!(tables);
+    }
+    let fonts = crate::shx::registered_shx_names();
+    if !fonts.is_empty() {
+        workspace["shx_fonts"] = json!(fonts);
+    }
+}
+
+/// The path `raw` of a file uploaded below a folder, with `/` separators and safe names.
+fn folder_name(raw: &str) -> Option<String> {
     let parts = raw.split(['/', '\\']).enumerate();
     let kept = parts.filter(|(i, part)| {
         let is_drive = *i == 0 && part.contains(':');
         !(part.is_empty() || *part == "." || *part == ".." || is_drive)
     });
     let parts: Vec<String> = kept.map(|(_, part)| sanitize_name(part, "_")).collect();
-    is_cad_name(parts.last()?).then(|| parts.join("/"))
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// `name`, or `plan_2.dwg`, `plan_3.dwg`, ... when `used` already holds it: a second file with the
