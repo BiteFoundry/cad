@@ -71,3 +71,28 @@ export function snapToSegments([x, y], cadv, tolWorld, endPriorityWorld) {
   if (midAt < 0) return null;
   return { point: [originX + (seg[midAt] + seg[midAt + 2]) / 2, originY + (seg[midAt + 1] + seg[midAt + 3]) / 2], kind: "mid" };
 }
+
+function formatQty(value, loc) {
+  const abs = Math.abs(value);
+  return abs > 0 && abs < 0.001
+    ? value.toLocaleString(loc, { maximumSignificantDigits: 3 })
+    : value.toLocaleString(loc, { maximumFractionDigits: 3 });
+}
+
+/** Format a measured length; falls back to the drawing's native unit when meters would round to 0. */
+export function formatMeasureLength(length, unit, toM, compact, loc = "en-US") {
+  const meters = length * toM;
+  const metricOk = unit === "m" || meters === 0 || Math.abs(meters) >= 0.001;
+  if (compact) return metricOk ? `${formatQty(meters, loc)} m` : `${formatQty(length, loc)} ${unit}`;
+  const native = `${formatQty(length, loc)} ${unit}`;
+  return unit === "m" || !metricOk ? native : `${native} (${formatQty(meters, loc)} m)`;
+}
+
+/** Format a measured area; falls back to the drawing's native square unit when ㎡ would round to 0. */
+export function formatMeasureArea(area, unit, toM, compact, loc = "en-US") {
+  const m2 = area * toM * toM;
+  const metricOk = unit === "m" || m2 === 0 || Math.abs(m2) >= 0.001;
+  if (!metricOk) return `${formatQty(area, loc)} ${unit}²`;
+  const metric = `${formatQty(m2, loc)} ㎡`;
+  return compact || unit === "m" ? metric : `${metric} (${formatQty(area, loc)} ${unit}²)`;
+}

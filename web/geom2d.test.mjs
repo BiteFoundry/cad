@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  fitCameraBox, gridStepForScale, normalizeRot, rotatedWorldSize, snapToSegments, toScreenPoint, toWorldPoint,
+  fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
+  snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 
 const [W, H] = [800, 600];
@@ -118,6 +119,21 @@ test("snapToSegments takes ends and middles within reach", () => {
   assert.equal(snapToSegments(at(30, 30), cadv, 10, 2), null);
   assert.equal(snapToSegments(at(75, 0), cadv, 10, 2), null);
   assert.equal(snapToSegments(at(0, 0), cadvOf(origin, []), 10, 2), null);
+});
+
+test("formatMeasureArea and formatMeasureLength never round small non-zero measurements to 0", () => {
+  // Small mm² loop (19.061 mm² = 0.000019061 m²) keeps native units in both narrow and wide views.
+  assert.equal(formatMeasureArea(19.061, "mm", 0.001, true, "en-US"), "19.061 mm²");
+  assert.equal(formatMeasureArea(19.061, "mm", 0.001, false, "en-US"), "19.061 mm²");
+  // Normal building-scale loop formats in ㎡ (compact) or ㎡ + native (wide).
+  assert.equal(formatMeasureArea(19_061_000, "mm", 0.001, true, "en-US"), "19.061 ㎡");
+  assert.equal(formatMeasureArea(19_061_000, "mm", 0.001, false, "en-US"), "19.061 ㎡ (19,061,000 mm²)");
+  // Tiny native-meter area keeps significant digits instead of displaying 0 ㎡.
+  assert.equal(formatMeasureArea(0.0001906, "m", 1, true, "en-US"), "0.000191 ㎡");
+  // Length falls back to native mm when meters would round to 0, while 20 mm stays 0.02 m in compact mode.
+  assert.equal(formatMeasureLength(20, "mm", 0.001, true, "en-US"), "0.02 m");
+  assert.equal(formatMeasureLength(0.45, "mm", 0.001, true, "en-US"), "0.45 mm");
+  assert.equal(formatMeasureLength(0.45, "mm", 0.001, false, "en-US"), "0.45 mm");
 });
 
 test("snapToSegments prefers an end that is nearly as near as a middle", () => {

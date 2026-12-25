@@ -1,6 +1,7 @@
 import { clipSegment, parseCadv } from "./cadv.js";
 import {
-  fitCameraBox, gridStepForScale, normalizeRot, rotatedWorldSize, snapToSegments, toScreenPoint, toWorldPoint,
+  fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
+  snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, locale, setLang, t } from "./i18n.js";
 import { parseStl } from "./stl.js";
@@ -545,11 +546,11 @@ function paintOverlay() {
   if (measured.length) {
     const screenPts = measured.map(toScreen);
     const [lastX, lastY] = screenPts.at(-1);
-    const { unit_to_m: toM } = tab.info;
+    const { unit, unit_to_m: toM } = tab.info;
     const narrow = stage.clientWidth < 560;
-    const lenText = narrow ? `${num(rulerLength(measured) * toM)} m` : lengthLabel(rulerLength(measured));
+    const lenText = formatMeasureLength(rulerLength(measured), unit, toM, narrow, locale());
     const lines = ruler.closed
-      ? [`A ${num(polygonArea(measured) * toM * toM)} ㎡`, `L ${lenText}`]
+      ? [`A ${formatMeasureArea(polygonArea(measured), unit, toM, true, locale())}`, `L ${lenText}`]
       : [lenText];
     const [rawX, rawY] = ruler.closed
       ? [screenPts.reduce((s, p) => s + p[0], 0) / screenPts.length, screenPts.reduce((s, p) => s + p[1], 0) / screenPts.length]
@@ -592,9 +593,10 @@ function showCoords(tab) {
     const [[ax, ay], [bx, by]] = measured.slice(-2);
     const angle = ((Math.atan2(by - ay, bx - ax) * 180) / Math.PI + 360) % 360;
     if (ruler.closed) {
-      const { unit_to_m: toM } = tab.info;
+      const { unit, unit_to_m: toM } = tab.info;
+      const loc = locale();
       text = stage.clientWidth < 560
-        ? `A ${num(polygonArea(measured) * toM * toM)} ㎡ · L ${num(rulerLength(measured) * toM)} m`
+        ? `A ${formatMeasureArea(polygonArea(measured), unit, toM, true, loc)} · L ${formatMeasureLength(rulerLength(measured), unit, toM, true, loc)}`
         : `L ${lengthLabel(rulerLength(measured))} · A ${areaLabel(polygonArea(measured))}`;
     } else {
       text = `L ${lengthLabel(rulerLength(measured))} · ΔX ${num(bx - ax)} · ΔY ${num(by - ay)} · ∠ ${num(angle, 1)}°`;
@@ -641,15 +643,13 @@ function polygonArea(points) {
 }
 
 function lengthLabel(length) {
-  const { info } = cur();
-  const native = `${num(length)} ${info.unit}`;
-  return info.unit === "m" ? native : `${native} (${num(length * info.unit_to_m)} m)`;
+  const { unit, unit_to_m: toM } = cur().info;
+  return formatMeasureLength(length, unit, toM, false, locale());
 }
 
 function areaLabel(area) {
   const { unit, unit_to_m: toM } = cur().info;
-  const metric = `${num(area * toM * toM)} ㎡`;
-  return unit === "m" ? metric : `${metric} (${num(area)} ${unit}²)`;
+  return formatMeasureArea(area, unit, toM, false, locale());
 }
 
 // ── Pointer and keyboard ────────────────────────────────────────────────────
