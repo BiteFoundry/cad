@@ -4,7 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="cad-token" content="__CAD_TOKEN__">
-<title>cad</title>
+<meta name="description" content="Open DWG and DXF drawings locally in your browser with pure Rust WebAssembly: revision diff, quantity takeoff, block attributes, defect markup, and PDF/DOCX/Excel export. Zero server upload.">
+<link rel="canonical" href="https://bitefoundry.dev/cad/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="BiteFoundry">
+<meta property="og:title" content="BiteFoundry CAD — Browser DWG &amp; DXF Viewer, Diff &amp; Takeoff">
+<meta property="og:description" content="100% local browser-side DWG &amp; DXF viewer, revision diff, quantity takeoff, block attributes, and inspection reports. No server upload.">
+<meta property="og:url" content="https://bitefoundry.dev/cad/">
+<meta property="og:image" content="https://bitefoundry.dev/assets/og-bitefoundry.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG &amp; DXF Viewer, Diff &amp; Takeoff">
+<meta name="twitter:description" content="100% local browser-side DWG &amp; DXF viewer, revision diff, quantity takeoff, block attributes, and inspection reports. No server upload.">
+<title>BiteFoundry CAD — Browser DWG &amp; DXF Viewer, Diff &amp; Takeoff</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="./styles.css">
 <script type="module" src="./app.js"></script>
@@ -164,7 +175,7 @@
         <button data-sample="folder" data-i18n="sampleFolder">3-sheet folder</button>
         <button data-sample="dwg" data-i18n="sampleDwg">Real DWG</button>
       </div>
-      <p class="empty-note wasm-only"><span data-i18n="emptyNote">All drawings stay in your browser · No server upload · </span><a class="quiet-link" href="/">BiteFoundry</a></p>
+      <p class="empty-note wasm-only"><span data-i18n="emptyNote">All drawings stay in your browser · No server upload · </span><a class="quiet-link" href="/" data-nav-home>BiteFoundry</a> · <button type="button" class="quiet-link inline-btn" data-open-feedback data-i18n="feedbackBtn">Feedback</button></p>
     </div>
     <output id="toast" role="status" hidden></output>
   </div>
@@ -174,7 +185,10 @@
   <output id="coords"></output>
   <span id="iso-pill" hidden><span data-i18n="isoLabel">Isolated</span> <b id="iso-name"></b><button id="iso-clear" class="text-btn" data-i18n="isoClear">Clear</button></span>
   <span id="folder-badge" hidden></span>
-  <button id="open-palette" class="text-btn">Ctrl+K</button>
+  <span class="status-right">
+    <button id="open-feedback" class="text-btn wasm-only" data-open-feedback data-i18n="feedbackBtn">Feedback</button>
+    <button id="open-palette" class="text-btn">Ctrl+K</button>
+  </span>
 </footer>
 <div id="export-menu" popover role="menu" aria-label="Export" data-i18n-aria="exportMenuAria">
   <button role="menuitem" data-kind="diff_pdf" data-i18n="expDiffPdf">Diff Overlay PDF</button>
@@ -192,6 +206,40 @@
 <dialog id="cmd-palette" aria-label="Commands" data-i18n-aria="paletteAria">
   <input id="cmd-input" placeholder="Command or alias (ZE, DI, FIND …)" aria-label="Commands" data-i18n-placeholder="palettePlaceholder" data-i18n-aria="paletteAria" autocomplete="off">
   <ul id="cmd-list"></ul>
+</dialog>
+<dialog id="feedback-dialog" aria-labelledby="feedback-title">
+  <form id="feedback-form" novalidate>
+    <div class="feedback-head">
+      <h2 id="feedback-title" data-i18n="feedbackTitle">Send feedback</h2>
+      <button type="button" id="feedback-close" class="icon-btn" aria-label="Close" data-i18n-aria="closeAria">×</button>
+    </div>
+    <label class="field">
+      <span data-i18n="feedbackCatLabel">Category</span>
+      <select id="feedback-category">
+        <option value="bug" data-i18n="fbCatBug">Bug report</option>
+        <option value="feature" data-i18n="fbCatFeature">Feature request</option>
+        <option value="compat" data-i18n="fbCatCompat">DWG / DXF compatibility</option>
+        <option value="other" data-i18n="fbCatOther">Other</option>
+      </select>
+    </label>
+    <label class="field">
+      <span data-i18n="feedbackMsgLabel">Message</span>
+      <textarea id="feedback-message" rows="4" maxlength="2000" required placeholder="What worked, what broke, or what format/feature do you need?" data-i18n-placeholder="feedbackMsgPlaceholder"></textarea>
+    </label>
+    <label class="field">
+      <span data-i18n="feedbackContactLabel">Email (optional)</span>
+      <input id="feedback-contact" type="text" maxlength="120" placeholder="you@company.com (only if you want a reply)" data-i18n-placeholder="feedbackContactPlaceholder">
+    </label>
+    <input id="feedback-website" name="website" class="sr-trap" tabindex="-1" autocomplete="off" aria-hidden="true">
+    <p id="feedback-error" class="feedback-error" role="alert" hidden></p>
+    <div class="feedback-foot">
+      <p class="feedback-note" data-i18n="feedbackNote">Drawing files are never attached.</p>
+      <div class="feedback-actions">
+        <button type="button" id="feedback-cancel" class="ghost" data-i18n="cancel">Cancel</button>
+        <button type="submit" id="feedback-submit" class="primary" data-i18n="send">Send</button>
+      </div>
+    </div>
+  </form>
 </dialog>
 <div id="drop-overlay" hidden data-i18n="dropOverlay">Drop to open</div>
 <input id="pick-file" type="file" accept=".dwg,.dxf" multiple hidden>

@@ -586,6 +586,8 @@ body.is-blank .empty-corner { display: inline-flex; }
 #empty-state .empty-note { max-width: none; margin: 4px 0 0; font-size: 12px; color: var(--muted); }
 .quiet-link { color: inherit; text-underline-offset: 2px; }
 .quiet-link:hover { color: var(--text); }
+.inline-btn { padding: 0; border: 0; border-radius: 0; text-decoration: underline; }
+.inline-btn:hover:not(:disabled) { background: transparent; color: var(--text); }
 
 #overlay * { vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
 .casing { fill: none; stroke: #fff; stroke-width: 6; }
@@ -634,7 +636,7 @@ body.is-blank .empty-corner { display: inline-flex; }
 #iso-pill { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--text); }
 #iso-pill b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 #folder-badge { overflow: hidden; text-overflow: ellipsis; }
-#open-palette { margin-left: auto; }
+.status-right { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
 
 /* ── Export Popover, Command Palette & Drop Overlay ───────────────────────── */
 
@@ -694,6 +696,55 @@ body.is-blank .empty-corner { display: inline-flex; }
   min-width: 72px;
   font: 11px/1 ui-monospace, "Cascadia Mono", Consolas, monospace;
   color: var(--muted);
+}
+
+#feedback-dialog {
+  width: min(440px, 92vw);
+  margin: 12vh auto auto;
+  padding: 16px;
+  background: var(--menu-bg);
+  border: 1px solid var(--rule-strong);
+  border-radius: 10px;
+  box-shadow: var(--menu-shadow);
+  color: var(--text);
+}
+#feedback-dialog::backdrop { background: var(--backdrop); }
+.feedback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.feedback-head h2 { margin: 0; font-size: 14px; font-weight: 500; color: var(--text); }
+#feedback-close { font-size: 15px; line-height: 1; }
+.feedback-error {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-hover-bg);
+  color: var(--danger-text);
+  font-size: 12px;
+}
+.feedback-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.feedback-note { margin: 0; font-size: 12px; color: var(--muted); }
+.feedback-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.sr-trap {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
 }
 
 #drop-overlay {

@@ -27,6 +27,7 @@ const MID_DOUBLE_MS = 350;
 const MID_DOUBLE_PX = 6;
 /** Rows of an attribute table or a search shown at once. */
 const MAX_ROWS = 500;
+const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG & DXF Viewer, Diff & Takeoff";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -59,6 +60,54 @@ const apiJson = async (path, options) => (await api(path, options)).json();
 const tabQuery = (tab) => `tab=${encodeURIComponent(tab.id)}`;
 /** Query of /api/attrs, /api/grep and /api/export: a folder is read without a tab. */
 const scopeQuery = (scope, tab) => (scope === "folder" ? "scope=folder" : `scope=tab&${tabQuery(tab)}`);
+
+/** Non-identifying funnel analytics for hosted WASM deployment only (never in `cad serve`). */
+const ANALYTICS_CTX = (() => {
+  try {
+    const params = new URLSearchParams(location.search);
+    const explicitRef = (params.get("ref") || params.get("utm_source") || "").trim();
+    const campaign = (params.get("utm_campaign") || params.get("utm_medium") || "").trim();
+    let ref = explicitRef;
+    if (!ref && document.referrer) {
+      try {
+        const host = new URL(document.referrer).hostname.toLowerCase().replace(/^www\./, "");
+        if (host && host !== "bitefoundry.dev" && !host.endsWith(".bitefoundry.dev")) ref = host;
+      } catch {
+        // Ignore malformed referrer.
+      }
+    }
+    return { ref: ref.slice(0, 64), campaign: campaign.slice(0, 64) };
+  } catch {
+    return { ref: "", campaign: "" };
+  }
+})();
+
+function track(event, target) {
+  if (
+    transport.mode !== "wasm"
+    || navigator.webdriver
+    || !/^https?:$/.test(location.protocol)
+    || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)
+  ) return;
+  try {
+    const body = JSON.stringify({
+      e: event,
+      a: "cad",
+      t: target,
+      r: ANALYTICS_CTX.ref,
+      c: ANALYTICS_CTX.campaign,
+    });
+    if (navigator.sendBeacon?.("/api/e", new Blob([body], { type: "application/json" }))) return;
+    fetch("/api/e", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // Telemetry errors never disturb CAD work.
+  }
+}
 
 let toastTimer;
 let warmupShown = false;
@@ -606,6 +655,7 @@ function renderTools() {
 }
 
 document.addEventListener("keydown", (e) => {
+  if ($("feedback-dialog")?.open) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     openPalette();
@@ -854,6 +904,7 @@ async function exportFile(kind) {
   const res = await api(`/api/export?kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
   download(await res.blob(), `${stem}${EXPORTS[kind]}`);
+  track("app", `export:${kind}`);
 }
 
 const stemOf = (tab) => tab.info.file.replace(/\.[^.]+$/, "");
@@ -870,6 +921,7 @@ async function exportMarkupJson(tab) {
   if (!transport.crashed && unsaved(tab) && !(await save(tab))) return;
   const json = JSON.stringify(tab.markup.file, null, 2);
   download(new Blob([json], { type: "application/json" }), `${stemOf(tab)}.cad-markup.json`);
+  track("app", "export:markup_json");
 }
 
 /** The defects of the `.cad-markup.json` text for `tab`, or null when the user keeps them out. Changes nothing. */
@@ -1349,7 +1401,7 @@ function renderActiveTab() {
   const info = tab?.info;
   const blank = !tab && !workspace.folder;
   document.body.classList.toggle("is-blank", blank);
-  document.title = info?.file ?? "cad";
+  document.title = info?.file ?? DEFAULT_TITLE;
   $("file-meta").textContent = info ? `${info.unit}${info.unit_assumed ? t("unitAssumed") : ""}` : "";
   $("empty-state").hidden = Boolean(tab);
   $("conflict").hidden = !(tab?.conflict ?? false);
@@ -1457,7 +1509,7 @@ let folderSent = Promise.resolve();
  * newer, and more, or anything with a folder in it, as the folder of the workspace. Resolves to
  * the tab that was opened, or to null for a folder.
  */
-async function openFiles(items, asFolder = false, folderName) {
+async function openFiles(items, asFolder = false, folderName, sampleId = null) {
   const cad = items.filter(({ file }) => CAD_FILE.test(file.name));
   if (!cad.length) throw new Error(t("noCadFiles"));
   const { openLimit } = transport;
@@ -1484,6 +1536,7 @@ async function openFiles(items, asFolder = false, folderName) {
   const { opened_tab: opened, workspace: next } = await sent.catch((e) => {
     throw e.status === 413 ? new Error(t("tooLarge")) : e;
   });
+  track("app", sampleId ? `sample:${sampleId}` : folder ? "open:folder" : cad.length === 2 ? "open:diff" : "open:single");
   if (folder) {
     attrs = null;
     found = null;
@@ -1547,7 +1600,7 @@ async function loadSample(id) {
     }));
     const markupFile = typeof markup === "string" ? markup : markup?.[getLang()] ?? markup?.en;
     const defects = markupFile ? await (await fetched(markupFile)).json() : null;
-    const tab = await openFiles(items, Boolean(folder), folder);
+    const tab = await openFiles(items, Boolean(folder), folder, id);
     if (defects && tab) await seedMarkup(tab, defects);
   } finally {
     loadingSample = false;
@@ -1809,6 +1862,7 @@ function populateKinds() {
 
 function toggleLang() {
   setLang(getLang() === "ko" ? "en" : "ko");
+  track("app", `lang:${getLang()}`);
   syncThemeLabels();
   populateKinds();
   renderActiveTab();
@@ -1816,6 +1870,68 @@ function toggleLang() {
   renderSearch();
   if ($("cmd-palette").open) renderPalette();
   if (warmupShown) $("toast").textContent = t("warming");
+}
+
+function showFeedbackError(message) {
+  $("feedback-error").textContent = message;
+  $("feedback-error").hidden = !message;
+}
+
+function openFeedback() {
+  if (transport.mode !== "wasm") return;
+  showFeedbackError("");
+  const dialog = $("feedback-dialog");
+  if (!dialog.open) dialog.showModal();
+  $("feedback-message").focus();
+}
+
+async function submitFeedback(e) {
+  e.preventDefault();
+  const message = $("feedback-message").value.trim();
+  if (!message) {
+    showFeedbackError(t("feedbackEmpty"));
+    $("feedback-message").focus();
+    return;
+  }
+  if (message.length > 2000) {
+    showFeedbackError(t("feedbackTooLong"));
+    return;
+  }
+  const category = $("feedback-category").value;
+  const tab = cur();
+  const context = !tab ? "empty" : tab.info.diff_mode ? "diff" : "normal";
+  const submitBtn = $("feedback-submit");
+  submitBtn.disabled = true;
+  submitBtn.textContent = t("sending");
+  showFeedbackError("");
+  try {
+    const res = await fetch("/api/feedback", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        category,
+        message,
+        contact: $("feedback-contact").value.trim(),
+        website: $("feedback-website").value,
+        lang: getLang(),
+        context,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 201 && data?.ok) {
+      $("feedback-form").reset();
+      $("feedback-dialog").close();
+      if (typeof data.id === "number") track("app", `feedback:${category}`);
+      toast(t("feedbackSent"));
+      return;
+    }
+    showFeedbackError(res.status === 429 ? t("feedbackLimit") : (data?.error || t("feedbackError")));
+  } catch {
+    showFeedbackError(t("feedbackError"));
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = t("send");
+  }
 }
 
 try {
@@ -1840,6 +1956,7 @@ const COMMANDS = [
   { alias: "INSPECTOR", labelKey: "cmdINSPECTOR", tab: true, run: toggleInspector },
   { alias: "THEME", labelKey: "cmdTHEME", run: toggleTheme },
   { alias: "LANG", labelKey: "cmdLANG", run: toggleLang },
+  { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", wasmOnly: true, run: openFeedback },
   { alias: "EXPORT", labelKey: "cmdEXPORT", anyData: true, run: () => $("export-menu").showPopover() },
 ];
 let chosen = 0;
@@ -1853,7 +1970,8 @@ function isolatePicked() {
 /** List the commands that match what is typed, and return the chosen one. */
 function renderPalette() {
   const typed = $("cmd-input").value.trim().toLowerCase();
-  const matches = COMMANDS.filter((c) => `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed));
+  const visible = COMMANDS.filter((c) => !c.wasmOnly || transport.mode === "wasm");
+  const matches = visible.filter((c) => `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed));
   const ready = matches.filter((c) => (!c.tab || cur()) && (!c.anyData || cur() || workspace.folder));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
@@ -1882,6 +2000,7 @@ function openPalette() {
 // ── Start ───────────────────────────────────────────────────────────────────
 
 async function start() {
+  track("pv", "/cad");
   // The engine of the page starts with nothing open, so only a server is asked.
   if (transport.mode === "http") applyWorkspace(await apiJson("/api/workspace"));
   const [first] = workspace.tabs;
@@ -2002,7 +2121,22 @@ $("cmd-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && command) runCommand(command);
 });
 
+$("feedback-form").addEventListener("submit", (e) => run(() => submitFeedback(e)));
+$("feedback-cancel").addEventListener("click", () => $("feedback-dialog").close());
+$("feedback-close").addEventListener("click", () => $("feedback-dialog").close());
+$("feedback-dialog").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
+
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-open-feedback]")) {
+    openFeedback();
+    return;
+  }
+  if (e.target.closest("[data-nav-home]")) {
+    track("app", "nav:home");
+    return;
+  }
   if (e.target.closest("[data-toggle-lang]")) {
     toggleLang();
     return;
