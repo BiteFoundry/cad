@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,14 +8,14 @@
 <link rel="canonical" href="https://bitefoundry.dev/cad/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="BiteFoundry">
-<meta property="og:title" content="BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff &amp; Takeoff">
-<meta property="og:description" content="100% local browser-side DWG · DXF · STL · STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit &amp; measure. No server upload.">
+<meta property="og:title" content="BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff">
+<meta property="og:description" content="100% local browser-side DWG, DXF, STL and STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit and measure. No server upload.">
 <meta property="og:url" content="https://bitefoundry.dev/cad/">
 <meta property="og:image" content="https://bitefoundry.dev/assets/og-bitefoundry.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff &amp; Takeoff">
-<meta name="twitter:description" content="100% local browser-side DWG · DXF · STL · STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit &amp; measure. No server upload.">
-<title>BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff &amp; Takeoff</title>
+<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff">
+<meta name="twitter:description" content="100% local browser-side DWG, DXF, STL and STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit and measure. No server upload.">
+<title>BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff</title>
 <link rel="icon" type="image/svg+xml" href="./favicon.svg">
 <link rel="stylesheet" href="./styles.css">
 <script type="module" src="./app.js"></script>
@@ -23,43 +23,37 @@
 <body class="is-blank inspector-hidden">
 <header class="topbar">
   <div class="bar-left">
-    <button id="toggle-sidebar" class="icon-btn" aria-pressed="true" aria-label="Navigation panel ([)" title="Navigation panel ([)" data-i18n-aria="toggleSidebar" data-i18n-title="toggleSidebar">
+    <a class="brand-mark" href="/" data-nav-home title="BiteFoundry">BF CAD</a>
+    <button id="toggle-sidebar" class="head-icon-btn" aria-pressed="true" aria-label="Navigation panel ([)" title="Navigation panel ([)" data-i18n-aria="toggleSidebar" data-i18n-title="toggleSidebar">
       <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>
     </button>
+    <button id="tab-start" class="doc-tab is-active" type="button" data-i18n="startTab">Start</button>
     <nav id="tabs" aria-label="Open drawings" data-i18n-aria="openTabsAria"></nav>
-    <button class="icon-btn" data-open="file" aria-label="Open drawing" title="Open drawing" data-i18n-aria="openDrawing" data-i18n-title="openDrawing">
+    <button class="head-icon-btn" data-open="file" aria-label="Open drawing" title="Open drawing" data-i18n-aria="openDrawing" data-i18n-title="openDrawing">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>
     </button>
-    <button class="icon-btn" data-open="folder" aria-label="Open folder" title="Open folder" data-i18n-aria="openFolder" data-i18n-title="openFolder">
+    <button class="head-icon-btn" data-open="folder" aria-label="Open folder" title="Open folder" data-i18n-aria="openFolder" data-i18n-title="openFolder">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>
     </button>
   </div>
-  <div class="bar-center" id="diff-group" hidden>
-    <button id="diff-toggle" class="chip-btn" aria-pressed="true" data-i18n="diffToggle">Diff</button>
-    <div class="stepper">
-      <button id="cluster-prev" class="icon-btn" aria-label="Previous change area" data-i18n-aria="clusterPrev">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
-      </button>
-      <span id="cluster-label"></span>
-      <button id="cluster-next" class="icon-btn" aria-label="Next change area" data-i18n-aria="clusterNext">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-      </button>
-    </div>
-    <span id="diff-counts"></span>
-    <button id="swap" class="icon-btn" aria-label="Swap old / new" title="Swap old / new" data-i18n-aria="swapTitle" data-i18n-title="swapTitle">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5h10M10.5 3 13 5.5 10.5 8M13 10.5H3M5.5 8 3 10.5 5.5 13"/></svg>
-    </button>
-  </div>
+  <nav id="side-tabs" class="wf-seg" aria-label="Workflows" data-i18n-aria="workflowsAria">
+    <button type="button" data-side="layers"><span id="wf-layers-label" data-i18n="sideLayers">Layers</span></button>
+    <button type="button" data-side="compare"><span data-i18n="sideCompare">Diff</span><span id="wf-diff-count" class="wf-cnt" hidden></span></button>
+    <button type="button" data-side="takeoff"><span data-i18n="sideTakeoff">Takeoff</span><span id="wf-takeoff-badge" class="wf-cnt" hidden></span></button>
+    <button type="button" data-side="attrs"><span data-i18n="sideAttrs">Attrs</span></button>
+    <button type="button" data-side="search"><span data-i18n="sideSearch">Search</span></button>
+    <button type="button" id="wf-inspect" aria-pressed="false"><span data-i18n="sideInspect">Inspect</span></button>
+  </nav>
   <div class="bar-right">
     <span id="file-meta"></span>
-    <button id="save" class="primary" hidden data-i18n="save">Save</button>
-    <button id="export" class="ghost" popovertarget="export-menu" data-i18n="exportBtn">Export</button>
-    <button class="lang-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
-    <button class="icon-btn" data-toggle-theme aria-label="Switch to light theme" title="Switch to light theme">
+    <button id="save" class="head-save" hidden data-i18n="save">Save</button>
+    <button id="export" class="head-cta" popovertarget="export-menu" data-i18n="exportBtn">Export</button>
+    <button class="head-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
+    <button class="head-icon-btn" data-toggle-theme aria-label="Switch to dark theme" title="Switch to dark theme">
       <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
       <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
     </button>
-    <button id="toggle-inspector" class="icon-btn" aria-pressed="false" aria-label="Properties panel (Ctrl+1)" title="Properties panel (Ctrl+1)" data-i18n-aria="toggleInspector" data-i18n-title="toggleInspector">
+    <button id="toggle-inspector" class="head-icon-btn" aria-pressed="false" aria-label="Properties panel (Ctrl+1)" title="Properties panel (Ctrl+1)" data-i18n-aria="toggleInspector" data-i18n-title="toggleInspector">
       <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg>
     </button>
   </div>
@@ -68,187 +62,261 @@
   <span data-i18n="conflictBanner">Defects changed elsewhere. Reloading discards unsaved edits.</span>
   <button id="reload" data-i18n="reload">Reload</button>
 </div>
-<main>
-  <aside class="panel" id="sidebar" aria-label="Drawing navigation" data-i18n-aria="sidebarAria">
-    <div id="side-tabs">
-      <button data-side="compare" data-i18n="sideCompare">Diff</button>
-      <button data-side="layers" data-i18n="sideLayers">Layers</button>
-      <button data-side="attrs" data-i18n="sideAttrs">Attrs</button>
-      <button data-side="search" data-i18n="sideSearch">Search</button>
-    </div>
-    <div id="side-compare" hidden>
-      <div id="compare-empty">
-        <p class="hint" data-i18n="compareEmpty">Open two drawings together to inspect geometric, text, and dimension changes here.</p>
-        <button class="subtle-btn" data-open="compare" data-i18n="compareTwo">Compare 2 drawings</button>
+<div class="workspace-shell">
+  <div id="tools" class="toolstrip" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
+    <div class="tool-left">
+      <div id="dock-2d" class="tool-grp">
+        <button class="tool-btn" data-tool="select" aria-pressed="true" aria-label="Select and pan" title="Select and pan" data-i18n-aria="toolSelect" data-i18n-title="toolSelect">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5 6.8 13l1.9-3.6L12.5 8z"/></svg>
+          <span class="tool-label" data-i18n="dockSelect">Select</span>
+        </button>
+        <button class="tool-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
+          <span class="tool-label" data-i18n="dockMeasure">Measure</span>
+          <kbd>DI</kbd>
+        </button>
+        <button class="tool-btn" id="defect-toggle" aria-pressed="false" aria-label="Defect markup" title="Defect markup" data-i18n-aria="toolDefect" data-i18n-title="toolDefect">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3z"/></svg>
+          <span class="tool-label" data-i18n="dockMarkup">Markup</span>
+        </button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="tool-btn" id="grid-toggle" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h11M2.5 10h11M6 2.5v11M10 2.5v11"/></svg>
+          <span class="tool-label" data-i18n="dockGrid">Grid</span>
+          <kbd>G</kbd>
+        </button>
+        <button class="tool-btn" id="rotate" aria-label="Rotate view 90° (R, Shift reverses, Alt+drag free)" title="Rotate view 90° (R, Shift reverses, Alt+drag free)" data-i18n-aria="toolRotate" data-i18n-title="toolRotate">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3"/></svg>
+          <span class="tool-label" data-i18n="dockRotate">Rotate</span>
+          <kbd>R</kbd>
+        </button>
+        <button class="tool-btn" id="fit" aria-label="Zoom extents (ZE)" title="Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
+          <span class="tool-label" data-i18n="dockFit">Fit</span>
+          <kbd>ZE</kbd>
+        </button>
       </div>
-      <section id="changes">
-        <h2><span data-i18n="textDimChanges">Text &amp; Dimension Changes</span> <span class="count" id="change-count"></span></h2>
-        <ul class="jump-list" id="change-list"></ul>
-      </section>
-      <section id="zones">
-        <h2><span data-i18n="changeAreas">Change Areas</span> <span class="count" id="zone-count"></span></h2>
-        <ul class="jump-list" id="zone-list"></ul>
-      </section>
-    </div>
-    <div id="side-layers">
-      <section>
-        <h2><span id="layers-title" data-i18n="layers">Layers</span> <span class="actions"><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span></h2>
-        <input id="layer-filter" type="search" placeholder="Filter" aria-label="Filter layers" data-i18n-placeholder="layerFilterPlaceholder" data-i18n-aria="layerFilterAria">
-        <ul id="layers"></ul>
-      </section>
-      <section>
-        <h2 data-i18n="takeoff">Takeoff</h2>
-        <div id="takeoff"></div>
-      </section>
-    </div>
-    <div id="side-attrs" hidden>
-      <div class="scope" id="attr-scope">
-        <button data-scope="tab" data-i18n="scopeTab">Current</button>
-        <button data-scope="folder" data-i18n="scopeFolder">Whole folder</button>
-      </div>
-      <select id="attr-block" aria-label="Block" data-i18n-aria="blockSelectAria"></select>
-      <p class="hint" id="attr-note"></p>
-      <div id="attr-table"></div>
-      <button id="attrs-export" class="subtle-btn" data-i18n="exportExcel">Export Excel</button>
-    </div>
-    <div id="side-search" hidden>
-      <form id="search-form">
-        <input id="search-q" type="search" placeholder="Search text" aria-label="Search drawing text" data-i18n-placeholder="searchPlaceholder" data-i18n-aria="searchAria">
-        <button class="subtle-btn" data-i18n="searchBtn">Search</button>
-      </form>
-      <div class="scope" id="search-scope">
-        <button data-scope="tab" data-i18n="scopeTab">Current</button>
-        <button data-scope="folder" data-i18n="scopeFolder">Whole folder</button>
-      </div>
-      <p class="hint" id="search-note"></p>
-      <ul class="jump-list" id="search-list"></ul>
-    </div>
-  </aside>
-  <div class="canvas-area">
-    <section id="stage" aria-label="Drawing" data-i18n-aria="drawingAria">
-      <canvas id="grid" aria-hidden="true"></canvas>
-      <canvas id="canvas"></canvas>
-      <svg id="overlay" aria-hidden="true"></svg>
-    </section>
-    <section id="stage3d" aria-label="3D model" data-i18n-aria="modelAria" hidden><canvas id="canvas3d"></canvas><svg id="overlay3d" aria-hidden="true"></svg></section>
-    <button id="compass" hidden aria-label="Compass · Drag to rotate freely · Click to reset 0°" title="Compass · Drag to rotate freely · Click to reset 0°" data-i18n-aria="compassTitle" data-i18n-title="compassTitle">
-      <svg viewBox="0 0 44 44" aria-hidden="true">
-        <g id="compass-dial">
-          <path class="compass-ticks" d="M22 40v-3.5M4 22h3.5M40 22h-3.5"/>
-          <polygon class="compass-north" points="22,4 24.8,9.5 19.2,9.5"/>
-          <text class="compass-label" x="22" y="18.2" text-anchor="middle">N</text>
-          <circle class="compass-dot" cx="22" cy="22" r="1.2"/>
-        </g>
-      </svg>
-    </button>
-    <div id="tools" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
-      <span id="tool-hint" hidden data-i18n="measureHint">Click points · Snap ON · Enter to finish</span>
-      <div id="defect-bar" hidden>
+      <div id="defect-bar" class="defect-inline" hidden>
+        <span class="tool-sep" aria-hidden="true"></span>
         <button data-tool="line" data-i18n="defectLine">Line</button>
         <button data-tool="polygon" data-i18n="defectPolygon">Area</button>
         <button data-tool="point" data-i18n="defectPoint">Point</button>
-        <span class="dock-sep" aria-hidden="true"></span>
         <select id="kind" aria-label="Defect type" data-i18n-aria="defectKindAria"></select>
         <button id="finish" class="primary" hidden data-i18n="finish">Done</button>
       </div>
-      <div id="dock-2d" class="dock">
-        <button class="dock-btn" data-tool="select" aria-pressed="true" aria-label="Select · Pan" title="Select · Pan" data-i18n-aria="toolSelect" data-i18n-title="toolSelect">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5 6.8 13l1.9-3.6L12.5 8z"/></svg>
-          <span class="dock-label" data-i18n="dockSelect">Select</span>
-        </button>
-        <button class="dock-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
-          <span class="dock-label" data-i18n="dockMeasure">Measure</span>
-        </button>
-        <button class="dock-btn" id="defect-toggle" aria-pressed="false" aria-label="Defect markup" title="Defect markup" data-i18n-aria="toolDefect" data-i18n-title="toolDefect">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3z"/></svg>
-          <span class="dock-label" data-i18n="dockMarkup">Markup</span>
-        </button>
-        <span class="dock-sep" aria-hidden="true"></span>
-        <button class="dock-btn" id="grid-toggle" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h11M2.5 10h11M6 2.5v11M10 2.5v11"/></svg>
-          <span class="dock-label" data-i18n="dockGrid">Grid</span>
-        </button>
-        <button class="dock-btn" id="rotate" aria-label="Rotate view 90° (R · Shift reverses · Alt+drag free)" title="Rotate view 90° (R · Shift reverses · Alt+drag free)" data-i18n-aria="toolRotate" data-i18n-title="toolRotate">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3"/></svg>
-          <span class="dock-label" data-i18n="dockRotate">Rotate</span>
-        </button>
-        <button class="dock-btn" id="fit" aria-label="Fit · Zoom extents (ZE)" title="Fit · Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
-          <span class="dock-label" data-i18n="dockFit">Fit</span>
-        </button>
-      </div>
-      <div id="dock-3d" class="dock" hidden>
-        <button class="dock-btn" data-tool="orbit" aria-pressed="true" aria-label="Orbit · Shift+drag pans" title="Orbit · Shift+drag pans" data-i18n-aria="toolOrbit" data-i18n-title="toolOrbit">
+      <div id="dock-3d" class="tool-grp" hidden>
+        <button class="tool-btn" data-tool="orbit" aria-pressed="true" aria-label="Orbit, Shift+drag pans" title="Orbit, Shift+drag pans" data-i18n-aria="toolOrbit" data-i18n-title="toolOrbit">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><ellipse cx="8" cy="8" rx="5.5" ry="2.2"/><path d="M8 2.5v11"/></svg>
-          <span class="dock-label" data-i18n="dockOrbit">Orbit</span>
+          <span class="tool-label" data-i18n="dockOrbit">Orbit</span>
         </button>
-        <button class="dock-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
+        <button class="tool-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
-          <span class="dock-label" data-i18n="dockMeasure">Measure</span>
+          <span class="tool-label" data-i18n="dockMeasure">Measure</span>
+          <kbd>DI</kbd>
         </button>
-        <span class="dock-sep" aria-hidden="true"></span>
-        <button class="dock-btn" id="grid-toggle-3d" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="tool-btn" id="grid-toggle-3d" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h11M2.5 10h11M6 2.5v11M10 2.5v11"/></svg>
-          <span class="dock-label" data-i18n="dockGrid">Grid</span>
+          <span class="tool-label" data-i18n="dockGrid">Grid</span>
+          <kbd>G</kbd>
         </button>
-        <button class="dock-btn" id="edges-toggle" aria-pressed="false" aria-label="Edges (E)" title="Edges (E)" data-i18n-aria="toolEdges" data-i18n-title="toolEdges">
+        <button class="tool-btn" id="edges-toggle" aria-pressed="false" aria-label="Edges (E)" title="Edges (E)" data-i18n-aria="toolEdges" data-i18n-title="toolEdges">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2 13.5 5v6L8 14 2.5 11V5zM2.5 5 8 8l5.5-3M8 8v6"/></svg>
-          <span class="dock-label" data-i18n="dockEdges">Edges</span>
+          <span class="tool-label" data-i18n="dockEdges">Edges</span>
+          <kbd>E</kbd>
         </button>
-        <select id="view-3d" aria-label="View (0 Iso · 1 Top · 2 Front · 3 Right)" title="View (0 Iso · 1 Top · 2 Front · 3 Right)" data-i18n-aria="toolView" data-i18n-title="toolView">
+        <select id="view-3d" aria-label="View (0 Iso, 1 Top, 2 Front, 3 Right)" title="View (0 Iso, 1 Top, 2 Front, 3 Right)" data-i18n-aria="toolView" data-i18n-title="toolView">
           <option value="" disabled hidden selected data-i18n="dockView">View</option>
           <option value="iso" data-i18n="viewIso">Iso</option>
           <option value="top" data-i18n="viewTop">Top</option>
           <option value="front" data-i18n="viewFront">Front</option>
           <option value="right" data-i18n="viewRight">Right</option>
         </select>
-        <button class="dock-btn" id="fit-3d" aria-label="Fit · Zoom extents (ZE)" title="Fit · Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
+        <button class="tool-btn" id="fit-3d" aria-label="Zoom extents (ZE)" title="Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
-          <span class="dock-label" data-i18n="dockFit">Fit</span>
+          <span class="tool-label" data-i18n="dockFit">Fit</span>
+          <kbd>ZE</kbd>
         </button>
       </div>
     </div>
-    <div id="empty-state">
-      <div class="empty-corner">
-        <button class="lang-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
-        <button class="icon-btn" data-toggle-theme aria-label="Switch to light theme" title="Switch to light theme">
-          <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
-          <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
+    <div class="tool-right">
+      <span id="tool-hint" hidden data-i18n="measureHint">Click points (OSNAP active) — Enter to finish</span>
+      <div class="diff-ctx" id="diff-group" hidden>
+        <span id="diff-counts"></span>
+        <button id="diff-toggle" class="chip-btn" aria-pressed="true" data-i18n="diffToggle">Diff</button>
+        <div class="stepper">
+          <button id="cluster-prev" class="icon-btn" aria-label="Previous change area" data-i18n-aria="clusterPrev">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+          </button>
+          <span id="cluster-label"></span>
+          <button id="cluster-next" class="icon-btn" aria-label="Next change area" data-i18n-aria="clusterNext">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+          </button>
+        </div>
+        <button id="swap" class="icon-btn" aria-label="Swap old / new" title="Swap old / new" data-i18n-aria="swapTitle" data-i18n-title="swapTitle">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5h10M10.5 3 13 5.5 10.5 8M13 10.5H3M5.5 8 3 10.5 5.5 13"/></svg>
         </button>
       </div>
-      <h1 data-i18n="emptyTitle">Drop DWG · DXF · STL · STEP files</h1>
-      <p data-i18n="emptySubtitle">1 file to view · 2 drawings to compare · folders for attributes &amp; search · 3D models to orbit &amp; measure</p>
-      <div class="empty-actions">
-        <button class="primary" data-open="file" data-i18n="emptyOpen">Open drawing</button>
-        <button class="ghost" data-open="compare" data-i18n="emptyCompare">Compare</button>
-        <button class="ghost" data-open="folder" data-i18n="emptyFolder">Folder</button>
-      </div>
-      <div class="sample-row wasm-only">
-        <button data-sample="diff" data-i18n="sampleDiff">Revision diff</button>
-        <button data-sample="bridge" data-i18n="sampleBridge">Bridge inspection</button>
-        <button data-sample="folder" data-i18n="sampleFolder">3-sheet folder</button>
-        <button data-sample="dwg" data-i18n="sampleDwg">Real DWG</button>
-        <button data-sample="step" data-i18n="sampleStep">3D STEP</button>
-      </div>
-      <p class="empty-note wasm-only"><span data-i18n="emptyNote">All drawings stay in your browser · No server upload · </span><a class="quiet-link" href="/" data-nav-home>BiteFoundry</a> · <button type="button" class="quiet-link inline-btn" data-open-feedback data-i18n="feedbackBtn">Feedback</button></p>
     </div>
-    <output id="toast" role="status" hidden></output>
   </div>
-  <aside class="panel" id="inspector" aria-label="Properties" data-i18n-aria="inspectorAria"></aside>
-</main>
-<footer class="statusbar">
-  <nav id="layout-tabs" class="layout-tabs" hidden aria-label="Layouts" data-i18n-aria="layoutsAria"></nav>
-  <output id="coords"></output>
-  <span id="grid-pill" hidden><span data-i18n="dockGrid">Grid</span> <b id="grid-step"></b></span>
-  <button id="rot-pill" class="text-btn" hidden aria-label="Reset rotation" title="Reset rotation" data-i18n-aria="rotReset" data-i18n-title="rotReset"></button>
-  <span id="iso-pill" hidden><span data-i18n="isoLabel">Isolated</span> <b id="iso-name"></b><button id="iso-clear" class="text-btn" data-i18n="isoClear">Clear</button></span>
-  <span id="folder-badge" hidden></span>
-  <span class="status-right">
-    <button id="open-feedback" class="text-btn wasm-only" data-open-feedback data-i18n="feedbackBtn">Feedback</button>
-    <button id="open-palette" class="text-btn">Ctrl+K</button>
-  </span>
-</footer>
+  <main>
+    <aside class="panel" id="sidebar" aria-label="Drawing navigation" data-i18n-aria="sidebarAria">
+      <div id="side-compare" class="side-pane" hidden>
+        <div id="compare-empty" class="pane-body">
+          <p class="hint" data-i18n="compareEmpty">Open two drawings together to inspect geometric, text, and dimension changes here.</p>
+          <button class="subtle-btn" data-open="compare" data-i18n="compareTwo">Compare 2 drawings</button>
+        </div>
+        <section id="changes">
+          <div class="pane-head"><h2 data-i18n="textDimChanges">Text &amp; Dimension Changes</h2><span class="count" id="change-count"></span></div>
+          <ul class="jump-list" id="change-list"></ul>
+        </section>
+        <section id="zones">
+          <div class="pane-head"><h2 data-i18n="changeAreas">Change Areas</h2><span class="count" id="zone-count"></span></div>
+          <ul class="jump-list" id="zone-list"></ul>
+        </section>
+      </div>
+      <div id="side-layers" class="side-pane">
+        <div class="pane-head">
+          <h2 id="layers-title" data-i18n="layers">Layers</h2>
+          <span class="actions"><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span>
+        </div>
+        <div class="pane-body">
+          <input id="layer-filter" type="search" placeholder="Filter" aria-label="Filter layers" data-i18n-placeholder="layerFilterPlaceholder" data-i18n-aria="layerFilterAria">
+          <ul id="layers"></ul>
+        </div>
+      </div>
+      <div id="side-takeoff" class="side-pane" hidden>
+        <div class="pane-head">
+          <h2 data-i18n="paneTakeoff">Quantity Takeoff</h2>
+          <span class="count" id="takeoff-unit">m / ㎡</span>
+        </div>
+        <div class="pane-body">
+          <div id="takeoff"></div>
+          <button id="takeoff-export" class="subtle-btn pane-cta" hidden data-i18n="expTakeoffXlsx">Quantity Takeoff Excel</button>
+        </div>
+      </div>
+      <div id="side-attrs" class="side-pane" hidden>
+        <div class="pane-head"><h2 data-i18n="paneAttrs">Block Attributes</h2></div>
+        <div class="pane-body">
+          <div class="scope" id="attr-scope">
+            <button data-scope="tab" data-i18n="scopeTab">Current</button>
+            <button data-scope="folder" data-i18n="scopeFolder">Whole folder</button>
+          </div>
+          <select id="attr-block" aria-label="Block" data-i18n-aria="blockSelectAria"></select>
+          <p class="hint" id="attr-note"></p>
+          <div id="attr-table"></div>
+          <button id="attrs-export" class="subtle-btn pane-cta" data-i18n="exportExcel">Export Excel</button>
+        </div>
+      </div>
+      <div id="side-search" class="side-pane" hidden>
+        <div class="pane-head"><h2 data-i18n="paneSearch">Search Drawing</h2></div>
+        <div class="pane-body">
+          <form id="search-form">
+            <input id="search-q" type="search" placeholder="Search text" aria-label="Search drawing text" data-i18n-placeholder="searchPlaceholder" data-i18n-aria="searchAria">
+            <button class="subtle-btn" data-i18n="searchBtn">Search</button>
+          </form>
+          <div class="scope" id="search-scope">
+            <button data-scope="tab" data-i18n="scopeTab">Current</button>
+            <button data-scope="folder" data-i18n="scopeFolder">Whole folder</button>
+          </div>
+          <p class="hint" id="search-note"></p>
+          <ul class="jump-list" id="search-list"></ul>
+        </div>
+      </div>
+    </aside>
+    <div class="canvas-area">
+      <section id="stage" aria-label="Drawing" data-i18n-aria="drawingAria">
+        <canvas id="grid" aria-hidden="true"></canvas>
+        <canvas id="canvas"></canvas>
+        <svg id="overlay" aria-hidden="true"></svg>
+      </section>
+      <section id="stage3d" aria-label="3D model" data-i18n-aria="modelAria" hidden><canvas id="canvas3d"></canvas><svg id="overlay3d" aria-hidden="true"></svg></section>
+      <button id="compass" hidden aria-label="Compass: drag to rotate freely, click to reset 0°" title="Compass: drag to rotate freely, click to reset 0°" data-i18n-aria="compassTitle" data-i18n-title="compassTitle">
+        <svg viewBox="0 0 44 44" aria-hidden="true">
+          <circle class="compass-ring" cx="22" cy="22" r="18"/>
+          <g id="compass-dial">
+            <path class="compass-ticks" d="M22 39v-3M5 22h3M39 22h-3"/>
+            <polygon class="compass-north" points="22,4.5 24.7,9.8 19.3,9.8"/>
+            <text class="compass-label" x="22" y="18.6" text-anchor="middle">N</text>
+            <circle class="compass-dot" cx="22" cy="22" r="1.3"/>
+          </g>
+        </svg>
+      </button>
+      <div id="empty-state">
+        <div class="start-grid">
+          <div class="start-col">
+            <h1 data-i18n="emptyTitle">Open a drawing or 3D model</h1>
+            <p class="start-sub" data-i18n="emptySubtitle">Inspect DWG, DXF, STL, STEP and IGES files locally with AutoCAD shortcuts, revision diff, quantity takeoff, and field reports.</p>
+            <div class="start-actions">
+              <button class="start-action is-primary" data-open="file">
+                <span class="sa-title" data-i18n="emptyOpen">Open drawing or 3D file</span>
+                <span class="sa-desc" data-i18n="startOpenDesc">DWG, DXF, STL, STEP, IGES — drop anywhere</span>
+              </button>
+              <button class="start-action" data-open="compare">
+                <span class="sa-title" data-i18n="emptyCompare">Compare two drawings</span>
+                <span class="sa-desc" data-i18n="startCompareDesc">Geometric and text/dimension revision diff</span>
+              </button>
+              <button class="start-action" data-open="folder">
+                <span class="sa-title" data-i18n="emptyFolder">Open drawing folder</span>
+                <span class="sa-desc" data-i18n="startFolderDesc">Cross-sheet block attributes and text search</span>
+              </button>
+            </div>
+            <div class="empty-note wasm-only">
+              <span data-i18n="emptyNote">All files stay in your browser with zero server upload.</span>
+              <span class="empty-links"><a class="quiet-link" href="/" data-nav-home>BiteFoundry</a><button type="button" class="quiet-link inline-btn" data-open-feedback data-i18n="feedbackBtn">Feedback</button></span>
+            </div>
+          </div>
+          <div class="start-col start-samples wasm-only">
+            <h2 data-i18n="startSamplesHeading">Sample workbenches</h2>
+            <div class="sample-list">
+              <button class="sample-item" data-sample="diff">
+                <span class="si-top"><b data-i18n="sampleDiff">Revision diff</b><span class="si-fmt">DXF DIFF</span></span>
+                <span class="si-desc" data-i18n="sampleDiffDesc">2F office Rev.A to Rev.B — added door, moved wall, slab rebar changes</span>
+              </button>
+              <button class="sample-item" data-sample="bridge">
+                <span class="si-top"><b data-i18n="sampleBridge">Bridge inspection</b><span class="si-fmt">MARKUP</span></span>
+                <span class="si-desc" data-i18n="sampleBridgeDesc">Pier elevation with defect overlays, takeoff, and DOCX/PDF reports</span>
+              </button>
+              <button class="sample-item" data-sample="folder">
+                <span class="si-top"><b data-i18n="sampleFolder">3-sheet folder</b><span class="si-fmt">LAYOUTS</span></span>
+                <span class="si-desc" data-i18n="sampleFolderDesc">Multi-sheet folder with Paper Space layouts and TITLE_BLOCK register</span>
+              </button>
+              <button class="sample-item" data-sample="dwg">
+                <span class="si-top"><b data-i18n="sampleDwg">Real DWG</b><span class="si-fmt">AC1032</span></span>
+                <span class="si-desc" data-i18n="sampleDwgDesc">Ground.dwg — 26 layers, blocks, hatches, and layer takeoff</span>
+              </button>
+              <button class="sample-item" data-sample="step">
+                <span class="si-top"><b data-i18n="sampleStep">3D STEP model</b><span class="si-fmt">STEP 3D</span></span>
+                <span class="si-desc" data-i18n="sampleStepDesc">demo-bracket.step — WebGL2 orbit, crease edges, and 3D measurement</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <output id="toast" role="status" hidden></output>
+    </div>
+    <aside class="panel" id="inspector" aria-label="Properties" data-i18n-aria="inspectorAria"></aside>
+  </main>
+  <form id="cmd-bar" class="cmdbar" autocomplete="off">
+    <label for="cmd-bar-input" class="cmd-prefix" data-i18n="cmdPrefix">Command:</label>
+    <input id="cmd-bar-input" type="text" spellcheck="false" autocomplete="off" placeholder="DI, ZE, LA, R, MODEL, LAYOUT" data-i18n-placeholder="cmdBarPlaceholder">
+    <span id="cmd-bar-hint" class="cmd-hint">DI &nbsp; ZE &nbsp; LA &nbsp; R &nbsp; G</span>
+  </form>
+  <footer class="statusbar">
+    <nav id="layout-tabs" class="layout-tabs" hidden aria-label="Layouts" data-i18n-aria="layoutsAria"></nav>
+    <output id="coords"></output>
+    <button id="grid-pill" type="button" class="status-pill" hidden><span data-i18n="dockGrid">Grid</span> <b id="grid-step"></b></button>
+    <span id="osnap-pill" class="status-pill is-on" hidden data-i18n="osnapStatus">OSNAP END/MID</span>
+    <button id="rot-pill" class="status-pill is-turn" hidden aria-label="Reset rotation" title="Reset rotation" data-i18n-aria="rotReset" data-i18n-title="rotReset"></button>
+    <span id="iso-pill" class="status-pill" hidden><span data-i18n="isoLabel">Isolated</span> <b id="iso-name"></b><button id="iso-clear" class="text-btn" data-i18n="isoClear">Clear</button></span>
+    <span id="folder-badge" hidden></span>
+    <span class="status-right">
+      <span class="local-pill wasm-only" data-i18n="localWasm">Local WASM</span>
+      <button id="open-feedback" class="text-btn wasm-only" data-open-feedback data-i18n="feedbackBtn">Feedback</button>
+      <button id="open-palette" class="text-btn">Ctrl+K</button>
+    </span>
+  </footer>
+</div>
 <div id="export-menu" popover role="menu" aria-label="Export" data-i18n-aria="exportMenuAria">
   <button role="menuitem" data-kind="diff_pdf" data-i18n="expDiffPdf">Diff Overlay PDF</button>
   <button role="menuitem" data-kind="diff_xlsx" data-i18n="expDiffXlsx">Diff &amp; Takeoff Excel (6 sheets)</button>

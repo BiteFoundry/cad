@@ -60,6 +60,8 @@ const I18N_JS: &str = include_str!("../web/i18n.js");
 const TRANSPORT_JS: &str = include_str!("../web/transport.js");
 const MARKUP_STORE_JS: &str = include_str!("../web/markup-store.js");
 const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
+const PUBLIC_SANS_LATIN: &[u8] = include_bytes!("../web/fonts/public-sans-latin.woff2");
+const PUBLIC_SANS_LATIN_EXT: &[u8] = include_bytes!("../web/fonts/public-sans-latin-ext.woff2");
 const TOKEN_SLOT: &str = "__CAD_TOKEN__";
 const PAGE_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'";
 
@@ -195,6 +197,30 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
             asset("text/javascript; charset=utf-8", MARKUP_STORE_JS),
         )
         .route("/favicon.svg", asset("image/svg+xml", FAVICON_SVG))
+        .route(
+            "/fonts/public-sans-latin.woff2",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "font/woff2"),
+                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    ],
+                    PUBLIC_SANS_LATIN,
+                )
+            }),
+        )
+        .route(
+            "/fonts/public-sans-latin-ext.woff2",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "font/woff2"),
+                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    ],
+                    PUBLIC_SANS_LATIN_EXT,
+                )
+            }),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::new(config.guard.clone()),
             bitefoundry_serve::request_guard_middleware,

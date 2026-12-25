@@ -18,12 +18,12 @@ const CAD_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style
   + "base-uri 'self'; form-action 'self'";
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-  ".json": "application/json", ".wasm": "application/wasm", ".ttf": "font/ttf", ".txt": "text/plain; charset=utf-8",
+  ".json": "application/json", ".wasm": "application/wasm", ".ttf": "font/ttf", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8",
   ".step": "model/step", ".stp": "model/step", ".stl": "model/stl", ".svg": "image/svg+xml",
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt", "fonts/public-sans-latin.woff2", "fonts/public-sans-latin-ext.woff2"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),

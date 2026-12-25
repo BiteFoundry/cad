@@ -319,7 +319,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     const cam = camera();
     const scene = resources();
     gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.clearColor(...(light ? [0.98, 0.98, 0.98] : [0.035, 0.035, 0.043]), 1);
+    gl.clearColor(...(light ? [0.984, 0.984, 0.973] : [0.043, 0.059, 0.086]), 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     const shown = scene.parts.filter(({ part }) => part.visible !== false);

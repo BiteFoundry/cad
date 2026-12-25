@@ -1,0 +1,288 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-25T08:02:00Z",
+  "title": "Design System: BiteFoundry CAD — Nordic Drafting & Obsidian Atelier",
+  "extensions": {
+    "colorMeta": {
+      "slate-header-top": {
+        "role": "primary",
+        "displayName": "Satin Slate Top",
+        "canonical": "#1f2f44",
+        "tonalRamp": [
+          "#0a1019",
+          "#101926",
+          "#182536",
+          "#1f2f44",
+          "#324967",
+          "#597396",
+          "#9eb3cc",
+          "#e4edf8"
+        ]
+      },
+      "slate-header-bottom": {
+        "role": "primary",
+        "displayName": "Satin Slate Base",
+        "canonical": "#182536",
+        "tonalRamp": [
+          "#090e16",
+          "#101926",
+          "#182536",
+          "#23364f",
+          "#3a5375",
+          "#6580a3",
+          "#a7bad2",
+          "#e8eff8"
+        ]
+      },
+      "accent-signal": {
+        "role": "secondary",
+        "displayName": "Signal Indigo",
+        "canonical": "#3b5ccc",
+        "tonalRamp": [
+          "#13204d",
+          "#1e347c",
+          "#2c49a8",
+          "#3b5ccc",
+          "#5d7ce0",
+          "#8aa4ee",
+          "#c2d1f8",
+          "#edf1fd"
+        ]
+      },
+      "diff-added": {
+        "role": "semantic",
+        "displayName": "Revision Added Cobalt",
+        "canonical": "#1d5bd6",
+        "tonalRamp": [
+          "#0b2254",
+          "#123682",
+          "#1849ad",
+          "#1d5bd6",
+          "#457ce6",
+          "#7aa4f0",
+          "#bad1f9",
+          "#ecf3fe"
+        ]
+      },
+      "diff-modified": {
+        "role": "semantic",
+        "displayName": "Revision Modified Amber",
+        "canonical": "#c2590a",
+        "tonalRamp": [
+          "#4a2003",
+          "#733305",
+          "#9b4607",
+          "#c2590a",
+          "#de7b2c",
+          "#eeaa6d",
+          "#f8d5b3",
+          "#fdf3e7"
+        ]
+      },
+      "pearl-tray": {
+        "role": "neutral",
+        "displayName": "Pearl Tray",
+        "canonical": "#eef0ec",
+        "tonalRamp": [
+          "#1d201c",
+          "#343933",
+          "#565d54",
+          "#7e867c",
+          "#a8afa5",
+          "#cfd4cc",
+          "#eef0ec",
+          "#f9faf8"
+        ]
+      },
+      "drafting-sheet": {
+        "role": "neutral",
+        "displayName": "Drafting Sheet Ivory",
+        "canonical": "#fbfbf8",
+        "tonalRamp": [
+          "#1b1c18",
+          "#34362f",
+          "#585b51",
+          "#828679",
+          "#aeb2a6",
+          "#d5d8cf",
+          "#f0f1ec",
+          "#fbfbf8"
+        ]
+      },
+      "dark-tray": {
+        "role": "neutral",
+        "displayName": "Obsidian Tray",
+        "canonical": "#0e131b",
+        "tonalRamp": [
+          "#06090d",
+          "#0b0f16",
+          "#0e131b",
+          "#151d29",
+          "#222e42",
+          "#435570",
+          "#8b9cb3",
+          "#eef3f9"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "heading": {
+        "displayName": "Start Heading",
+        "purpose": "Primary action heading on the AutoCAD-style Start tab."
+      },
+      "panel-title": {
+        "displayName": "Panel Heading",
+        "purpose": "Sticky workflow headers for Diff, Layers, Takeoff, Attrs, and Search."
+      },
+      "body": {
+        "displayName": "UI Body",
+        "purpose": "Standard buttons, navigation labels, ledger entries, and form fields."
+      },
+      "mono-data": {
+        "displayName": "Mono Data",
+        "purpose": "Coordinates, AutoCAD command aliases, revision counts, and takeoff figures."
+      }
+    },
+    "shadows": [
+      {
+        "name": "card-shadow",
+        "value": "0 1px 3px rgb(27 41 59 / 0.05)",
+        "purpose": "Subtle elevation on docked toolstrip, sidebars, and command bar."
+      },
+      {
+        "name": "canvas-shadow",
+        "value": "0 1px 4px rgb(27 41 59 / 0.06)",
+        "purpose": "Crisp edge separation for the 10px-inset drafting sheet."
+      },
+      {
+        "name": "compass-shadow",
+        "value": "0 2px 8px rgb(27 41 59 / 0.10)",
+        "purpose": "Tactile lift on the 48x48 2D satin compass dial."
+      },
+      {
+        "name": "menu-shadow",
+        "value": "0 12px 32px rgb(27 41 59 / 0.16)",
+        "purpose": "Overlay depth for Export menu, Command Palette, and Feedback dialog."
+      }
+    ],
+    "motion": [
+      {
+        "name": "control-transition",
+        "value": "140ms ease-out",
+        "purpose": "Color, border, background, and opacity transitions on interactive controls."
+      },
+      {
+        "name": "theme-snap",
+        "value": "0ms",
+        "purpose": "Atomic dark/light switch via .no-theme-transition without button lag."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact-header",
+        "value": "1180px"
+      },
+      {
+        "name": "stacked-workspace",
+        "value": "900px"
+      },
+      {
+        "name": "mobile-icons",
+        "value": "560px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Workflow Segmented Switcher",
+      "kind": "nav",
+      "refersTo": "workflow-tab-active",
+      "description": "Centered header switcher exposing Layers, Diff, Takeoff, Attrs, Search, and Inspect.",
+      "html": "<nav class=\"ds-wf-seg\"><button class=\"ds-wf-btn\">Layers</button><button class=\"ds-wf-btn is-active\">Diff <span class=\"ds-wf-cnt\">17</span></button><button class=\"ds-wf-btn\">Takeoff <span class=\"ds-wf-cnt\">96㎡</span></button><button class=\"ds-wf-btn\">Attrs</button></nav>",
+      "css": ".ds-wf-seg{display:inline-flex;gap:2px;padding:3px;border-radius:9px;background:rgb(9 15 24 / .36);border:1px solid rgb(255 255 255 / .11);font:500 11.5px/1 'Public Sans',system-ui,sans-serif}.ds-wf-btn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:#9eb3cc;cursor:pointer}.ds-wf-btn:hover{background:rgb(255 255 255 / .08);color:#fff}.ds-wf-btn.is-active{background:#fff;color:#1b293b;font-weight:600;box-shadow:0 1px 3px rgb(0 0 0 / .22)}.ds-wf-cnt{font:600 11px/1 ui-monospace,monospace;padding:2px 5px;border-radius:4px;background:rgb(27 41 59 / .11)}"
+    },
+    {
+      "name": "Docked CAD Tool Button",
+      "kind": "button",
+      "refersTo": "tool-button-active",
+      "description": "Chamfered 6px AutoCAD drafting tool button with inline monospace alias badge.",
+      "html": "<div class=\"ds-tool-row\"><button class=\"ds-tool is-active\">Select</button><button class=\"ds-tool\">Measure <kbd>DI</kbd></button><button class=\"ds-tool is-toggle\">Grid <kbd>G</kbd></button></div>",
+      "css": ".ds-tool-row{display:inline-flex;gap:4px;font:500 12px/1 'Public Sans',system-ui,sans-serif}.ds-tool{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border:1px solid transparent;border-radius:6px;background:transparent;color:#435060;cursor:pointer}.ds-tool:hover{background:#e7eae3;color:#17202a}.ds-tool.is-active{background:#1b293b;color:#fff}.ds-tool.is-toggle{background:rgb(59 92 204 / .09);border-color:rgb(59 92 204 / .24);color:#3b5ccc;font-weight:600}.ds-tool kbd{font:500 11px/1 ui-monospace,monospace;opacity:.8}"
+    },
+    {
+      "name": "Numbered Revision Jump Row",
+      "kind": "custom",
+      "refersTo": "panel-card",
+      "description": "Ledger item pairing a circular numbered badge with a canvas diff callout pin.",
+      "html": "<button class=\"ds-jump is-selected\"><span class=\"ds-jump-num\">1</span><span class=\"ds-jump-body\"><span class=\"ds-jump-meta\">TXT A-ANNO</span><span class=\"ds-jump-val\">SLAB REBAR: D13@200 → D13@150 (REV.B)</span></span></button>",
+      "css": ".ds-jump{display:flex;align-items:flex-start;gap:9px;width:270px;padding:8px 9px;border-radius:7px;border:1px solid rgb(194 89 10 / .28);background:rgb(194 89 10 / .08);text-align:left;cursor:pointer;font-family:'Public Sans',system-ui,sans-serif}.ds-jump-num{flex:none;width:21px;height:21px;border-radius:50%;background:#c2590a;color:#fff;font:600 11px/1 ui-monospace,monospace;display:grid;place-items:center}.ds-jump-body{display:flex;flex-direction:column;gap:3px}.ds-jump-meta{font:600 11px/1.2 ui-monospace,monospace;color:#5a6676}.ds-jump-val{font-size:12px;font-weight:500;color:#17202a}"
+    },
+    {
+      "name": "Docked AutoCAD Command Bar",
+      "kind": "input",
+      "refersTo": "command-bar",
+      "description": "Always-visible bottom command line executing AutoCAD aliases on Enter.",
+      "html": "<div class=\"ds-cmdbar\"><span class=\"ds-cmd-prefix\">Command:</span><input class=\"ds-cmd-input\" value=\"DI, ZE, LA, R, MODEL, LAYOUT\" readonly><span class=\"ds-cmd-hint\">DI  ZE  LA  R  G</span></div>",
+      "css": ".ds-cmdbar{display:flex;align-items:center;gap:10px;height:34px;padding:0 12px;background:#fff;border:1px solid #d9ddd5;border-radius:8px;box-shadow:0 1px 3px rgb(27 41 59 / .05);font:500 11.5px/1 ui-monospace,monospace}.ds-cmd-prefix{font-weight:600;color:#3b5ccc}.ds-cmd-input{flex:1;border:0;background:transparent;color:#5a6676;font:inherit;outline:none}.ds-cmd-hint{font-size:11px;color:#5a6676}"
+    },
+    {
+      "name": "2D Satin Compass Ring",
+      "kind": "custom",
+      "refersTo": "canvas-sheet",
+      "description": "Draggable 48x48 top-right compass dial syncing live with 2D view rotation.",
+      "html": "<button class=\"ds-compass\" aria-label=\"Compass\"><svg viewBox=\"0 0 44 44\" width=\"44\" height=\"44\"><circle cx=\"22\" cy=\"22\" r=\"18\" fill=\"none\" stroke=\"#d9ddd5\" stroke-width=\"1\"/><path d=\"M22 39v-3M5 22h3M39 22h-3\" stroke=\"#5a6676\" stroke-width=\"1.3\" stroke-linecap=\"round\"/><polygon points=\"22,4.5 24.7,9.8 19.3,9.8\" fill=\"#d13438\"/><text x=\"22\" y=\"18.6\" text-anchor=\"middle\" fill=\"#17202a\" font-size=\"8.5\" font-weight=\"700\">N</text><circle cx=\"22\" cy=\"22\" r=\"1.3\" fill=\"#5a6676\"/></svg></button>",
+      "css": ".ds-compass{width:48px;height:48px;padding:0;border:1px solid #c2c8bc;border-radius:50%;background:#fff;box-shadow:0 2px 8px rgb(27 41 59 / .10);cursor:grab;display:grid;place-items:center}.ds-compass:hover{border-color:#3b5ccc}"
+    },
+    {
+      "name": "Primary Export CTA",
+      "kind": "button",
+      "refersTo": "cta-export",
+      "description": "High-contrast light CTA in the satin slate-indigo header launching PDF, Excel, and DOCX exports.",
+      "html": "<button class=\"ds-export\">Export</button>",
+      "css": ".ds-export{height:28px;padding:0 11px;border:0;border-radius:7px;background:#f8fafc;color:#1b293b;font:600 11.5px/1 'Public Sans',system-ui,sans-serif;cursor:pointer}.ds-export:hover{background:#fff;color:#101926}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Precision Drafting Studio",
+    "overview": "BiteFoundry CAD replaces generic floating SaaS chrome with a tactile, architectural engineering workstation built around AutoCAD muscle memory. In its default Nordic Drafting light appearance, a committed satin slate-indigo header anchors warm pearl-stone workspace trays and gently inset 10px-rounded vellum drafting sheets so the engineering drawing owns the viewport while controls stay quiet, flat, and unmistakable. Switching to Obsidian Atelier dark mode preserves the exact geometry and tonal separation in brushed midnight slate, luminous cobalt active tools, and warm gold-amber revision signals.\n\nThe system explicitly rejects floating frosted-glass docks, 999px pill-everywhere chrome, decorative eyebrow labels, nested cards, middle-dot copy chains, and marketing landing hero screens. Every chrome region serves a concrete engineering job: document switching (including an AutoCAD-native Start tab), one-glance workflow discovery (Layers, Diff, Takeoff, Attrs, Search, Inspect), docked drafting tools, live on-canvas numbered callout pins, an interactive Command: bar, and a Model / Paper Space status strip.",
+    "keyCharacteristics": [
+      "Committed satin slate-indigo top frame paired with warm pearl-stone trays and 10px-inset drafting sheets.",
+      "Soft 6px–8px chamfered controls with crisp 1px mineral hairlines and zero frosted-glass blur.",
+      "Self-hosted variable Public Sans paired with tabular monospace for coordinates, aliases, and schedules.",
+      "Exact 1:1 semantic parity between UI Diff counters/pins and the Rust CADV / PDF vector renderer."
+    ],
+    "rules": [
+      {
+        "name": "The Renderer Parity Rule",
+        "body": "Every Diff color badge, pin, and legend in the DOM must match the Rust CADV and PDF vector renderer hues so engineers never translate between two color vocabularies.",
+        "section": "colors"
+      },
+      {
+        "name": "The Chrome Quarantine Rule",
+        "body": "Decorative color never enters headers, trays, or inactive rows; chromatic ink signals only active state, geometry deltas, layer identity, or defect classification.",
+        "section": "colors"
+      },
+      {
+        "name": "The Zero-Flash Theme Rule",
+        "body": "Theme transitions disable button color transition durations for a single reflow frame (.no-theme-transition) so dark/light toggles snap atomically without white buttons lagging behind the dark canvas.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep every functional UI string at 11px or larger (12px+ for body prose and descriptions) and use Public Sans before CJK fallbacks.",
+      "Do preserve 1px mineral borders, 6px–10px chamfered radii, and flat tonal elevation across every new panel or control.",
+      "Do route all new CAD actions through both visible toolbar/workflow controls and AutoCAD aliases in COMMANDS so #cmd-bar-input and Ctrl+K stay in sync.",
+      "Do verify every UI change in both Nordic Drafting Light and Obsidian Atelier Dark at 1440×900 and 390×844 (0px horizontal overflow)."
+    ],
+    "donts": [
+      "Don't introduce floating frosted-glass docks, 999px pill button groups, decorative eyebrow labels, middle-dot copy chains, or nested bordered cards inside .canvas-area.",
+      "Don't fetch external CDN fonts, scripts, or images; keep all assets self-hosted under web/ and embedded in src/serve.rs (default-src 'self').",
+      "Don't let inactive tabs clip the active drawing tab or let horizontal overflow silently slice header or toolstrip controls on narrow viewports."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "013375adcfca6b101bface819823917fd0f36cdca0b224b00175a921dfa7b8a6"
+  }
+}

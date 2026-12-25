@@ -43,7 +43,7 @@ const MID_DOUBLE_MS = 350;
 const MID_DOUBLE_PX = 6;
 /** Rows of an attribute table or a search shown at once. */
 const MAX_ROWS = 500;
-const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff & Takeoff";
+const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -56,6 +56,8 @@ let workspace = { tabs: [], folder: null };
 /** State of each tab that was shown, by tab id. See createTabState. */
 const tabsMap = new Map();
 let activeTabId = null;
+/** True while the AutoCAD-style Start tab is displayed in the canvas area. */
+let showingStart = true;
 const cur = () => tabsMap.get(activeTabId) ?? null;
 /** The 3D models open in the page, by tab id. The server never hears of them: see open3dFiles. */
 const tabs3d = new Map();
@@ -374,7 +376,7 @@ function paintGrid() {
   for (let i = Math.ceil(minY / step); i <= maxY / step; i++) line(i, [minX, i * step], [maxX, i * step]);
   const light = document.documentElement.dataset.theme === "light";
   paths.forEach((path, i) => {
-    ctx.strokeStyle = light ? `rgb(9 9 11 / ${[0.055, 0.11, 0.2][i]})` : `rgb(255 255 255 / ${[0.045, 0.09, 0.16][i]})`;
+    ctx.strokeStyle = light ? `rgb(27 41 59 / ${[0.045, 0.095, 0.17][i]})` : `rgb(148 176 218 / ${[0.05, 0.10, 0.18][i]})`;
     ctx.stroke(path);
   });
 }
@@ -462,9 +464,27 @@ function paintOverlay() {
     nodes.push(svg("polygon", { points: path([[x0, y1], [x1, y1], [x1, y0], [x0, y0]]), class: name }));
   };
 
-  // Defects and the zones of a diff are of Model Space.
+  // Defects, revision callout pins, and diff clusters are of Model Space.
   const inModel = tab.layout === "Model";
   if (inModel && tab.mode === "diff" && tab.cluster >= 0) rect(tab.info.clusters[tab.cluster], "cluster");
+  if (inModel && tab.info.diff_mode && tab.mode === "diff" && tab.info.text_changes?.length) {
+    tab.info.text_changes.forEach((c, i) => {
+      const anchor = c.bbox ? [c.bbox.min_x, c.bbox.max_y] : [c.x, c.y];
+      const [sx, sy] = toScreen(anchor);
+      if (sx < -24 || sy < -24 || sx > stage.clientWidth + 24 || sy > stage.clientHeight + 24) return;
+      const pin = svg("g", { class: `diff-pin${tab.selectedChangeIdx === i ? " is-active" : ""}`, "data-change": String(i) });
+      pin.append(
+        svg("circle", { cx: sx - 12, cy: sy - 10, r: 10 }),
+        svg("text", { x: sx - 12, y: sy - 10 }, String(i + 1)),
+      );
+      pin.addEventListener("pointerdown", (e) => e.stopPropagation());
+      pin.addEventListener("click", (e) => {
+        e.stopPropagation();
+        focusTextChange(tab, i);
+      });
+      nodes.push(pin);
+    });
+  }
   if (tab.picked) rect(tab.picked.bbox, "pick");
   if (tab.searchHit) {
     const [x, y] = toScreen(tab.searchHit);
@@ -831,13 +851,15 @@ function setTool(next) {
 
 /** Show the tool of the tab in front. Defects are not drawn before those on disk are read. */
 function renderTools() {
-  const tab = cur();
-  const model = cur3d();
+  const onStart = showingStart || (!cur() && !cur3d());
+  const tab = onStart ? null : cur();
+  const model = onStart ? null : cur3d();
   const tool = (tab ?? model)?.tool ?? "select";
   const inDefect = DEFECT_TOOLS.includes(tool);
   stage.dataset.tool = tool;
   $("tools").hidden = !tab && !model;
   $("compass").hidden = !tab;
+  $("osnap-pill").hidden = !tab;
   $("dock-2d").hidden = Boolean(model);
   $("dock-3d").hidden = !model;
   $("grid-toggle-3d").setAttribute("aria-pressed", gridOn);
@@ -846,6 +868,8 @@ function renderTools() {
   $("defect-bar").hidden = !tab || !inDefect;
   $("defect-toggle").setAttribute("aria-pressed", inDefect);
   $("defect-toggle").disabled = !canDrawMarkup(tab);
+  $("wf-inspect").setAttribute("aria-pressed", Boolean(tab && inDefect));
+  $("wf-inspect").disabled = !canDrawMarkup(tab);
   $("finish").hidden = !draft.length;
   $("finish").disabled = !canDrawMarkup(tab);
   $("kind").disabled = !canDrawMarkup(tab);
@@ -1640,7 +1664,6 @@ function renderLayers(tab) {
   $("layers-title").textContent = t(title);
   $("layer-filter").dataset.i18nAria = filterAria;
   $("layer-filter").setAttribute("aria-label", t(filterAria));
-  $("takeoff").parentElement.hidden = Boolean(model);
   $("layers-on").disabled = $("layers-off").disabled = $("layer-filter").disabled = !tab && !model;
   const filter = $("layer-filter").value.trim().toLowerCase();
   const shown = (model?.parts ?? tab?.layers ?? []).filter((l) => l.name.toLowerCase().includes(filter));
@@ -1727,16 +1750,37 @@ function renderTakeoff(tab) {
     el("table", { hidden: !tab }, head, ...quantities.map(layerRow)),
     el("details", { hidden: !blocks.length }, el("summary", { textContent: t("takeoffBlocks") }), el("table", {}, ...blocks.map(blockRow))),
   );
+  $("takeoff-export").hidden = !tab;
+  const maxArea = quantities.reduce((best, l) => Math.max(best, l.total_area * toM * toM), 0);
+  const badge = $("wf-takeoff-badge");
+  if (tab && maxArea >= 0.1) {
+    badge.textContent = `${num(maxArea, maxArea >= 10 ? 0 : 1)}㎡`;
+    badge.hidden = false;
+  } else if (tab && quantities.length) {
+    badge.textContent = `${num(quantities.length, 0)}`;
+    badge.hidden = false;
+  } else {
+    badge.hidden = true;
+  }
   renderIsolation(tab);
 }
 
-/** A row of a side list that goes somewhere: `meta` in small above `value`. */
-function jumpItem(meta, value, onclick) {
-  return el("li", {}, el("button", { onclick },
-    el("span", { className: "body" },
-      el("span", { className: "meta" }, ...meta),
-      el("span", { className: "value", textContent: value })),
-    chevronIcon()));
+/** A row of a side list that goes somewhere: `meta` in small above `value`, with optional numbered badge. */
+function jumpItem(meta, value, onclick, badgeNum = null) {
+  const btn = el("button", {
+    onclick: (e) => {
+      const list = e.currentTarget.closest(".jump-list");
+      if (list) for (const b of list.querySelectorAll("button.is-selected-item")) b.classList.remove("is-selected-item");
+      e.currentTarget.classList.add("is-selected-item");
+      onclick(e);
+    },
+  },
+  ...(badgeNum !== null ? [el("span", { className: "jump-num", textContent: String(badgeNum) })] : []),
+  el("span", { className: "body" },
+    el("span", { className: "meta" }, ...meta),
+    el("span", { className: "value", textContent: value })),
+  chevronIcon());
+  return el("li", {}, btn);
 }
 
 /** A box around `(x, y)` that shows what is there, in a space of the extent `world`. */
@@ -1754,6 +1798,17 @@ function textChangeBox(info, { bbox, x, y }) {
   return { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad };
 }
 
+function focusTextChange(tab, index) {
+  const c = tab.info.text_changes?.[index];
+  if (!c) return;
+  tab.selectedChangeIdx = index;
+  setLayout(tab, "Model");
+  flyTo(tab, textChangeBox(tab.info, c));
+  const buttons = $("change-list").querySelectorAll("button");
+  buttons.forEach((b, idx) => b.classList.toggle("is-selected-item", idx === index));
+  requestPaint();
+}
+
 function renderCompare(tab) {
   const { text_changes: changes = [], clusters = [] } = tab?.info ?? {};
   $("compare-empty").hidden = tab?.info.diff_mode ?? false;
@@ -1762,23 +1817,31 @@ function renderCompare(tab) {
   const value = ({ old_text, new_text }) =>
     old_text === null ? `+${new_text}` : new_text === null ? `-${old_text}` : `${old_text} → ${new_text}`;
   $("change-count").textContent = t("countUnit", { n: num(changes.length, 0) });
-  $("change-list").replaceChildren(...changes.map((c) => jumpItem([
-    el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
-    el("span", { className: "layer", textContent: c.layer }),
-  ], value(c), () => {
-    setLayout(tab, "Model");
-    flyTo(tab, textChangeBox(tab.info, c));
-  })));
+  $("change-list").replaceChildren(...changes.map((c, i) => {
+    const li = jumpItem([
+      el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
+      el("span", { className: "layer", textContent: c.layer }),
+    ], value(c), () => focusTextChange(tab, i), i + 1);
+    if (tab?.selectedChangeIdx === i) li.querySelector("button")?.classList.add("is-selected-item");
+    return li;
+  }));
   $("zone-count").textContent = t("zoneCountUnit", { n: num(clusters.length, 0) });
   $("zone-list").replaceChildren(...clusters.map((c, i) =>
-    jumpItem([t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
+    jumpItem([c.item_count === 1 ? t("zoneChangeOne") : t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
 }
 
 function renderDiffBar(tab) {
   const diff = tab?.info.diff_mode ?? false;
   $("diff-group").hidden = !diff;
-  if (!diff) return;
+  const wfDiff = $("wf-diff-count");
+  if (!diff) {
+    wfDiff.hidden = true;
+    return;
+  }
   const { diff_summary: summary, clusters } = tab.info;
+  const total = ["added", "removed", "modified", "layer_changed"].reduce((acc, k) => acc + (summary[k] ?? 0), 0);
+  wfDiff.textContent = num(total, 0);
+  wfDiff.hidden = total === 0;
   const counts = ["added", "removed", "modified", "layer_changed"]
     .filter((status) => summary[status] > 0)
     .map((status) => el("span", { className: status, textContent: `${diffLabel(status)} ${num(summary[status])}` }));
@@ -1829,6 +1892,7 @@ function createTabState(id, info) {
     isolated: null,
     mode: info.diff_mode ? "diff" : "normal",
     cluster: -1,
+    selectedChangeIdx: -1,
     tool: "select",
     defectKind: "C",
     markup: { etag: null, file: { defects: [] } },
@@ -1860,6 +1924,11 @@ const closingTabs = new Set();
 async function openTab(id) {
   if (tabs3d.has(id)) {
     if (id !== activeTabId) activateTab(id);
+    else if (showingStart) {
+      showingStart = false;
+      renderActiveTab();
+      viewer3d.resize();
+    }
     return;
   }
   if (closingTabs.has(id)) return;
@@ -1878,6 +1947,11 @@ async function openTab(id) {
   }
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
   if (id !== activeTabId) activateTab(id, fresh);
+  else if (showingStart) {
+    showingStart = false;
+    renderActiveTab();
+    requestPaint();
+  }
 }
 
 /** Put the tab `id`, or no tab, in front. What the last one left on the stage goes first. */
@@ -1905,6 +1979,7 @@ function activateTab(id, fitInitial = false) {
   grid.getContext("2d").clearRect(0, 0, grid.width, grid.height);
   overlay.replaceChildren();
   activeTabId = id;
+  showingStart = !id;
   const model = cur3d();
   document.body.classList.toggle("is-3d", Boolean(model));
   $("stage3d").hidden = !model;
@@ -1984,10 +2059,10 @@ function setLayout(tab, nextLayout, focusBox = null) {
   refresh(tab);
 }
 
-/** The spaces of the drawing in front as tabs: Model Space when it holds anything, then each layout. */
+/** The spaces of the drawing in front as tabs: Model Space plus each Paper Space layout. */
 function renderLayoutTabs(tab) {
   const layouts = tab?.info.layouts ?? [];
-  const spaces = layouts.length ? [...(tab.info.world_bbox ? ["Model"] : []), ...layouts.map((l) => l.name)] : [];
+  const spaces = tab ? [...(tab.info.world_bbox ? ["Model"] : []), ...layouts.map((l) => l.name)] : [];
   $("layout-tabs").hidden = !spaces.length;
   $("layout-tabs").replaceChildren(...spaces.map((name) => {
     const button = el("button", {
@@ -2079,21 +2154,25 @@ function renderActiveTab() {
   const model = cur3d();
   const info = tab?.info;
   const blank = !tab && !model && !workspace.folder;
+  const onStart = showingStart || (!tab && !model);
   document.body.classList.toggle("is-blank", blank);
-  document.title = info?.file ?? model?.file ?? DEFAULT_TITLE;
+  document.body.classList.toggle("is-start-only", onStart && !workspace.folder);
+  document.title = !onStart ? (info?.file ?? model?.file ?? DEFAULT_TITLE) : DEFAULT_TITLE;
+  $("tab-start").classList.toggle("is-active", onStart);
   renderFileMeta();
-  $("empty-state").hidden = Boolean(tab ?? model);
-  $("conflict").hidden = !(tab?.conflict ?? false);
+  $("empty-state").hidden = !onStart;
+  $("conflict").hidden = onStart || !(tab?.conflict ?? false);
   const dirty = Boolean(tab && unsaved(tab));
   $("save").hidden = !dirty;
   $("save").disabled = !canEditMarkup(tab) || !dirty;
-  if (model) show3dCoords(null);
+  if (onStart) $("coords").textContent = "";
+  else if (model) show3dCoords(null);
   else $("coords").textContent = "";
   renderTabs();
   renderSide();
   renderTools();
-  renderLayoutTabs(tab);
-  renderDiffBar(tab);
+  renderLayoutTabs(onStart ? null : tab);
+  renderDiffBar(onStart ? null : tab);
   renderLayers(tab);
   renderTakeoff(tab);
   renderCompare(tab);
@@ -2103,11 +2182,12 @@ function renderActiveTab() {
 }
 
 function renderTabs() {
+  const onStart = showingStart || (!cur() && !cur3d());
   $("tabs").replaceChildren(...allTabs().map(({ id, file, old_file, diff_mode, kind }) => {
     const tag = kind === "3d" ? "3D" : diff_mode ? t("tabDiffTag") : null;
     const state = tabsMap.get(id);
     const busy = closingTabs.has(id) || Boolean(state?.locked);
-    const classes = ["tab", id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
+    const classes = ["tab", !onStart && id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
     return el("div", { id: `tab-${id}`, className: classes.filter(Boolean).join(" ") },
       el("button", { className: "tab-open", disabled: busy, title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
         el("span", { className: "dirty", title: t("tabDirtyTitle") }),
@@ -2115,6 +2195,7 @@ function renderTabs() {
         ...(tag ? [el("span", { className: "tag", textContent: tag })] : [])),
       el("button", { className: "tab-close", disabled: busy, ariaLabel: t("tabCloseAria", { file }), textContent: "×", onclick: () => run(() => closeTab(id)) }));
   }));
+  $("tabs").querySelector(".tab.is-active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
 }
 
 /** Take what the server has open now, dropping the state of tabs it no longer has. */
@@ -2123,8 +2204,11 @@ function applyWorkspace(next) {
   for (const id of tabsMap.keys()) {
     if (!next.tabs.some((tab) => tab.id === id)) tabsMap.delete(id);
   }
+  const onStart = showingStart || (!cur() && !cur3d());
   document.body.classList.toggle("is-blank", !activeDoc() && !workspace.folder);
+  document.body.classList.toggle("is-start-only", onStart && !workspace.folder);
   renderTabs();
+  renderSide();
   renderScopes();
 }
 
@@ -2237,6 +2321,7 @@ async function openFiles(items, asFolder = false, folderName, sampleId = null) {
   if (folder) {
     attrs = null;
     found = null;
+    wantedScope = "folder";
   }
   applyWorkspace(next);
   if (opened) {
@@ -2244,7 +2329,9 @@ async function openFiles(items, asFolder = false, folderName, sampleId = null) {
     showSide(tabsMap.get(opened).info.diff_mode ? "compare" : "layers");
     return tabsMap.get(opened);
   }
-  showSide(cur() ? sideTab : "search");
+  document.body.classList.remove("sidebar-hidden");
+  $("toggle-sidebar").setAttribute("aria-pressed", true);
+  showSide("search");
   return null;
 }
 
@@ -2437,13 +2524,18 @@ function showSide(name) {
   refreshSide();
 }
 
-/** Show the chosen side pane. A 3D model has its parts where the layers are, and nothing for the other panes. */
+/** Show the chosen side pane. A 3D model has its parts where the layers are, and disables 2D-only workflows. */
 function renderSide() {
-  const shown = cur3d() ? "layers" : sideTab;
-  $("side-tabs").hidden = Boolean(cur3d());
-  for (const button of $("side-tabs").children) {
-    button.setAttribute("aria-pressed", button.dataset.side === shown);
-    $(`side-${button.dataset.side}`).hidden = button.dataset.side !== shown;
+  const model = cur3d();
+  const onStart = showingStart || (!cur() && !model);
+  const shown = model ? "layers" : sideTab;
+  $("wf-layers-label").textContent = t(model ? "parts" : "sideLayers");
+  for (const button of $("side-tabs").querySelectorAll("[data-side]")) {
+    const side = button.dataset.side;
+    const disabled = Boolean(model) ? side !== "layers" : onStart && !workspace.folder;
+    button.disabled = disabled;
+    button.setAttribute("aria-pressed", !disabled && side === shown);
+    $(`side-${side}`).hidden = side !== shown;
   }
 }
 
@@ -2608,12 +2700,13 @@ async function jumpTo(scope, originTabId, row) {
 let inspectorMode = "auto";
 
 function syncInspectorVisibility() {
-  const tab = cur();
-  const hasContent = Boolean(tab ? tab.picked || tab.selectedId || tab.markupBlocked : cur3d()?.selectedPartId);
-  const show = Boolean(activeDoc()) && (inspectorMode === "open" || (inspectorMode === "auto" && hasContent));
+  const onStart = showingStart || (!cur() && !cur3d());
+  const tab = onStart ? null : cur();
+  const hasContent = Boolean(tab ? tab.picked || tab.selectedId || tab.markupBlocked : (!onStart && cur3d()?.selectedPartId));
+  const show = !onStart && Boolean(activeDoc()) && (inspectorMode === "open" || (inspectorMode === "auto" && hasContent));
   document.body.classList.toggle("inspector-hidden", !show);
   $("toggle-inspector").setAttribute("aria-pressed", show);
-  $("toggle-inspector").disabled = !activeDoc();
+  $("toggle-inspector").disabled = onStart || !activeDoc();
 }
 
 function toggleInspector() {
@@ -2637,7 +2730,10 @@ function syncThemeLabels() {
 }
 
 function setTheme(next) {
+  document.documentElement.classList.add("no-theme-transition");
   document.documentElement.dataset.theme = next;
+  void document.documentElement.offsetWidth;
+  document.documentElement.classList.remove("no-theme-transition");
   try {
     localStorage.setItem("cad-theme", next);
   } catch {
@@ -2740,7 +2836,7 @@ try {
   const saved = localStorage.getItem("cad-theme");
   if (saved === "light" || saved === "dark") setTheme(saved);
 } catch {
-  // Default dark.
+  // Default light (Nordic Drafting).
 }
 
 /**
@@ -2757,9 +2853,15 @@ const COMMANDS = [
   { alias: "FRONT", labelKey: "cmdFRONT", mode: "3d", run: () => viewer3d.setViewPreset("front") },
   { alias: "RIGHT", labelKey: "cmdRIGHT", mode: "3d", run: () => viewer3d.setViewPreset("right") },
   { alias: "ROTATE", labelKey: "cmdROTATE", mode: "2d", run: () => rotateBy(QUARTER_TURN) },
+  { alias: "R", labelKey: "cmdROTATE", mode: "2d", run: () => rotateBy(QUARTER_TURN) },
+  { alias: "G", labelKey: "cmdGRID", mode: "doc", run: toggleGrid },
   { alias: "ROT0", labelKey: "cmdROT0", mode: "2d", run: () => rotateBy(-cur().cam.rot) },
   { alias: "MODEL", labelKey: "cmdMODEL", mode: "model", run: () => setLayout(cur(), "Model") },
   { alias: "LAYOUT", labelKey: "cmdLAYOUT", mode: "layout", run: nextLayout },
+  { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { openWorkflow("layers"); } },
+  { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
+  { alias: "DIFF", labelKey: "cmdDIFF", mode: "not3d", run: () => { openWorkflow("compare"); } },
+  { alias: "START", labelKey: "cmdSTART", mode: "any", run: () => { showingStart = true; renderActiveTab(); } },
   { alias: "LAYISO", labelKey: "cmdLAYISO", mode: "2d", run: isolatePicked },
   { alias: "LAYON", labelKey: "cmdLAYON", mode: "doc", run: () => setAllLayers(true) },
   { alias: "LAYOFF", labelKey: "cmdLAYOFF", mode: "doc", run: () => setAllLayers(false) },
@@ -2927,8 +3029,77 @@ $("cluster-prev").addEventListener("click", () => stepCluster(-1));
 $("cluster-next").addEventListener("click", () => stepCluster(1));
 $("swap").addEventListener("click", () => run(() => swapTab(cur())));
 
+function openWorkflow(side) {
+  if (showingStart && (cur() || cur3d())) {
+    showingStart = false;
+    renderActiveTab();
+  }
+  document.body.classList.remove("sidebar-hidden");
+  $("toggle-sidebar").setAttribute("aria-pressed", true);
+  showSide(side);
+}
+
+let lastCmd = "";
+function submitCmdBar(raw) {
+  const typed = raw.trim();
+  if (!typed) return;
+  const upper = typed.toUpperCase();
+  const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
+  const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || (!cur3d() && (cur() || workspace.folder)));
+  const exact = visible.find((c) => c.alias.toUpperCase() === upper && isReady(c));
+  const partial = exact ? [exact] : visible.filter((c) => isReady(c) && `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed.toLowerCase()));
+  if (exact || partial.length === 1) {
+    const cmd = exact ?? partial[0];
+    lastCmd = cmd.alias;
+    $("cmd-bar-hint").textContent = `Last: ${cmd.alias}`;
+    $("cmd-bar-input").value = "";
+    $("cmd-bar-input").blur();
+    cmd.run();
+    return;
+  }
+  $("cmd-bar-input").value = "";
+  $("cmd-bar-input").blur();
+  openPalette();
+  $("cmd-input").value = typed;
+  chosen = 0;
+  renderPalette();
+}
+
+$("tab-start").addEventListener("click", () => {
+  showingStart = true;
+  renderActiveTab();
+});
+$("wf-inspect").addEventListener("click", () => {
+  const tab = cur();
+  if (!tab || !canDrawMarkup(tab)) return;
+  if (showingStart) {
+    showingStart = false;
+    renderActiveTab();
+  }
+  const entering = !DEFECT_TOOLS.includes(tab.tool);
+  setTool(entering ? "line" : "select");
+  if (entering && document.body.classList.contains("inspector-hidden")) toggleInspector();
+});
+$("takeoff-export").addEventListener("click", () => run(() => exportFile("takeoff_xlsx")));
+$("grid-pill").addEventListener("click", toggleGrid);
+$("cmd-bar").addEventListener("submit", (e) => {
+  e.preventDefault();
+  submitCmdBar($("cmd-bar-input").value);
+});
+$("cmd-bar-input").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.currentTarget.value = "";
+    e.currentTarget.blur();
+  } else if (e.key === "ArrowUp" && lastCmd && !e.currentTarget.value) {
+    e.preventDefault();
+    e.currentTarget.value = lastCmd;
+  }
+});
+
 $("side-tabs").addEventListener("click", (e) => {
-  if (e.target.dataset.side) showSide(e.target.dataset.side);
+  const btn = e.target.closest("[data-side]");
+  if (btn && !btn.disabled) openWorkflow(btn.dataset.side);
 });
 for (const group of [$("attr-scope"), $("search-scope")]) {
   group.addEventListener("click", (e) => {
