@@ -890,7 +890,9 @@ function readMarkupJson(tab, text) {
     throw new Error(`단위가 달라 불러오지 않았습니다: 결함 기록은 ${candidate.unit}, 이 도면은 ${unit}`);
   }
   const owner = candidate.drawing_file;
-  if (owner && String(owner).toLowerCase() !== tab.info.file.toLowerCase()) {
+  if (!owner) {
+    candidate.drawing_file = tab.info.file;
+  } else if (String(owner).toLowerCase() !== tab.info.file.toLowerCase()) {
     if (!confirm(`이 결함 기록은 '${owner}' 도면용입니다. 현재 도면에 불러올까요?`)) return null;
     candidate.drawing_file = tab.info.file;
   }
@@ -916,14 +918,21 @@ async function importMarkupJson(tab, picked) {
     const candidate = readMarkupJson(tab, await picked.text());
     if (!candidate) return;
     let clearedPhotos = 0;
+    const photoPrefix = `${stemOf(tab)}.cad-photos/`;
     for (const defect of candidate.defects) {
       if (defect.photo_path == null) continue;
-      const name = encodeURIComponent(String(defect.photo_path).split("/").at(-1));
+      const photoPath = String(defect.photo_path);
+      const name = photoPath.startsWith(photoPrefix) ? photoPath.slice(photoPrefix.length) : "";
+      if (!name || name.includes("/") || name.includes("\\")) {
+        defect.photo_path = null;
+        clearedPhotos += 1;
+        continue;
+      }
       try {
-        await api(`/api/photos/${name}?${tabQuery(tab)}`);
+        await api(`/api/photos/${encodeURIComponent(name)}?${tabQuery(tab)}`);
       } catch (e) {
         // Photos stay with the session they were added in: only one that is not here is dropped.
-        if (e.status !== 404) throw e;
+        if (e.status !== 404 && e.status !== 400) throw e;
         defect.photo_path = null;
         clearedPhotos += 1;
       }
@@ -1527,7 +1536,7 @@ async function loadSample(id) {
     }));
     const defects = markup ? await (await fetched(markup)).json() : null;
     const tab = await openFiles(items, Boolean(folder), folder);
-    if (defects) await seedMarkup(tab, defects);
+    if (defects && tab) await seedMarkup(tab, defects);
   } finally {
     loadingSample = false;
   }

@@ -46,7 +46,7 @@ function build() {
   run("cargo", cargo, { ...process.env, RUSTC_WRAPPER: "" });
   const target = process.env.CARGO_TARGET_DIR ?? join(root, "target");
   const built = join(target, "wasm32-unknown-unknown", "wasm-release", "cad_wasm.wasm");
-  run("wasm-bindgen", ["--target", "web", "--no-typescript", "--out-dir", join(dist, "pkg"), built]);
+  run("wasm-bindgen", ["--target", "web", "--no-typescript", "--remove-name-section", "--out-dir", join(dist, "pkg"), built]);
   const wasm = join(dist, "pkg", "cad_wasm_bg.wasm");
   if (!spawnSync("wasm-opt", ["--version"]).error) run("wasm-opt", ["-Oz", "-o", wasm, wasm]);
   const bytes = readFileSync(wasm);

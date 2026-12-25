@@ -182,8 +182,9 @@ class WasmTransport {
 
   /** The Worker is lost: one that never started is started again by the next request, one in use is not. */
   #failed(cause) {
+    if (this.crashed) return;
     console.error("cad engine:", cause);
-    this.#worker.terminate();
+    this.#worker?.terminate();
     const waiting = [this.#inFlight, ...this.#queue, this.#pendingViewport].filter((job) => job && !job.aborted);
     this.#inFlight = null;
     this.#queue = [];

@@ -61,7 +61,12 @@ async function answer({ method, path, headers, body, parts }) {
   /** The `{id}` or `{name}` of a path such as `/api/tabs/{id}/swap`. */
   const segment = (pattern) => {
     const found = at.match(pattern);
-    return found && decodeURIComponent(found[1]);
+    if (!found) return null;
+    try {
+      return decodeURIComponent(found[1]);
+    } catch {
+      return refuse(400, "invalid percent-encoding");
+    }
   };
   let name;
 
@@ -69,7 +74,16 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "POST /api/open") return json(open(parts));
   if ((name = segment(/^DELETE \/api\/tabs\/([^/]+)$/)) !== null) return json(engine.close_tab(name));
   if ((name = segment(/^POST \/api\/tabs\/([^/]+)\/swap$/)) !== null) return json(engine.swap_tab(name));
-  if (at === "POST /api/folder/open") return json(engine.open_folder_file(JSON.parse(body).file));
+  if (at === "POST /api/folder/open") {
+    let file;
+    try {
+      file = JSON.parse(body)?.file;
+    } catch {
+      refuse(400, "invalid JSON body");
+    }
+    if (typeof file !== "string") refuse(400, "expected field: file");
+    return json(engine.open_folder_file(file));
+  }
   if (at === "GET /api/info") return json(engine.info_json(tab));
   if (at === "GET /api/viewport") {
     const view = new Float64Array(["min_x", "min_y", "max_x", "max_y"].map(number));
@@ -85,7 +99,9 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "GET /api/grep") return json(engine.grep_json(query.get("q") ?? "", query.get("scope"), tab));
   if (at === "GET /api/markup") return json(engine.get_markup(tab));
   if (at === "PUT /api/markup") {
-    return json(engine.put_markup(tab, header("if-match"), header("if-none-match"), body));
+    const saved = engine.put_markup(tab, header("if-match"), header("if-none-match"), body);
+    const { etag } = JSON.parse(saved);
+    return { headers: { "Content-Type": "application/json", ETag: `"${etag}"` }, body: saved };
   }
   if (at === "POST /api/photos") {
     const defectId = parts.find((part) => part.name === "defect_id")?.value;
