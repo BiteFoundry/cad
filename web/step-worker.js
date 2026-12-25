@@ -94,14 +94,18 @@ function computeMeshMetrics(rawParts) {
       const ux = local[b] - local[a], uy = local[b + 1] - local[a + 1], uz = local[b + 2] - local[a + 2];
       const vx = local[c] - local[a], vy = local[c + 1] - local[a + 1], vz = local[c + 2] - local[a + 2];
       const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-      area += Math.hypot(nx, ny, nz) / 2;
+      const triArea = Math.hypot(nx, ny, nz) / 2;
+      area += triArea;
       for (const v of [a, b, c]) {
         sums[v] += nx;
         sums[v + 1] += ny;
         sums[v + 2] += nz;
       }
       const w = [weld[a / 3], weld[b / 3], weld[c / 3]];
-      if (w[0] === w[1] || w[1] === w[2] || w[2] === w[0]) continue;
+      if (w[0] === w[1] || w[1] === w[2] || w[2] === w[0]) {
+        if (triArea > 0) closed = false;
+        continue;
+      }
       solid.push(t);
       for (let e = 0; e < 3; e++) {
         const key = w[e] * seen.size + w[(e + 1) % 3];

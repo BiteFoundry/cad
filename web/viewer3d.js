@@ -202,21 +202,21 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     const far = away + reach;
     const f = 1 / Math.tan(FOV / 2);
     return {
-      eye, right, up, back, aspect, f,
+      eye, right, up, back, aspect, f, near, far,
       view: new Float32Array([right[0], up[0], back[0], 0, right[1], up[1], back[1], 0, right[2], up[2], back[2], 0, -dot(right, eye), -dot(up, eye), -dot(back, eye), 1]),
       projection: new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]),
     };
   }
 
-  /** A model point in CSS pixels of the canvas, or null behind the eye. */
-  function project(point, cam) {
+  /** A model point in CSS pixels of the canvas, or null outside the view depth range. */
+  function project(point, cam, clip = false) {
     const d = point.map((v, k) => v - cam.eye[k]);
     const depth = -dot(cam.back, d);
-    if (depth <= 0) return null;
+    if (clip ? (depth < cam.near || depth > cam.far) : depth <= 0) return null;
     return [(0.5 + 0.5 * cam.f / cam.aspect * dot(cam.right, d) / depth) * canvas.clientWidth, (0.5 - 0.5 * cam.f * dot(cam.up, d) / depth) * canvas.clientHeight];
   }
 
-  /** The nearest triangle of a visible part under the pointer: both of its sides count. */
+  /** The nearest visible triangle under the pointer within [near, far]: both of its sides count. */
   function pick(event, cam = camera()) {
     const rect = canvas.getBoundingClientRect();
     const x = ((event.clientX - rect.left) / rect.width * 2 - 1) * cam.aspect / cam.f;
@@ -227,9 +227,9 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     let best = null;
     for (const part of tab.parts) {
       if (part.visible === false) continue;
-      // Skip the part when the ray misses its box.
-      let enter = 0;
-      let leave = Infinity;
+      // Skip the part when the ray misses its box within [near, far].
+      let enter = cam.near;
+      let leave = cam.far;
       [[ox, dx, "x"], [oy, dy, "y"], [oz, dz, "z"]].forEach(([o, d, axis], k) => {
         const a = (part.bbox["min_" + axis] - tab.origin[k] - pad - o) / d;
         const b = (part.bbox["max_" + axis] - tab.origin[k] + pad - o) / d;
@@ -252,20 +252,21 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
         const v = (dx * qx + dy * qy + dz * qz) / det;
         if (v < 0 || u + v > 1) continue;
         const t = (e2x * qx + e2y * qy + e2z * qz) / det;
-        if (t > 0 && !(best?.t <= t)) best = { part, t, corners: [a, b, c], point: [ox + dx * t, oy + dy * t, oz + dz * t] };
+        // Because `d` has unit component `-1` along `cam.back`, `t` equals the view depth.
+        if (t >= cam.near && t <= cam.far && !(best?.t <= t)) best = { part, t, corners: [a, b, c], point: [ox + dx * t, oy + dy * t, oz + dz * t] };
       }
     }
     return best;
   }
 
-  /** The measured point of a hit: a corner of its triangle within 10 px of the pointer, else the point on the surface. */
+  /** The measured point of a hit: a corner of its triangle within 10 px of the pointer (and unclipped), else the point on the surface. */
   function snap(hit, event, cam) {
     const rect = canvas.getBoundingClientRect();
     let point = hit.point;
     let nearest = SNAP_PX;
     for (const corner of hit.corners) {
       const vertex = [...hit.part.positions.subarray(corner, corner + 3)];
-      const px = project(vertex, cam);
+      const px = project(vertex, cam, true);
       const away = px ? Math.hypot(px[0] - (event.clientX - rect.left), px[1] - (event.clientY - rect.top)) : Infinity;
       if (away <= nearest) [point, nearest] = [vertex, away];
     }

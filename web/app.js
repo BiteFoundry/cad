@@ -290,6 +290,7 @@ let settleTimer;
 function cameraChanged() {
   const tab = cur();
   if (!tab) return;
+  syncPointer(tab);
   requestPaint();
   clearTimeout(settleTimer);
   settleTimer = setTimeout(() => refresh(tab), SETTLE_MS);
@@ -401,6 +402,8 @@ async function refresh(tab) {
     draw(cadv, next, dpr);
     frame = next;
     placeCanvas();
+    syncPointer(tab);
+    if (tab.tool !== "select") requestPaint();
   } catch (e) {
     if (e.name !== "AbortError") toast(e.message);
   } finally {
@@ -540,15 +543,26 @@ function paintOverlay() {
   }
   const measured = rulerPath();
   if (measured.length) {
-    const [x, y] = toScreen(measured.at(-1));
-    const length = lengthLabel(rulerLength(measured));
+    const screenPts = measured.map(toScreen);
+    const [lastX, lastY] = screenPts.at(-1);
+    const { unit_to_m: toM } = tab.info;
+    const narrow = stage.clientWidth < 560;
+    const lenText = narrow ? `${num(rulerLength(measured) * toM)} m` : lengthLabel(rulerLength(measured));
+    const lines = ruler.closed
+      ? [`A ${num(polygonArea(measured) * toM * toM)} ㎡`, `L ${lenText}`]
+      : [lenText];
+    const [rawX, rawY] = ruler.closed
+      ? [screenPts.reduce((s, p) => s + p[0], 0) / screenPts.length, screenPts.reduce((s, p) => s + p[1], 0) / screenPts.length]
+      : [lastX + 10, lastY - 10];
+    const estW = Math.max(...lines.map((l) => l.length)) * 7.8 + 8;
+    const lx = Math.min(Math.max(8, rawX), Math.max(8, stage.clientWidth - estW - 8));
+    const ly = Math.min(Math.max(18, rawY), Math.max(18, stage.clientHeight - lines.length * 16));
+    const label = svg("text", { x: lx, y: ly, class: "ruler-label" });
+    lines.forEach((line, i) => label.append(svg("tspan", { x: lx, dy: i === 0 ? "0" : "1.25em" }, line)));
     nodes.push(
       svg(ruler.closed ? "polygon" : "polyline", { points: path(measured), class: "ruler" }),
-      ...measured.map((p) => {
-        const [cx, cy] = toScreen(p);
-        return svg("circle", { cx, cy, r: 3, class: "ruler" });
-      }),
-      svg("text", { x: x + 10, y: y - 10, class: "ruler-label" }, ruler.closed ? `${length} · ${areaLabel(polygonArea(measured))}` : length),
+      ...screenPts.map(([cx, cy]) => svg("circle", { cx, cy, r: 3, class: "ruler" })),
+      label,
     );
   }
   if (snap) {
@@ -577,8 +591,14 @@ function showCoords(tab) {
   if (measured.length >= 2) {
     const [[ax, ay], [bx, by]] = measured.slice(-2);
     const angle = ((Math.atan2(by - ay, bx - ax) * 180) / Math.PI + 360) % 360;
-    text = `L ${lengthLabel(rulerLength(measured))} · `
-      + (ruler.closed ? `A ${areaLabel(polygonArea(measured))}` : `ΔX ${num(bx - ax)} · ΔY ${num(by - ay)} · ∠ ${num(angle, 1)}°`);
+    if (ruler.closed) {
+      const { unit_to_m: toM } = tab.info;
+      text = stage.clientWidth < 560
+        ? `A ${num(polygonArea(measured) * toM * toM)} ㎡ · L ${num(rulerLength(measured) * toM)} m`
+        : `L ${lengthLabel(rulerLength(measured))} · A ${areaLabel(polygonArea(measured))}`;
+    } else {
+      text = `L ${lengthLabel(rulerLength(measured))} · ΔX ${num(bx - ax)} · ΔY ${num(by - ay)} · ∠ ${num(angle, 1)}°`;
+    }
   }
   $("coords").textContent = text;
 }
@@ -637,8 +657,18 @@ function areaLabel(area) {
 const pointers = new Map();
 /** The single-pointer gesture in progress: a pan, a turn of the view, or moving a vertex of the selected defect. */
 let drag = null;
+/** Last pointer position inside the 2D stage so OSNAP previews stay accurate after keyboard rotation/zoom. */
+let lastPointer = null;
 /** Whether the pointer that just went up was a still left click in the measure tool. The click event after it takes the point. */
 let measureTap = false;
+
+function syncPointer(tab) {
+  if (!tab || !lastPointer) return;
+  const resolved = resolvePoint(tab, lastPointer.at, lastPointer.alt);
+  hover = resolved.point;
+  snap = resolved.kind ? resolved : null;
+  showCoords(tab);
+}
 
 const eventPoint = (e) => {
   const box = stage.getBoundingClientRect();
@@ -664,6 +694,7 @@ stage.addEventListener("pointermove", (e) => {
   const tab = cur();
   if (!tab) return;
   const at = eventPoint(e);
+  lastPointer = { at, alt: e.altKey };
   const resolved = resolvePoint(tab, at, e.altKey);
   hover = resolved.point;
   snap = resolved.kind ? resolved : null;
@@ -735,6 +766,13 @@ function endPointer(e) {
 }
 stage.addEventListener("pointerup", endPointer);
 stage.addEventListener("pointercancel", endPointer);
+stage.addEventListener("pointerleave", () => {
+  lastPointer = null;
+  if (snap) {
+    snap = null;
+    requestPaint();
+  }
+});
 
 // A pointerup cannot tell the second click of a double click, and a click can: it counts them in `detail`.
 stage.addEventListener("click", (e) => {
@@ -747,9 +785,13 @@ stage.addEventListener("click", (e) => {
     finishRuler();
     return;
   }
-  const { point } = resolvePoint(tab, eventPoint(e), e.altKey);
+  const at = eventPoint(e);
+  lastPointer = { at, alt: e.altKey };
+  const resolved = resolvePoint(tab, at, e.altKey);
+  const { point } = resolved;
   // A tap moves no pointer, so the open end of the chain starts from here.
   hover = point;
+  snap = resolved.kind ? resolved : null;
   const [first] = ruler.points;
   if (ruler.finished) {
     ruler = newRuler([point]);
@@ -839,6 +881,7 @@ function renderTools() {
   $("dock-3d").hidden = !model;
   $("grid-toggle-3d").setAttribute("aria-pressed", gridOn);
   $("edges-toggle").setAttribute("aria-pressed", Boolean(model?.edges));
+  if (model) $("view-3d").value = "";
   $("defect-bar").hidden = !tab || !inDefect;
   $("defect-toggle").setAttribute("aria-pressed", inDefect);
   $("defect-toggle").disabled = !canEditMarkup(tab);
@@ -1670,6 +1713,7 @@ function activateTab(id, fitInitial = false) {
   }
   pointers.clear();
   drag = null;
+  lastPointer = null;
   draft = [];
   ruler = newRuler();
   hover = null;
@@ -1893,20 +1937,48 @@ async function openFiles(items, asFolder = false, folderName, sampleId = null) {
 }
 
 let stepWorker = null;
+let stepPending = new Map();
 let stepSeq = 0;
 
+function ensureStepWorker() {
+  if (stepWorker) return { worker: stepWorker, created: false };
+  const worker = new Worker("./step-worker.js");
+  const pending = new Map();
+  const failAll = () => {
+    worker.terminate();
+    if (stepWorker === worker) {
+      stepWorker = null;
+      stepPending = new Map();
+    }
+    const err = new Error(t("stepWorkerError"));
+    for (const { reject } of pending.values()) reject(err);
+    pending.clear();
+  };
+  worker.addEventListener("message", ({ data }) => {
+    const entry = pending.get(data?.id);
+    if (!entry) return;
+    pending.delete(data.id);
+    if (data.ok) entry.resolve(data.model);
+    else entry.reject(new Error(data.error));
+  });
+  worker.addEventListener("error", failAll);
+  worker.addEventListener("messageerror", failAll);
+  stepWorker = worker;
+  stepPending = pending;
+  return { worker, created: true };
+}
+
 /** Read a STEP or IGES file into a model in the Worker of step-worker.js. */
-function readStep(format, bytes, fileName) {
+function readStep(worker, pending, format, bytes, fileName) {
   const id = ++stepSeq;
   return new Promise((resolve, reject) => {
-    const answered = ({ data }) => {
-      if (data.id !== id) return;
-      stepWorker.removeEventListener("message", answered);
-      if (data.ok) resolve(data.model);
-      else reject(new Error(data.error));
-    };
-    stepWorker.addEventListener("message", answered);
-    stepWorker.postMessage({ id, format, bytes, fileName }, [bytes.buffer]);
+    pending.set(id, { resolve, reject });
+    try {
+      worker.postMessage({ id, format, bytes, fileName }, [bytes.buffer]);
+    } catch (e) {
+      pending.delete(id);
+      reject(e);
+    }
   });
 }
 
@@ -1930,16 +2002,15 @@ async function open3dFiles(items, sampleId = null) {
     if (format === "stl") {
       model = parseStl(bytes, item.file.name);
     } else {
-      const first = !stepWorker;
-      stepWorker ??= new Worker("./step-worker.js");
-      if (first) showWarmup(true, "stepWarming");
-      model = await readStep(format, bytes, item.file.name).finally(() => first && showWarmup(false));
+      const { worker, created } = ensureStepWorker();
+      if (created) showWarmup(true, "stepWarming");
+      model = await readStep(worker, stepPending, format, bytes, item.file.name).finally(() => created && showWarmup(false));
     }
     const id = `m${++modelSeq}`;
     // The outline of a mesh takes long to find when it is large, so only solids start with theirs.
     tabs3d.set(id, { id, kind: "3d", file: item.file.name, ...model, tool: "orbit", edges: format !== "stl", measurePts: [], selectedPartId: null });
-    track("app", sampleId ? `sample:${sampleId}` : `open:${format}`);
     await openTab(id);
+    if (tabs3d.has(id)) track("app", sampleId ? `sample:${sampleId}` : `open:${format}`);
   }
 }
 
@@ -2065,6 +2136,7 @@ function renderSide() {
 }
 
 function refreshSide() {
+  if (cur3d()) return;
   if (sideTab === "attrs") run(loadAttrs);
   if (sideTab === "search") run(search);
 }
@@ -2373,8 +2445,8 @@ const COMMANDS = [
   { alias: "LAYISO", labelKey: "cmdLAYISO", mode: "2d", run: isolatePicked },
   { alias: "LAYON", labelKey: "cmdLAYON", mode: "doc", run: () => setAllLayers(true) },
   { alias: "LAYOFF", labelKey: "cmdLAYOFF", mode: "doc", run: () => setAllLayers(false) },
-  { alias: "FIND", labelKey: "cmdFIND", mode: "any", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
-  { alias: "ATTRS", labelKey: "cmdATTRS", mode: "any", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
+  { alias: "FIND", labelKey: "cmdFIND", mode: "not3d", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
+  { alias: "ATTRS", labelKey: "cmdATTRS", mode: "not3d", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
   { alias: "COMPARE", labelKey: "cmdCOMPARE", mode: "any", run: () => pickFiles("compare") },
   { alias: "OPEN", labelKey: "cmdOPEN", mode: "any", run: () => pickFiles("file") },
   { alias: "FOLDER", labelKey: "cmdFOLDER", mode: "any", run: () => pickFiles("folder") },
@@ -2384,7 +2456,7 @@ const COMMANDS = [
   { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", mode: "any", wasmOnly: true, run: openFeedback },
   { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
 ];
-const COMMAND_READY = { any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc };
+const COMMAND_READY = { any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc, not3d: () => !cur3d() };
 let chosen = 0;
 
 function isolatePicked() {

@@ -131,6 +131,13 @@ test("gives an open mesh no volume", () => {
   assert.equal(stats.area, 2200 - 300);
 });
 
+test("rejects watertight volume when a small open triangle collapses under quantization", () => {
+  const openTri = [10001, 0, 0, 10001, 10, 0, 10001, 10, 0.005];
+  const { stats } = parseStl(asciiStl([...box([0, 0, 0], [10000, 100, 100]), openTri]), "mixed-open.stl");
+  assert.equal(stats.isWatertight, false);
+  assert.equal(stats.volume, null);
+});
+
 test("gives two solids sharing an edge no volume", () => {
   const { stats } = parseStl(binaryStl([...box([0, 0, 0], [1, 1, 1]), ...box([1, 1, 0], [2, 2, 1])]), "edge.stl");
   assert.equal(stats.volume, null);
