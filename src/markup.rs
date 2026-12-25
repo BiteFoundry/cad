@@ -53,6 +53,19 @@ impl DefectKind {
             Self::RE => "철근노출",
         }
     }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::C => "Crack",
+            Self::MC => "Map Crack",
+            Self::SC => "Scaling",
+            Self::SP => "Spalling",
+            Self::DL => "Delamination",
+            Self::L => "Leakage",
+            Self::EF => "Efflorescence",
+            Self::RE => "Rebar Exposure",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

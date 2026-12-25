@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "drawing_file": "sample-bridge-pier.dxf",
+  "unit": "meters",
+  "defects": [
+    {
+      "id": "def_c01a7f3e",
+      "code": "C-01",
+      "kind": "C",
+      "geometry": "line",
+      "points": [
+        [
+          2.62,
+          3.1
+        ],
+        [
+          2.68,
+          3.75
+        ],
+        [
+          2.6,
+          4.45
+        ]
+      ],
+      "width_mm": 0.3,
+      "length_m": 1.357,
+      "area_m2": null,
+      "count_ea": null,
+      "member": "Pier P2 Column (Front, Left)",
+      "memo": "Vertical crack, width 0.3 mm (above repair threshold). Monitor propagation.",
+      "photo_path": null,
+      "inspector": "H. Kim",
+      "updated_at": "2026-11-18T01:42:00.000Z"
+    },
+    {
+      "id": "def_sp02b4d1",
+      "code": "SP-02",
+      "kind": "SP",
+      "geometry": "polygon",
+      "points": [
+        [
+          9.2,
+          7.3
+        ],
+        [
+          9.75,
+          7.3
+        ],
+        [
+          9.7,
+          7.62
+        ],
+        [
+          9.25,
+          7.66
+        ]
+      ],
+      "width_mm": null,
+      "length_m": null,
+      "area_m2": 0.17,
+      "count_ea": null,
+      "member": "Pier P2 Coping (Front, Right Soffit)",
+      "memo": "Concrete spalling ~20 mm deep, no exposed rebar. Section restoration required.",
+      "photo_path": null,
+      "inspector": "H. Kim",
+      "updated_at": "2026-11-18T01:55:00.000Z"
+    },
+    {
+      "id": "def_l03c9e52",
+      "code": "L-03",
+      "kind": "L",
+      "geometry": "point",
+      "points": [
+        [
+          5.49,
+          8.4
+        ]
+      ],
+      "width_mm": null,
+      "length_m": null,
+      "area_m2": null,
+      "count_ea": 1,
+      "member": "Pier P2 Coping Top Bearing Seat",
+      "memo": "Water ponding and staining near expansion joint bearing. Check drainage.",
+      "photo_path": null,
+      "inspector": "H. Kim",
+      "updated_at": "2026-11-18T02:08:00.000Z"
+    }
+  ]
+}

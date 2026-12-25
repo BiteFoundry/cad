@@ -41,7 +41,7 @@ use crate::markup::{
 };
 use crate::mcp;
 use crate::model::Unit;
-use crate::report::ReportOptions;
+use crate::report::{ReportLang, ReportOptions};
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
     ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
@@ -53,6 +53,7 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const CADV_JS: &str = include_str!("../web/cadv.js");
 const APP_JS: &str = include_str!("../web/app.js");
+const I18N_JS: &str = include_str!("../web/i18n.js");
 const TRANSPORT_JS: &str = include_str!("../web/transport.js");
 const TOKEN_SLOT: &str = "__CAD_TOKEN__";
 const PAGE_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'";
@@ -170,6 +171,7 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
         .route("/styles.css", asset("text/css; charset=utf-8", STYLES_CSS))
         .route("/cadv.js", asset("text/javascript; charset=utf-8", CADV_JS))
         .route("/app.js", asset("text/javascript; charset=utf-8", APP_JS))
+        .route("/i18n.js", asset("text/javascript; charset=utf-8", I18N_JS))
         .route(
             "/transport.js",
             asset("text/javascript; charset=utf-8", TRANSPORT_JS),
@@ -933,13 +935,20 @@ struct ExportParams {
     #[serde(default)]
     scope: Scope,
     tab: Option<String>,
+    #[serde(default)]
+    lang: ReportLang,
 }
 
 async fn post_export(
     State(ws): State<Arc<Workspace>>,
-    Query(ExportParams { kind, scope, tab }): Query<ExportParams>,
+    Query(ExportParams {
+        kind,
+        scope,
+        tab,
+        lang,
+    }): Query<ExportParams>,
 ) -> Api<Response> {
-    export(&ws, kind, scope, tab.as_deref(), "cad-export").await
+    export(&ws, kind, scope, tab.as_deref(), lang, "cad-export").await
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -952,18 +961,28 @@ enum ReportFormat {
 #[derive(Debug, Deserialize)]
 struct ReportParams {
     format: ReportFormat,
+    #[serde(default)]
+    lang: ReportLang,
 }
 
 async fn post_report(
     State(ws): State<Arc<Workspace>>,
     Query(TabParam { tab }): Query<TabParam>,
-    Query(ReportParams { format }): Query<ReportParams>,
+    Query(ReportParams { format, lang }): Query<ReportParams>,
 ) -> Api<Response> {
     let kind = match format {
         ReportFormat::Docx => ExportKind::ReportDocx,
         ReportFormat::Pdf => ExportKind::ReportPdf,
     };
-    export(&ws, kind, Scope::Tab, tab.as_deref(), "inspection-report").await
+    export(
+        &ws,
+        kind,
+        Scope::Tab,
+        tab.as_deref(),
+        lang,
+        "inspection-report",
+    )
+    .await
 }
 
 /// What an export prints: a tab, or the attributes of the open folder, which need no tab.
@@ -979,6 +998,7 @@ async fn export(
     kind: ExportKind,
     scope: Scope,
     tab: Option<&str>,
+    lang: ReportLang,
     download: &str,
 ) -> Api<Response> {
     let exported = if kind == ExportKind::AttrsXlsx && scope == Scope::Folder {
@@ -992,7 +1012,10 @@ async fn export(
         Exported::Tab(tab) => {
             let markup = || Ok(load_markup(&tab.path, tab.core.drawing.unit)?.file);
             let photo = |photo: &str| Ok(fs::read(resolve_photo_path(&tab.path, photo)?)?);
-            let report = ReportOptions::default();
+            let report = ReportOptions {
+                lang,
+                ..ReportOptions::default()
+            };
             let bytes = export_tab_bytes(kind, &tab.core, &report, markup, photo);
             bytes.map_err(|e| match e {
                 ExportError::BadRequest(message) => ApiError::bad_request(message),

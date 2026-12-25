@@ -4,7 +4,7 @@
  */
 import init, { WasmEngine } from "./pkg/cad_wasm.js";
 
-const FONT_ERROR = "PDF 한글 폰트를 불러오지 못했습니다. 네트워크 연결 후 다시 시도하세요.";
+const FONT_ERROR = "Could not load the PDF font. Check your connection and try again.";
 /** The exports that set text, which takes the Korean font. */
 const FONT_KINDS = new Set(["drawing_pdf", "diff_pdf", "report_pdf", "report_docx"]);
 
@@ -12,8 +12,8 @@ let engine;
 let fontLoaded = false;
 
 /** Refuse a request as the engine does: by throwing the JSON text of a status and a message. */
-function refuse(status, message) {
-  throw JSON.stringify({ status, message });
+function refuse(status, message, code) {
+  throw JSON.stringify(code ? { status, message, code } : { status, message });
 }
 
 const json = (body) => ({ headers: { "Content-Type": "application/json" }, body });
@@ -29,7 +29,7 @@ async function ensureFont() {
     engine.register_font(new Uint8Array(await res.arrayBuffer()));
     fontLoaded = true;
   } catch {
-    refuse(500, FONT_ERROR);
+    refuse(500, FONT_ERROR, "font_load_failed");
   }
 }
 
@@ -116,7 +116,7 @@ async function answer({ method, path, headers, body, parts }) {
     const kind = query.get("kind") ?? "";
     if (FONT_KINDS.has(kind)) await ensureFont();
     const utc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
-    const bytes = engine.export_bytes(kind, query.get("scope"), tab, utc);
+    const bytes = engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"));
     const { extension, content_type: type } = JSON.parse(WasmEngine.export_file_type(kind));
     return binary(bytes, type, { "Content-Disposition": `attachment; filename="cad-export.${extension}"` });
   }

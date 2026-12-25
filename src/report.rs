@@ -29,6 +29,8 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::markup::resolve_photo_path;
+use serde::Deserialize;
+
 use crate::markup::{Defect, DefectGeometry, DefectKind, MarkupFile};
 use crate::model::Drawing;
 use crate::render::{OverlayMarker, PngOptions, RenderTheme, render_drawing_png};
@@ -43,11 +45,96 @@ const CARD_IMAGE_MM: (f64, f64) = (80.0, 60.0);
 const OVERVIEW_PX: (u32, u32) = (1440, 900);
 const CROP_PX: (u32, u32) = (800, 600);
 
-const DEFAULT_TITLE: &str = "외관조사 결함 보고서";
-const NO_PHOTO: &str = "사진 없음";
-const SUMMARY_HEADER: [&str; 5] = ["번호", "종류", "부재", "치수", "메모"];
-const CARD_HEADER: [&str; 2] = ["결함 위치", "현장 사진"];
 const MARKER_COLOR: (u8, u8, u8) = (0xDC, 0x26, 0x26);
+
+/// Language of inspection report headings, labels, and defect kind names. Defaults to Korean for
+/// existing CLI and MCP callers; the web UI sends `en` or `ko`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportLang {
+    En,
+    #[default]
+    Ko,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Labels {
+    default_title: &'static str,
+    overview_alt: &'static str,
+    summary_heading: &'static str,
+    no_photo: &'static str,
+    summary_header: [&'static str; 5],
+    card_header: [&'static str; 2],
+    drawing: &'static str,
+    unit: &'static str,
+    inspector: &'static str,
+    defects: &'static str,
+    kind: &'static str,
+    member: &'static str,
+    dimensions: &'static str,
+    inspection: &'static str,
+    memo: &'static str,
+    width: &'static str,
+    length: &'static str,
+    area: &'static str,
+    ea_suffix: &'static str,
+}
+
+impl ReportLang {
+    const fn labels(self) -> Labels {
+        match self {
+            Self::Ko => Labels {
+                default_title: "외관조사 결함 보고서",
+                overview_alt: "전체 외관조사망도",
+                summary_heading: "결함 총괄표",
+                no_photo: "사진 없음",
+                summary_header: ["번호", "종류", "부재", "치수", "메모"],
+                card_header: ["결함 위치", "현장 사진"],
+                drawing: "도면",
+                unit: "단위",
+                inspector: "점검자",
+                defects: "결함",
+                kind: "종류",
+                member: "부재",
+                dimensions: "치수",
+                inspection: "점검",
+                memo: "메모",
+                width: "폭",
+                length: "길이",
+                area: "면적",
+                ea_suffix: "개소",
+            },
+            Self::En => Labels {
+                default_title: "Inspection Defect Report",
+                overview_alt: "Drawing Overview",
+                summary_heading: "Defect Summary",
+                no_photo: "No photo",
+                summary_header: ["Code", "Type", "Member", "Dimensions", "Notes"],
+                card_header: ["Defect Location", "Field Photo"],
+                drawing: "Drawing",
+                unit: "Unit",
+                inspector: "Inspector",
+                defects: "Defects",
+                kind: "Type",
+                member: "Member",
+                dimensions: "Dimensions",
+                inspection: "Inspection",
+                memo: "Notes",
+                width: "W",
+                length: "L",
+                area: "Area",
+                ea_suffix: " EA",
+            },
+        }
+    }
+
+    const fn kind_label(self, kind: DefectKind) -> &'static str {
+        match self {
+            Self::Ko => kind.label_ko(),
+            Self::En => kind.label_en(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ReportOptions {
@@ -56,10 +143,12 @@ pub struct ReportOptions {
     /// `YYYY-MM-DDTHH:MM:SSZ` stamped into a `.docx`. `None` reads the system clock, which a
     /// browser does not have.
     pub timestamp_utc: Option<String>,
+    pub lang: ReportLang,
 }
 
 /// Everything both report formats print.
 struct ReportData {
+    lang: ReportLang,
     title: String,
     /// Drawing name, unit, inspector, and defect counts, one per line.
     metadata: String,
@@ -103,15 +192,16 @@ impl ReportData {
         };
         let extent_side = extent.map_or(0.0, Aabb::max_side);
 
+        let labels = opts.lang.labels();
         let mut cards = Vec::with_capacity(markers.len());
         for (defect, marker) in markup.defects.iter().zip(&markers) {
             let crop = Aabb::from_points(marker.points.iter().copied())
                 .map(|bounds| crop_box(bounds, extent_side));
             cards.push(Card {
                 code: clean(&defect.code),
-                kind: defect.kind.label_ko(),
+                kind: opts.lang.kind_label(defect.kind),
                 member: clean(&defect.member),
-                measurements: measurements(defect),
+                measurements: measurements(defect, labels),
                 memo: clean(&defect.memo),
                 inspection: clean(format!("{} {}", defect.inspector, defect.updated_at).trim()),
                 crop: render(drawing, CROP_PX, crop.or(extent), vec![marker.clone()])?,
@@ -125,16 +215,24 @@ impl ReportData {
             let names: BTreeSet<&str> = names.filter(|n| !n.is_empty()).collect();
             names.into_iter().collect::<Vec<_>>().join(", ")
         });
+        let total = match opts.lang {
+            ReportLang::Ko => format!("총 {}건", markup.defects.len()),
+            ReportLang::En => format!("{} total", markup.defects.len()),
+        };
         let metadata = format!(
-            "도면: {}\n단위: {}\n점검자: {}\n결함: 총 {}건{}",
+            "{}: {}\n{}: {}\n{}: {}\n{}: {total}{}",
+            labels.drawing,
             file.to_string_lossy(),
+            labels.unit,
             markup.unit.short_name(),
+            labels.inspector,
             or_dash(&inspector),
-            markup.defects.len(),
-            kind_counts(&markup.defects),
+            labels.defects,
+            kind_counts(&markup.defects, opts.lang),
         );
         Ok(Self {
-            title: clean(opts.title.as_deref().unwrap_or(DEFAULT_TITLE)),
+            lang: opts.lang,
+            title: clean(opts.title.as_deref().unwrap_or(labels.default_title)),
             metadata: clean(&metadata),
             overview: render(drawing, OVERVIEW_PX, extent, markers)?,
             cards,
@@ -147,18 +245,22 @@ impl Card {
         format!("{}. {} {} {}", index + 1, self.code, self.kind, self.member)
     }
 
-    fn details(&self) -> String {
+    fn details(&self, labels: Labels) -> String {
         format!(
-            "종류: {}\n부재: {}\n치수: {}\n점검: {}",
+            "{}: {}\n{}: {}\n{}: {}\n{}: {}",
+            labels.kind,
             self.kind,
+            labels.member,
             or_dash(&self.member),
+            labels.dimensions,
             self.measurements,
+            labels.inspection,
             or_dash(&self.inspection),
         )
     }
 
-    fn memo_line(&self) -> String {
-        format!("메모: {}", or_dash(&self.memo))
+    fn memo_line(&self, labels: Labels) -> String {
+        format!("{}: {}", labels.memo, or_dash(&self.memo))
     }
 }
 
@@ -249,25 +351,25 @@ fn disk_photo(drawing: &Drawing, photo_path: &str) -> Result<Vec<u8>> {
     Ok(std::fs::read(path)?)
 }
 
-fn measurements(defect: &Defect) -> String {
+fn measurements(defect: &Defect, labels: Labels) -> String {
     let parts = [
-        defect.width_mm.map(|v| format!("폭 {v} mm")),
-        defect.length_m.map(|v| format!("길이 {v} m")),
-        defect.area_m2.map(|v| format!("면적 {v} m²")),
-        defect.count_ea.map(|v| format!("{v}개소")),
+        defect.width_mm.map(|v| format!("{} {v} mm", labels.width)),
+        defect.length_m.map(|v| format!("{} {v} m", labels.length)),
+        defect.area_m2.map(|v| format!("{} {v} m²", labels.area)),
+        defect.count_ea.map(|v| format!("{v}{}", labels.ea_suffix)),
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     or_dash(&parts.join(", ")).to_string()
 }
 
-/// ` (균열 2, 누수 1)`, or nothing without defects.
-fn kind_counts(defects: &[Defect]) -> String {
+/// ` (균열 2, 누수 1)` / ` (Crack 2, Leakage 1)`, or nothing without defects.
+fn kind_counts(defects: &[Defect], lang: ReportLang) -> String {
     use DefectKind::{C, DL, EF, L, MC, RE, SC, SP};
     let counts: Vec<String> = [C, MC, SC, SP, DL, L, EF, RE]
         .into_iter()
         .map(|kind| (kind, defects.iter().filter(|d| d.kind == kind).count()))
         .filter(|&(_, n)| n > 0)
-        .map(|(kind, n)| format!("{} {n}", kind.label_ko()))
+        .map(|(kind, n)| format!("{} {n}", lang.kind_label(kind)))
         .collect();
     if counts.is_empty() {
         String::new()
@@ -330,14 +432,15 @@ fn edit_options(opts: &ReportOptions) -> EditOptions {
 }
 
 fn docx_edits(data: &ReportData) -> Vec<DocEdit> {
+    let labels = data.lang.labels();
     let mut docx = DocxBuilder::new(&data.title);
     for line in data.metadata.lines() {
         docx.paragraph(line, None);
     }
     let overview = docx.paragraph("", None);
-    docx.image(overview, &data.overview, OVERVIEW_MM, "전체 외관조사망도");
+    docx.image(overview, &data.overview, OVERVIEW_MM, labels.overview_alt);
 
-    docx.paragraph("결함 총괄표", Some(2));
+    docx.paragraph(labels.summary_heading, Some(2));
     let rows = data.cards.iter().map(|card| {
         [
             &card.code,
@@ -349,23 +452,31 @@ fn docx_edits(data: &ReportData) -> Vec<DocEdit> {
         .map(str::to_string)
         .to_vec()
     });
-    docx.table(&SUMMARY_HEADER, vec![1200, 1150, 1850, 3004, 3000], rows);
+    docx.table(
+        &labels.summary_header,
+        vec![1200, 1150, 1850, 3004, 3000],
+        rows,
+    );
 
     for (i, card) in data.cards.iter().enumerate() {
         let heading = docx.paragraph(&card.heading(i), Some(2));
         if i % 2 == 0 {
             docx.edits.push(paragraph_props(heading, None, Some(true)));
         }
-        let no_photo = if card.photo.is_none() { NO_PHOTO } else { "" };
+        let no_photo = if card.photo.is_none() {
+            labels.no_photo
+        } else {
+            ""
+        };
         let rows = [
             vec![String::new(), no_photo.to_string()],
-            vec![card.details(), card.memo_line()],
+            vec![card.details(labels), card.memo_line(labels)],
         ];
-        let table = docx.table(&CARD_HEADER, vec![5102, 5102], rows);
+        let table = docx.table(&labels.card_header, vec![5102, 5102], rows);
         let cell = |col: usize| format!("{table}/tr[2]/tc[{col}]/p[1]");
         docx.image(cell(1), &card.crop, CARD_IMAGE_MM, &card.code);
         if let Some(photo) = &card.photo {
-            let alt = format!("{} {}", card.code, CARD_HEADER[1]);
+            let alt = format!("{} {}", card.code, labels.card_header[1]);
             docx.image(cell(2), photo, CARD_IMAGE_MM, &alt);
         }
     }
@@ -583,16 +694,17 @@ where
     F: Fn(&str) -> Result<Vec<u8>>,
 {
     let data = ReportData::build(drawing, markup, opts, &read_photo)?;
-    let mut pdf = PdfLayout::new();
+    let labels = data.lang.labels();
+    let mut pdf = PdfLayout::new(labels.no_photo);
     pdf.text(&data.title, TITLE_PT);
     pdf.y += PAD;
     pdf.text(&data.metadata, BODY_PT);
     pdf.y += PAD;
     pdf.images(&[Some(&data.overview)], OVERVIEW_MM)?;
     pdf.y += 2.0 * PAD;
-    pdf.text("결함 총괄표", HEADING_PT);
+    pdf.text(labels.summary_heading, HEADING_PT);
     let widths = [0.12, 0.11, 0.18, 0.3, 0.29].map(|share| share * CONTENT_W);
-    pdf.row(&SUMMARY_HEADER, &widths, true);
+    pdf.row(&labels.summary_header, &widths, true);
     for card in &data.cards {
         let memo = first_chars(&card.memo, 60);
         let cells = [
@@ -614,11 +726,11 @@ where
             pdf.reserve(CARD_TOP_PT);
         }
         pdf.text(&card.heading(i), HEADING_PT);
-        pdf.row(&CARD_HEADER, &[CONTENT_W / 2.0; 2], true);
+        pdf.row(&labels.card_header, &[CONTENT_W / 2.0; 2], true);
         pdf.images(&[Some(&card.crop), card.photo.as_ref()], CARD_IMAGE_MM)?;
         pdf.y += PAD;
-        pdf.text(&card.details(), BODY_PT);
-        pdf.text(&card.memo_line(), BODY_PT);
+        pdf.text(&card.details(labels), BODY_PT);
+        pdf.text(&card.memo_line(labels), BODY_PT);
     }
     pdf.finish(&data.title)
 }
@@ -635,6 +747,7 @@ fn first_chars(text: &str, max: usize) -> String {
 /// Page content collected top to bottom, then drawn once the page breaks are known.
 struct PdfLayout {
     shaper: TextShaper,
+    no_photo: &'static str,
     pages: Vec<Vec<Op>>,
     y: f32,
 }
@@ -658,9 +771,10 @@ enum Op {
 }
 
 impl PdfLayout {
-    fn new() -> Self {
+    fn new(no_photo: &'static str) -> Self {
         Self {
             shaper: TextShaper::new(),
+            no_photo,
             pages: vec![Vec::new()],
             y: MARGIN,
         }
@@ -742,7 +856,7 @@ impl PdfLayout {
                     size: Size::from_wh(w, h).context("the picture has no size")?,
                 });
             } else {
-                for line in self.shaper.shape(NO_PHOTO, BODY_PT, width) {
+                for line in self.shaper.shape(self.no_photo, BODY_PT, width) {
                     let text_width = line.width;
                     self.push(Op::Text {
                         line,

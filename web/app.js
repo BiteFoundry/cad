@@ -1,4 +1,5 @@
 import { clipSegment, parseCadv } from "./cadv.js";
+import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, locale, setLang, t } from "./i18n.js";
 import { createTransport } from "./transport.js";
 
 /** Must match OVERSCAN in src/serve.rs. */
@@ -14,10 +15,6 @@ const LINE_PITCH = 5 / 3;
 const FONT = '"Noto Sans KR", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif';
 /** Dash lengths in stroke widths per dash_kind, as in src/render.rs. */
 const DASHES = [[], [6, 3], [8, 2.5, 1, 2.5], [14, 2.5, 3, 2.5], [3, 1.5], [0.5, 2]];
-const KINDS = {
-  C: "균열", MC: "망상균열", SC: "박리", SP: "박락",
-  DL: "층분리", L: "누수", EF: "백태", RE: "철근노출",
-};
 const MIN_POINTS = { point: 1, line: 2, polygon: 3 };
 const DEFECT_TOOLS = ["line", "polygon", "point"];
 const CAD_FILE = /\.(dwg|dxf)$/i;
@@ -25,9 +22,6 @@ const CAD_FILE = /\.(dwg|dxf)$/i;
 const UNITS = { mm: "millimeters", cm: "centimeters", m: "meters", in: "inches", ft: "feet" };
 /** The drawings that come with the page without a server, as `?sample=` names them. */
 const SAMPLES = ["diff", "bridge", "folder", "dwg"];
-const WARMING = "엔진 준비 중…";
-const TOO_LARGE = "업로드 요청이 256 MB를 넘습니다. 터미널에서 cad serve <폴더>로 열어 주세요.";
-const UNSAVED = "저장하지 않은 결함 기록(또는 업로드 중인 사진)이 있습니다. 계속할까요?";
 /** Two middle clicks this close in time and place fit the drawing, as in AutoCAD. */
 const MID_DOUBLE_MS = 350;
 const MID_DOUBLE_PX = 6;
@@ -67,7 +61,9 @@ const tabQuery = (tab) => `tab=${encodeURIComponent(tab.id)}`;
 const scopeQuery = (scope, tab) => (scope === "folder" ? "scope=folder" : `scope=tab&${tabQuery(tab)}`);
 
 let toastTimer;
+let warmupShown = false;
 function toast(message) {
+  warmupShown = false;
   $("toast").textContent = message;
   $("toast").hidden = false;
   clearTimeout(toastTimer);
@@ -78,10 +74,12 @@ function toast(message) {
 function showWarmup(busy) {
   if (busy) {
     clearTimeout(toastTimer);
-    $("toast").textContent = WARMING;
+    $("toast").textContent = t("warming");
     $("toast").hidden = false;
-  } else if ($("toast").textContent === WARMING) {
+    warmupShown = true;
+  } else if (warmupShown) {
     $("toast").hidden = true;
+    warmupShown = false;
   }
 }
 
@@ -115,7 +113,7 @@ function svg(tag, attrs, text) {
 }
 
 function num(value, digits = 3) {
-  return value.toLocaleString("ko-KR", { maximumFractionDigits: digits });
+  return value.toLocaleString(locale(), { maximumFractionDigits: digits });
 }
 
 function rows(entries) {
@@ -709,7 +707,7 @@ function finishDraft() {
   if (!canEditMarkup(tab)) return;
   const { tool, defectKind: kind } = tab;
   if (draft.length < MIN_POINTS[tool]) {
-    toast(`점을 ${MIN_POINTS[tool]}개 이상 찍으세요`);
+    toast(t("minPoints", { n: MIN_POINTS[tool] }));
     return;
   }
   const { defects } = tab.markup.file;
@@ -799,7 +797,7 @@ async function save(tab) {
   try {
     markup.etag = await putMarkup(tab, markup.etag, markup.file);
     tab.savedEdits = saving;
-    toast(tab.info.uploaded ? "임시 세션에 저장했습니다" : "저장했습니다");
+    toast(t(tab.info.uploaded ? "savedSession" : "savedDisk"));
     return true;
   } catch (e) {
     if (e.status === 409) {
@@ -847,13 +845,13 @@ async function exportFile(kind) {
   const scope = kind === "attrs_xlsx" ? scopeOf(wantedScope) : "tab";
   if (kind.startsWith("report_")) {
     if (tab.pendingPhotos > 0) {
-      toast("사진 업로드 완료 후 다시 시도하세요");
+      toast(t("waitPhotos"));
       return;
     }
     // Reports are made from the saved file.
     if (unsaved(tab) && !(await save(tab))) return;
   }
-  const res = await api(`/api/export?kind=${kind}&${scopeQuery(scope, tab)}`, { method: "POST" });
+  const res = await api(`/api/export?kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
   download(await res.blob(), `${stem}${EXPORTS[kind]}`);
 }
@@ -880,20 +878,20 @@ function readMarkupJson(tab, text) {
   try {
     candidate = JSON.parse(text);
   } catch {
-    throw new Error("결함 기록 JSON 파일을 읽을 수 없습니다");
+    throw new Error(t("jsonReadError"));
   }
   if (candidate?.schema_version !== 1 || !Array.isArray(candidate.defects)) {
-    throw new Error("결함 기록(.cad-markup.json) 형식이 아닙니다");
+    throw new Error(t("jsonFormatError"));
   }
   const unit = UNITS[tab.info.unit];
   if (candidate.unit !== unit) {
-    throw new Error(`단위가 달라 불러오지 않았습니다: 결함 기록은 ${candidate.unit}, 이 도면은 ${unit}`);
+    throw new Error(t("jsonUnitError", { fileUnit: candidate.unit, drawingUnit: unit }));
   }
   const owner = candidate.drawing_file;
   if (!owner) {
     candidate.drawing_file = tab.info.file;
   } else if (String(owner).toLowerCase() !== tab.info.file.toLowerCase()) {
-    if (!confirm(`이 결함 기록은 '${owner}' 도면용입니다. 현재 도면에 불러올까요?`)) return null;
+    if (!confirm(t("jsonOwnerConfirm", { owner }))) return null;
     candidate.drawing_file = tab.info.file;
   }
   const isPoint = (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
@@ -902,10 +900,10 @@ function readMarkupJson(tab, text) {
     const d = candidate.defects[i];
     const ok = d
       && typeof d.id === "string" && d.id && typeof d.code === "string"
-      && Object.hasOwn(KINDS, d.kind) && Object.hasOwn(MIN_POINTS, d.geometry)
+      && KIND_CODES.includes(d.kind) && Object.hasOwn(MIN_POINTS, d.geometry)
       && Array.isArray(d.points) && d.points.length >= MIN_POINTS[d.geometry] && d.points.every(isPoint);
-    if (!ok) throw new Error(`결함 ${num(i + 1)}번째 항목이 올바르지 않아 불러오지 않았습니다`);
-    if (seenIds.has(d.id)) throw new Error(`결함 ID가 중복되어 불러오지 않았습니다 (${d.id})`);
+    if (!ok) throw new Error(t("jsonBadItem", { n: num(i + 1) }));
+    if (seenIds.has(d.id)) throw new Error(t("jsonDupId", { id: d.id }));
     seenIds.add(d.id);
   }
   return candidate;
@@ -917,7 +915,7 @@ function readMarkupJson(tab, text) {
  */
 async function importMarkupJson(tab, picked) {
   if (!canEditMarkup(tab) || closingTabs.has(tab.id)) return;
-  if (unsettled(tab) && !confirm(UNSAVED)) return;
+  if (unsettled(tab) && !confirm(t("unsaved"))) return;
   tab.locked = true;
   syncMarkupLock(tab, true);
   try {
@@ -960,8 +958,7 @@ async function importMarkupJson(tab, picked) {
     tab.conflict = false;
     tab.selectedId = null;
     if (tab.id === activeTabId) $("conflict").hidden = true;
-    const loaded = `결함 ${num(candidate.defects.length)}건을 불러왔습니다`;
-    toast(clearedPhotos ? `${loaded} (현장 사진은 다시 첨부해 주세요)` : loaded);
+    toast(t(clearedPhotos ? "jsonLoadedNoPhotos" : "jsonLoaded", { n: num(candidate.defects.length) }));
   } finally {
     tab.locked = false;
     // Draws the defects of the tab again, in the inspector and on the drawing.
@@ -975,14 +972,14 @@ function renderInspector() {
   const tab = cur();
   const hint = (textContent) => el("p", { className: "hint", textContent });
   if (!tab) {
-    $("inspector").replaceChildren(el("h2", { textContent: "속성" }), hint("도면을 열면 도형 속성과 결함 기록을 여기에서 봅니다."));
+    $("inspector").replaceChildren(el("h2", { textContent: t("inspectorAria") }), hint(t("inspectorEmpty")));
     syncInspectorVisibility();
     return;
   }
   const defect = canEditMarkup(tab) ? selectedDefect(tab) : undefined;
   const content = defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
   if (tab.markupBlocked) {
-    content.push(hint("이 도면 옆의 결함 기록은 이름이 같은 다른 도면의 것이라, 이 탭에서는 결함을 기록하지 않습니다."), hint(tab.markupBlocked));
+    content.push(hint(t("markupBlockedHint")), hint(tab.markupBlocked));
   }
   $("inspector").replaceChildren(...content);
   syncInspectorVisibility();
@@ -992,8 +989,8 @@ function defectList(tab) {
   const { defects } = tab.markup.file;
   if (!defects.length) {
     return [
-      el("h2", { textContent: "속성" }),
-      el("p", { className: "hint", textContent: "도형을 선택해 속성을 확인하세요." }),
+      el("h2", { textContent: t("inspectorAria") }),
+      el("p", { className: "hint", textContent: t("inspectorPickHint") }),
     ];
   }
   const item = (d) => el("li", {}, el("button", {
@@ -1003,31 +1000,27 @@ function defectList(tab) {
       cameraChanged();
       selectDefect(d.id);
     },
-  }, el("span", { textContent: `${d.code} ${KINDS[d.kind]}${d.member ? ` · ${d.member}` : ""}` }), chevronIcon()));
+  }, el("span", { textContent: `${d.code} ${kindLabel(d.kind)}${d.member ? ` · ${d.member}` : ""}` }), chevronIcon()));
   return [
-    el("h2", { textContent: `결함 ${defects.length}건` }),
+    el("h2", { textContent: t("defectsCount", { n: num(defects.length, 0) }) }),
     el("ul", { className: "defect-list" }, ...defects.map(item)),
   ];
 }
 
-const DIFF_LABELS = {
-  unchanged: "변경 없음", added: "추가", removed: "삭제", modified: "수정", layer_changed: "레이어 변경",
-};
-
 function pickDetails(hit) {
   const { min_x, min_y, max_x, max_y } = hit.bbox;
   const entries = [
-    ["종류", hit.type],
-    ["레이어", hit.layer],
-    ["핸들", hit.handle],
-    ["크기", `${num(max_x - min_x)} × ${num(max_y - min_y)} ${cur().info.unit}`],
-    ["위치", `${num(min_x)}, ${num(min_y)}`],
+    [t("propType"), hit.type],
+    [t("propLayer"), hit.layer],
+    [t("propHandle"), hit.handle],
+    [t("propSize"), `${num(max_x - min_x)} × ${num(max_y - min_y)} ${cur().info.unit}`],
+    [t("propPos"), `${num(min_x)}, ${num(min_y)}`],
   ];
-  if (hit.length > 0) entries.push(["연장", lengthLabel(hit.length)]);
-  if (hit.area > 0) entries.push(["면적", areaLabel(hit.area)]);
-  if (hit.text !== undefined) entries.push(["내용", hit.text]);
-  if (hit.diff_status) entries.push(["변경", DIFF_LABELS[hit.diff_status]]);
-  return [el("h2", { textContent: "도형" }), rows(entries)];
+  if (hit.length > 0) entries.push([t("propLength"), lengthLabel(hit.length)]);
+  if (hit.area > 0) entries.push([t("propArea"), areaLabel(hit.area)]);
+  if (hit.text !== undefined) entries.push([t("propText"), hit.text]);
+  if (hit.diff_status) entries.push([t("propDiff"), diffLabel(hit.diff_status)]);
+  return [el("h2", { textContent: t("entityHeading") }), rows(entries)];
 }
 
 function defectEditor(tab, defect) {
@@ -1045,35 +1038,35 @@ function defectEditor(tab, defect) {
   const text = (label, key) => field(label, bind(el("input"), key, String));
   const number = (label, key, step = "any") =>
     field(label, bind(el("input", { type: "number", min: 0, step }), key, (v) => (v === "" ? null : Number(v))));
-  const kinds = Object.entries(KINDS).map(([kind, name]) => el("option", { value: kind, textContent: `${kind} ${name}` }));
+  const kinds = KIND_CODES.map((kind) => el("option", { value: kind, textContent: `${kind} ${kindLabel(kind)}` }));
   const photo = el("input", { type: "file", accept: "image/jpeg,image/png" });
   photo.addEventListener("change", () => {
     if (photo.files[0]) run(() => uploadPhoto(tab, defect, photo.files[0]));
   });
 
   const nodes = [
-    el("h2", {}, "결함", el("span", { className: "actions" },
-      el("button", { textContent: "목록", onclick: () => selectDefect(null) }))),
+    el("h2", {}, t("defectHeading"), el("span", { className: "actions" },
+      el("button", { textContent: t("defectListBtn"), onclick: () => selectDefect(null) }))),
     el("div", { className: "pair" },
-      text("번호", "code"),
-      field("종류", bind(el("select", {}, ...kinds), "kind", String))),
-    text("부재", "member"),
+      text(t("fieldCode"), "code"),
+      field(t("fieldKind"), bind(el("select", {}, ...kinds), "kind", String))),
+    text(t("fieldMember"), "member"),
     el("div", { className: "pair" },
-      number("폭 (mm)", "width_mm"),
-      number("길이 (m)", "length_m"),
-      number("면적 (㎡)", "area_m2"),
-      number("개수 (EA)", "count_ea", 1)),
-    field("메모", bind(el("textarea", { rows: 3 }), "memo", String)),
-    text("점검자", "inspector"),
+      number(t("fieldWidth"), "width_mm"),
+      number(t("fieldLength"), "length_m"),
+      number(t("fieldArea"), "area_m2"),
+      number(t("fieldCount"), "count_ea", 1)),
+    field(t("fieldMemo"), bind(el("textarea", { rows: 3 }), "memo", String)),
+    text(t("fieldInspector"), "inspector"),
   ];
   if (defect.photo_path) {
-    const image = el("img", { className: "photo", alt: "현장 사진" });
+    const image = el("img", { className: "photo", alt: t("fieldPhotoAlt") });
     nodes.push(image);
     run(() => showPhoto(tab, defect.id, image, defect.photo_path));
   }
   nodes.push(
-    field(defect.photo_path ? "사진 교체" : "현장 사진", photo),
-    el("button", { className: "danger", textContent: "결함 삭제", onclick: deleteSelected }),
+    field(t(defect.photo_path ? "fieldPhotoReplace" : "fieldPhotoAdd"), photo),
+    el("button", { className: "danger", textContent: t("deleteDefect"), onclick: deleteSelected }),
   );
   return nodes;
 }
@@ -1160,18 +1153,18 @@ function renderTakeoff(tab) {
   const toM = tab?.info.unit_to_m;
   const metric = (value) => value === 0
     ? el("td", { className: "num zero", textContent: "–" })
-    : el("td", { className: "num", textContent: value.toLocaleString("ko-KR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) });
+    : el("td", { className: "num", textContent: value.toLocaleString(locale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }) });
   const count = (value) => el("td", { className: "num", textContent: num(value, 0) });
-  const head = el("tr", {}, el("th", { textContent: "레이어" }),
-    el("th", { className: "num", textContent: "연장 (m)" }), el("th", { className: "num", textContent: "면적 (㎡)" }));
+  const head = el("tr", {}, el("th", { textContent: t("takeoffLayer") }),
+    el("th", { className: "num", textContent: t("takeoffLength") }), el("th", { className: "num", textContent: t("takeoffArea") }));
   const layerRow = (l) => el("tr", {
-    className: "click-row", title: "이 레이어만 보기 / 되돌리기", onclick: () => toggleIsolation(l.layer),
+    className: "click-row", title: t("takeoffIsolateTitle"), onclick: () => toggleIsolation(l.layer),
   }, el("td", {}, el("button", { textContent: l.layer })),
   metric(l.total_length * toM), metric(l.total_area * toM * toM));
   const blockRow = (b) => el("tr", {}, el("td", { textContent: b.block_name }), count(b.count));
   $("takeoff").replaceChildren(
     el("table", { hidden: !tab }, head, ...quantities.map(layerRow)),
-    el("details", { hidden: !blocks.length }, el("summary", { textContent: "블록별 개수" }), el("table", {}, ...blocks.map(blockRow))),
+    el("details", { hidden: !blocks.length }, el("summary", { textContent: t("takeoffBlocks") }), el("table", {}, ...blocks.map(blockRow))),
   );
   renderIsolation(tab);
 }
@@ -1200,14 +1193,14 @@ function renderCompare(tab) {
   $("zones").hidden = !clusters.length;
   const value = ({ old_text, new_text }) =>
     old_text === null ? `+${new_text}` : new_text === null ? `-${old_text}` : `${old_text} → ${new_text}`;
-  $("change-count").textContent = `${num(changes.length)}건`;
+  $("change-count").textContent = t("countUnit", { n: num(changes.length, 0) });
   $("change-list").replaceChildren(...changes.map((c) => jumpItem([
     el("span", { className: `kind${c.kind === "DIM" ? " is-dim" : ""}`, textContent: c.kind }),
     el("span", { className: "layer", textContent: c.layer }),
   ], value(c), () => flyTo(tab, nearBox(tab.info, c.x, c.y)))));
-  $("zone-count").textContent = `${num(clusters.length)}곳`;
+  $("zone-count").textContent = t("zoneCountUnit", { n: num(clusters.length, 0) });
   $("zone-list").replaceChildren(...clusters.map((c, i) =>
-    jumpItem([`변경 ${num(c.item_count)}건`], `구역 ${c.id}`, () => showCluster(tab, i))));
+    jumpItem([t("zoneChanges", { n: num(c.item_count, 0) })], t("zoneLabel", { id: c.id }), () => showCluster(tab, i))));
 }
 
 function renderDiffBar(tab) {
@@ -1217,8 +1210,8 @@ function renderDiffBar(tab) {
   const { diff_summary: summary, clusters } = tab.info;
   const counts = ["added", "removed", "modified", "layer_changed"]
     .filter((status) => summary[status] > 0)
-    .map((status) => el("span", { className: status, textContent: `${DIFF_LABELS[status]} ${num(summary[status])}` }));
-  if (!counts.length) counts.push(el("span", { className: "none", textContent: "변경 없음" }));
+    .map((status) => el("span", { className: status, textContent: `${diffLabel(status)} ${num(summary[status])}` }));
+  if (!counts.length) counts.push(el("span", { className: "none", textContent: t("noChanges") }));
   $("diff-counts").replaceChildren(...counts);
   $("diff-toggle").setAttribute("aria-pressed", tab.mode === "diff");
   $("cluster-label").textContent = `${tab.cluster < 0 ? "–" : tab.cluster + 1} / ${clusters.length}`;
@@ -1249,7 +1242,7 @@ function createTabState(id, info) {
     }
   }
   const layers = [...byName.values()].map((l) => ({ ...l, on: l.visible }));
-  layers.sort((a, b) => a.name.localeCompare(b.name, "ko", { numeric: true }));
+  layers.sort((a, b) => a.name.localeCompare(b.name, locale(), { numeric: true }));
   /** World point at the stage center and CSS pixels per drawing unit. */
   const cam = fitCam(info.world_bbox);
   return {
@@ -1357,7 +1350,7 @@ function renderActiveTab() {
   const blank = !tab && !workspace.folder;
   document.body.classList.toggle("is-blank", blank);
   document.title = info?.file ?? "cad";
-  $("file-meta").textContent = info ? `${info.unit}${info.unit_assumed ? " (가정)" : ""}` : "";
+  $("file-meta").textContent = info ? `${info.unit}${info.unit_assumed ? t("unitAssumed") : ""}` : "";
   $("empty-state").hidden = Boolean(tab);
   $("conflict").hidden = !(tab?.conflict ?? false);
   const dirty = Boolean(tab && unsaved(tab));
@@ -1382,10 +1375,10 @@ function renderTabs() {
     const classes = ["tab", id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
     return el("div", { id: `tab-${id}`, className: classes.filter(Boolean).join(" ") },
       el("button", { className: "tab-open", disabled: busy, title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
-        el("span", { className: "dirty", title: "저장하지 않은 결함 기록" }),
+        el("span", { className: "dirty", title: t("tabDirtyTitle") }),
         el("span", { className: "name", textContent: file }),
-        ...(diff_mode ? [el("span", { className: "tag", textContent: "비교" })] : [])),
-      el("button", { className: "tab-close", disabled: busy, ariaLabel: `${file} 닫기`, textContent: "×", onclick: () => run(() => closeTab(id)) }));
+        ...(diff_mode ? [el("span", { className: "tag", textContent: t("tabDiffTag") })] : [])),
+      el("button", { className: "tab-close", disabled: busy, ariaLabel: t("tabCloseAria", { file }), textContent: "×", onclick: () => run(() => closeTab(id)) }));
   }));
 }
 
@@ -1403,7 +1396,7 @@ function applyWorkspace(next) {
 async function closeTab(id) {
   const tab = tabsMap.get(id);
   if (closingTabs.has(id) || tab?.locked) return;
-  if (tab && unsettled(tab) && !confirm(UNSAVED)) return;
+  if (tab && unsettled(tab) && !confirm(t("unsaved"))) return;
   closingTabs.add(id);
   if (tab) {
     tab.locked = true;
@@ -1436,7 +1429,7 @@ async function closeTab(id) {
 /** Compare the two drawings of a Diff tab the other way round. The server gives that a new tab. */
 async function swapTab(tab) {
   if (!tab || tab.locked || closingTabs.has(tab.id)) return;
-  if (unsettled(tab) && !confirm(UNSAVED)) return;
+  if (unsettled(tab) && !confirm(t("unsaved"))) return;
   tab.locked = true;
   syncMarkupLock(tab, false);
   let swapped;
@@ -1456,7 +1449,7 @@ async function swapTab(tab) {
 
 // ── Opening drawings ────────────────────────────────────────────────────────
 
-const byAge = (a, b) => a.lastModified - b.lastModified || a.name.localeCompare(b.name, "ko", { numeric: true });
+const byAge = (a, b) => a.lastModified - b.lastModified || a.name.localeCompare(b.name, locale(), { numeric: true });
 let folderSent = Promise.resolve();
 
 /**
@@ -1466,14 +1459,14 @@ let folderSent = Promise.resolve();
  */
 async function openFiles(items, asFolder = false, folderName) {
   const cad = items.filter(({ file }) => CAD_FILE.test(file.name));
-  if (!cad.length) throw new Error("DWG · DXF 도면이 없습니다");
+  if (!cad.length) throw new Error(t("noCadFiles"));
   const { openLimit } = transport;
-  if (openLimit !== null && cad.reduce((sum, { file }) => sum + file.size, 0) > openLimit) throw new Error(TOO_LARGE);
+  if (openLimit !== null && cad.reduce((sum, { file }) => sum + file.size, 0) > openLimit) throw new Error(t("tooLarge"));
   const folder = asFolder || cad.length > 2;
   const form = new FormData();
   if (folder) {
     form.append("mode", "folder");
-    form.append("folder_name", folderName ?? `열린 도면 (${cad.length}개)`);
+    form.append("folder_name", folderName ?? t("openDrawingsFolder", { n: num(cad.length, 0) }));
     for (const { file, path } of cad) {
       form.append("paths", path);
       form.append("files", file);
@@ -1489,7 +1482,7 @@ async function openFiles(items, asFolder = false, folderName) {
   // Folders go one at a time, since the server keeps the one that arrives last.
   const sent = folder ? (folderSent = folderSent.then(send, send)) : send();
   const { opened_tab: opened, workspace: next } = await sent.catch((e) => {
-    throw e.status === 413 ? new Error(TOO_LARGE) : e;
+    throw e.status === 413 ? new Error(t("tooLarge")) : e;
   });
   if (folder) {
     attrs = null;
@@ -1543,7 +1536,7 @@ async function loadSample(id) {
   try {
     const fetched = async (name) => {
       const res = await fetch(`./samples/${name}`).catch(() => null);
-      if (!res?.ok) throw new Error(`샘플을 불러오지 못했습니다 (${name})`);
+      if (!res?.ok) throw new Error(t("sampleFetchError", { name }));
       return res;
     };
     const { files, folder, markup } = (await (await fetched("manifest.json")).json())[id];
@@ -1552,7 +1545,8 @@ async function loadSample(id) {
       const path = name.split("/").at(-1);
       return { file: new File([await (await fetched(name)).blob()], path, { lastModified: i + 1 }), path };
     }));
-    const defects = markup ? await (await fetched(markup)).json() : null;
+    const markupFile = typeof markup === "string" ? markup : markup?.[getLang()] ?? markup?.en;
+    const defects = markupFile ? await (await fetched(markupFile)).json() : null;
     const tab = await openFiles(items, Boolean(folder), folder);
     if (defects && tab) await seedMarkup(tab, defects);
   } finally {
@@ -1613,7 +1607,7 @@ function renderScopes() {
   const { folder } = workspace;
   $("export").disabled = !cur() && !folder;
   $("folder-badge").hidden = !folder;
-  $("folder-badge").textContent = folder ? `폴더: ${num(folder.files.length)}장` : "";
+  $("folder-badge").textContent = folder ? t("folderBadge", { n: num(folder.files.length, 0) }) : "";
   $("folder-badge").title = folder?.label ?? "";
   for (const group of [$("attr-scope"), $("search-scope")]) {
     group.hidden = !folder;
@@ -1621,12 +1615,12 @@ function renderScopes() {
     tabButton.disabled = !cur();
     tabButton.setAttribute("aria-pressed", scopeOf(wantedScope) === "tab");
     folderButton.setAttribute("aria-pressed", scopeOf(wantedScope) === "folder");
-    if (folder) folderButton.textContent = `폴더 전체 (${num(folder.files.length)}장)`;
+    if (folder) folderButton.textContent = t("scopeFolderCount", { n: num(folder.files.length, 0) });
   }
 }
 
-const unreadNote = (errors) => errors.length > 0 && `읽지 못한 도면 ${num(errors.length)}장`;
-const moreNote = (count, limit) => count > limit && `${num(limit)} / ${num(count)}건 표시`;
+const unreadNote = (errors) => errors.length > 0 && t("unreadNote", { n: num(errors.length, 0) });
+const moreNote = (count, limit) => count > limit && t("moreNote", { limit: num(limit, 0), count: num(count, 0) });
 let attrLimit = MAX_ROWS;
 let searchLimit = MAX_ROWS;
 
@@ -1654,13 +1648,13 @@ function renderAttrs() {
   if (sheets.some((s) => s.block_name === before)) select.value = before;
   const sheet = sheets.find((s) => s.block_name === select.value);
   select.hidden = $("attrs-export").hidden = !sheet;
-  $("attr-note").textContent = [!sheet && "속성이 있는 블록이 없습니다", moreNote(sheet?.rows.length, attrLimit), unreadNote(errors)]
+  $("attr-note").textContent = [!sheet && t("noAttrBlocks"), moreNote(sheet?.rows.length, attrLimit), unreadNote(errors)]
     .filter(Boolean).join(" · ");
   if (!sheet) {
     $("attr-table").replaceChildren();
     return;
   }
-  const columns = scope === "folder" ? ["도면", ...sheet.tags] : sheet.tags;
+  const columns = scope === "folder" ? [t("attrDrawingCol"), ...sheet.tags] : sheet.tags;
   const row = (r) => {
     const [first, ...rest] = [...(scope === "folder" ? [r.file] : []), ...sheet.tags.map((tag) => r.values[tag] ?? "")];
     return el("tr", { className: "click-row", onclick: () => run(() => jumpTo(scope, tabId, r)) },
@@ -1672,7 +1666,7 @@ function renderAttrs() {
   if (sheet.rows.length > attrLimit) {
     nodes.push(el("button", {
       className: "text-btn",
-      textContent: `더 보기 (+${num(Math.min(MAX_ROWS, sheet.rows.length - attrLimit))}건)`,
+      textContent: t("showMore", { n: num(Math.min(MAX_ROWS, sheet.rows.length - attrLimit), 0) }),
       onclick: () => { attrLimit += MAX_ROWS; renderAttrs(); },
     }));
   }
@@ -1698,11 +1692,11 @@ function renderSearch() {
   if (!found) return;
   const { scope, tabId, report } = found;
   const { folder } = workspace;
-  let note = "도면 안의 문자를 찾아 그 자리로 갑니다.";
+  let note = t("searchHint");
   let items = [];
   if (report) {
     const { matches, files_scanned: scanned, errors } = report;
-    note = [`${num(matches.length)}건 · 도면 ${num(scanned)}장`, moreNote(matches.length, searchLimit), unreadNote(errors)]
+    note = [t("searchSummary", { matches: num(matches.length, 0), files: num(scanned, 0) }), moreNote(matches.length, searchLimit), unreadNote(errors)]
       .filter(Boolean).join(" · ");
     items = matches.slice(0, searchLimit).map((m) => jumpItem(
       [[scope === "folder" && m.file, m.layer, m.layout !== "Model" && m.layout].filter(Boolean).join(" · ")],
@@ -1710,12 +1704,12 @@ function renderSearch() {
     if (matches.length > searchLimit) {
       items.push(el("li", {}, el("button", {
         className: "text-btn",
-        textContent: `더 보기 (+${num(Math.min(MAX_ROWS, matches.length - searchLimit))}건)`,
+        textContent: t("showMore", { n: num(Math.min(MAX_ROWS, matches.length - searchLimit), 0) }),
         onclick: () => { searchLimit += MAX_ROWS; renderSearch(); },
       })));
     }
   } else if (folder) {
-    note = `열린 폴더 (${num(folder.files.length)}장)`;
+    note = t("openFolderList", { n: num(folder.files.length, 0) });
     items = folder.files.map((file) => jumpItem([], file, () => run(() => openFolderFile(file))));
   }
   $("search-note").textContent = note;
@@ -1750,7 +1744,7 @@ async function jumpTo(scope, originTabId, row) {
   } else {
     tab.searchHit = null;
     requestPaint();
-    toast(`레이아웃(${row.layout}) 항목이라 도면만 열었습니다`);
+    toast(t("layoutOnlyToast", { layout: row.layout }));
   }
 }
 
@@ -1780,6 +1774,14 @@ function toggleSidebar() {
   $("toggle-sidebar").setAttribute("aria-pressed", !hidden);
 }
 
+function syncThemeLabels() {
+  const label = document.documentElement.dataset.theme === "light" ? t("themeToDark") : t("themeToLight");
+  for (const btn of document.querySelectorAll("[data-toggle-theme]")) {
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+}
+
 function setTheme(next) {
   document.documentElement.dataset.theme = next;
   try {
@@ -1787,11 +1789,7 @@ function setTheme(next) {
   } catch {
     // Private browsing or blocked storage.
   }
-  const label = next === "light" ? "다크 모드로 전환" : "라이트 모드로 전환";
-  for (const btn of document.querySelectorAll("[data-toggle-theme]")) {
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
-  }
+  syncThemeLabels();
   if (lastCadv && frame && cur()) {
     draw(lastCadv, frame, window.devicePixelRatio);
     requestPaint();
@@ -1800,6 +1798,24 @@ function setTheme(next) {
 
 function toggleTheme() {
   setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+}
+
+function populateKinds() {
+  const selected = cur()?.defectKind ?? ($("kind").value || "C");
+  $("kind").replaceChildren(...KIND_CODES.map((kind) =>
+    el("option", { value: kind, textContent: `${kind} ${kindLabel(kind)}` })));
+  $("kind").value = selected;
+}
+
+function toggleLang() {
+  setLang(getLang() === "ko" ? "en" : "ko");
+  syncThemeLabels();
+  populateKinds();
+  renderActiveTab();
+  renderAttrs();
+  renderSearch();
+  if ($("cmd-palette").open) renderPalette();
+  if (warmupShown) $("toast").textContent = t("warming");
 }
 
 try {
@@ -1811,37 +1827,38 @@ try {
 
 /** AutoCAD aliases. `tab` marks those that need a drawing in front. */
 const COMMANDS = [
-  { alias: "ZE", label: "전체 보기", tab: true, run: () => fitTo(cur(), cur().info.world_bbox) },
-  { alias: "DI", label: "거리 재기", tab: true, run: () => setTool("measure") },
-  { alias: "LAYISO", label: "선택한 도형의 레이어만 보기", tab: true, run: isolatePicked },
-  { alias: "LAYON", label: "모든 레이어 켜기", tab: true, run: () => setAllLayers(true) },
-  { alias: "LAYOFF", label: "모든 레이어 끄기", tab: true, run: () => setAllLayers(false) },
-  { alias: "FIND", label: "문자 검색", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
-  { alias: "ATTRS", label: "블록 속성 일람표", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
-  { alias: "COMPARE", label: "2개 도면 비교", run: () => pickFiles("compare") },
-  { alias: "OPEN", label: "도면 열기", run: () => pickFiles("file") },
-  { alias: "FOLDER", label: "폴더 열기", run: () => pickFiles("folder") },
-  { alias: "INSPECTOR", label: "속성 패널 켜기 / 끄기", tab: true, run: toggleInspector },
-  { alias: "THEME", label: "라이트 / 다크 테마 전환", run: toggleTheme },
-  { alias: "EXPORT", label: "내보내기", anyData: true, run: () => $("export-menu").showPopover() },
+  { alias: "ZE", labelKey: "cmdZE", tab: true, run: () => fitTo(cur(), cur().info.world_bbox) },
+  { alias: "DI", labelKey: "cmdDI", tab: true, run: () => setTool("measure") },
+  { alias: "LAYISO", labelKey: "cmdLAYISO", tab: true, run: isolatePicked },
+  { alias: "LAYON", labelKey: "cmdLAYON", tab: true, run: () => setAllLayers(true) },
+  { alias: "LAYOFF", labelKey: "cmdLAYOFF", tab: true, run: () => setAllLayers(false) },
+  { alias: "FIND", labelKey: "cmdFIND", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
+  { alias: "ATTRS", labelKey: "cmdATTRS", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
+  { alias: "COMPARE", labelKey: "cmdCOMPARE", run: () => pickFiles("compare") },
+  { alias: "OPEN", labelKey: "cmdOPEN", run: () => pickFiles("file") },
+  { alias: "FOLDER", labelKey: "cmdFOLDER", run: () => pickFiles("folder") },
+  { alias: "INSPECTOR", labelKey: "cmdINSPECTOR", tab: true, run: toggleInspector },
+  { alias: "THEME", labelKey: "cmdTHEME", run: toggleTheme },
+  { alias: "LANG", labelKey: "cmdLANG", run: toggleLang },
+  { alias: "EXPORT", labelKey: "cmdEXPORT", anyData: true, run: () => $("export-menu").showPopover() },
 ];
 let chosen = 0;
 
 function isolatePicked() {
   const layer = cur().picked?.layer;
-  if (!layer) toast("레이어를 볼 도형을 먼저 선택하세요");
+  if (!layer) toast(t("isolateNeedPick"));
   else if (cur().isolated?.name !== layer) toggleIsolation(layer);
 }
 
 /** List the commands that match what is typed, and return the chosen one. */
 function renderPalette() {
   const typed = $("cmd-input").value.trim().toLowerCase();
-  const matches = COMMANDS.filter((c) => `${c.alias} ${c.label}`.toLowerCase().includes(typed));
+  const matches = COMMANDS.filter((c) => `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed));
   const ready = matches.filter((c) => (!c.tab || cur()) && (!c.anyData || cur() || workspace.folder));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
     className: c === ready[chosen] ? "is-chosen" : "", disabled: !ready.includes(c), onclick: () => runCommand(c),
-  }, el("kbd", { textContent: c.alias }), c.label))));
+  }, el("kbd", { textContent: c.alias }), t(c.labelKey)))));
   return ready[chosen];
 }
 
@@ -1875,7 +1892,9 @@ async function start() {
   if (transport.mode === "wasm" && SAMPLES.includes(sample)) await loadSample(sample);
 }
 
-$("kind").append(...Object.entries(KINDS).map(([kind, name]) => el("option", { value: kind, textContent: `${kind} ${name}` })));
+applyI18n();
+syncThemeLabels();
+populateKinds();
 $("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
 $("tools").addEventListener("click", (e) => {
   const tool = e.target.closest("[data-tool]")?.dataset.tool;
@@ -1984,6 +2003,10 @@ $("cmd-input").addEventListener("keydown", (e) => {
 });
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-toggle-lang]")) {
+    toggleLang();
+    return;
+  }
   if (e.target.closest("[data-toggle-theme]")) {
     toggleTheme();
     return;
@@ -1997,7 +2020,7 @@ $("pick-file").addEventListener("change", (e) => {
   const files = [...e.target.files];
   e.target.value = "";
   if (pickKind === "compare" && files.length !== 2) {
-    toast("비교할 도면 2개를 함께 선택하세요");
+    toast(t("pickTwoCompare"));
     return;
   }
   run(() => openFiles(files.map((file) => ({ file, path: file.name }))));

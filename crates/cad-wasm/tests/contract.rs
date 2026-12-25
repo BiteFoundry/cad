@@ -356,7 +356,7 @@ fn the_demo_sheets_folder_lists_title_blocks_and_finds_text() {
     assert_eq!(rows, 3);
     let found = ws.grep_json("SLAB", Some("folder"), None).unwrap();
     assert!(!found["matches"].as_array().unwrap().is_empty());
-    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW);
+    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW, None);
     assert!(xlsx.unwrap().starts_with(b"PK\x03\x04"));
 }
 
@@ -591,8 +591,8 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
     let with_photo = with_photo.replace("millimeters", "meters");
     let etag = create_markup(&mut ws, &bridge, &with_photo);
 
-    let export = |ws: &MemWorkspace, kind: &str, tab: &str, now: &str| {
-        let bytes = ws.export_bytes(kind, None, Some(tab), now).unwrap();
+    let export = |ws: &MemWorkspace, kind: &str, tab: &str, now: &str, lang: Option<&str>| {
+        let bytes = ws.export_bytes(kind, None, Some(tab), now, lang).unwrap();
         let file_type = export_file_type(kind).unwrap();
         let magic: &[u8] = match file_type["extension"].as_str().unwrap() {
             "pdf" => b"%PDF-",
@@ -602,39 +602,50 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
         bytes
     };
     for kind in ["diff_pdf", "diff_xlsx"] {
-        export(&ws, kind, &diff, NOW);
-        assert_eq!(status(ws.export_bytes(kind, None, Some(&bridge), NOW)), 400);
+        export(&ws, kind, &diff, NOW, None);
+        assert_eq!(
+            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None)),
+            400
+        );
     }
     for kind in ["takeoff_xlsx", "attrs_xlsx", "drawing_pdf"] {
-        export(&ws, kind, &bridge, NOW);
+        export(&ws, kind, &bridge, NOW, None);
     }
     // The report embeds the photo as stored.
-    let pdf = export(&ws, "report_pdf", &bridge, NOW);
+    let pdf = export(&ws, "report_pdf", &bridge, NOW, None);
     assert!(
         pdf.windows(jpeg.len()).any(|w| w == jpeg),
         "the photo is not in the PDF"
     );
     // A `.docx` is written with the time it is given, so the same input gives the same file.
-    let docx = export(&ws, "report_docx", &bridge, NOW);
-    assert!(docx == export(&ws, "report_docx", &bridge, NOW));
+    let docx = export(&ws, "report_docx", &bridge, NOW, None);
+    assert!(docx == export(&ws, "report_docx", &bridge, NOW, None));
+    // English report language produces a distinct valid report and unknown lang returns 400.
+    let docx_en = export(&ws, "report_docx", &bridge, NOW, Some("en"));
+    assert_ne!(docx, docx_en);
+    export(&ws, "report_pdf", &bridge, NOW, Some("en"));
+    assert_eq!(
+        status(ws.export_bytes("report_pdf", None, Some(&bridge), NOW, Some("fr"))),
+        400
+    );
 
     let pdf_type = json!({ "extension": "pdf", "content_type": "application/pdf" });
     assert_eq!(export_file_type("report_pdf").unwrap(), pdf_type);
     assert_eq!(status(export_file_type("report_txt")), 400);
     assert_eq!(
-        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW)),
+        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW, None)),
         400
     );
     assert_eq!(
-        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW)),
+        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None)),
         404
     );
     // Only the attributes of the open folder export without a tab.
     assert_eq!(
-        status(ws.export_bytes("takeoff_xlsx", Some("folder"), Some("t9"), NOW)),
+        status(ws.export_bytes("takeoff_xlsx", Some("folder"), Some("t9"), NOW, None)),
         404
     );
-    let folder_attrs = ws.export_bytes("attrs_xlsx", Some("folder"), Some("t9"), NOW);
+    let folder_attrs = ws.export_bytes("attrs_xlsx", Some("folder"), Some("t9"), NOW, None);
     assert!(folder_attrs.unwrap().starts_with(b"PK\x03\x04"));
 
     // A photo the markup refers to but the session does not hold fails the report plainly.
@@ -647,7 +658,9 @@ fn a_registered_font_and_the_time_go_into_the_seven_exports() {
     ws.put_markup(Some(&bridge), Some(&etag), None, &missing)
         .unwrap();
     for kind in ["report_pdf", "report_docx"] {
-        let failed = ws.export_bytes(kind, None, Some(&bridge), NOW).unwrap_err();
+        let failed = ws
+            .export_bytes(kind, None, Some(&bridge), NOW, None)
+            .unwrap_err();
         assert_eq!(failed.status, 500);
         assert!(failed.message.contains("C-01"), "{failed:?}");
     }

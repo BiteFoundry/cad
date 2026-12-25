@@ -177,16 +177,17 @@ impl WasmEngine {
     }
 
     /// `POST /api/export`: the bytes of the export `kind`. `timestamp_utc` is the time now as
-    /// `YYYY-MM-DDTHH:MM:SSZ`.
+    /// `YYYY-MM-DDTHH:MM:SSZ`. `lang` is `"en"` or `"ko"` (defaults to `"ko"` when omitted).
     pub fn export_bytes(
         &self,
         kind: &str,
         scope: Option<String>,
         tab: Option<String>,
         timestamp_utc: &str,
+        lang: Option<String>,
     ) -> Js<Vec<u8>> {
-        let (scope, tab) = (scope.as_deref(), tab.as_deref());
-        let bytes = self.ws.export_bytes(kind, scope, tab, timestamp_utc);
+        let (scope, tab, lang) = (scope.as_deref(), tab.as_deref(), lang.as_deref());
+        let bytes = self.ws.export_bytes(kind, scope, tab, timestamp_utc, lang);
         bytes.map_err(thrown)
     }
 

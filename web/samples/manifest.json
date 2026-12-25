@@ -9,7 +9,10 @@
     "files": [
       "sample-bridge-pier.dxf"
     ],
-    "markup": "bridge-pier.cad-markup.json"
+    "markup": {
+      "en": "bridge-pier.en.cad-markup.json",
+      "ko": "bridge-pier.cad-markup.json"
+    }
   },
   "folder": {
     "folder": "demo-sheets",

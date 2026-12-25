@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,184 +12,188 @@
 <body class="is-blank inspector-hidden">
 <header class="topbar">
   <div class="bar-left">
-    <button id="toggle-sidebar" class="icon-btn" aria-pressed="true" aria-label="탐색 패널 ([)" title="탐색 패널 ([)">
+    <button id="toggle-sidebar" class="icon-btn" aria-pressed="true" aria-label="Navigation panel ([)" title="Navigation panel ([)" data-i18n-aria="toggleSidebar" data-i18n-title="toggleSidebar">
       <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>
     </button>
-    <nav id="tabs" aria-label="열린 도면"></nav>
-    <button class="icon-btn" data-open="file" aria-label="도면 열기" title="도면 열기">
+    <nav id="tabs" aria-label="Open drawings" data-i18n-aria="openTabsAria"></nav>
+    <button class="icon-btn" data-open="file" aria-label="Open drawing" title="Open drawing" data-i18n-aria="openDrawing" data-i18n-title="openDrawing">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>
     </button>
-    <button class="icon-btn" data-open="folder" aria-label="폴더 열기" title="폴더 열기">
+    <button class="icon-btn" data-open="folder" aria-label="Open folder" title="Open folder" data-i18n-aria="openFolder" data-i18n-title="openFolder">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>
     </button>
   </div>
   <div class="bar-center" id="diff-group" hidden>
-    <button id="diff-toggle" class="chip-btn" aria-pressed="true">변경 비교</button>
+    <button id="diff-toggle" class="chip-btn" aria-pressed="true" data-i18n="diffToggle">Diff</button>
     <div class="stepper">
-      <button id="cluster-prev" class="icon-btn" aria-label="이전 변경 구역">
+      <button id="cluster-prev" class="icon-btn" aria-label="Previous change area" data-i18n-aria="clusterPrev">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
       </button>
       <span id="cluster-label"></span>
-      <button id="cluster-next" class="icon-btn" aria-label="다음 변경 구역">
+      <button id="cluster-next" class="icon-btn" aria-label="Next change area" data-i18n-aria="clusterNext">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
       </button>
     </div>
     <span id="diff-counts"></span>
-    <button id="swap" class="icon-btn" aria-label="전/후 교체" title="전/후 교체">
+    <button id="swap" class="icon-btn" aria-label="Swap old / new" title="Swap old / new" data-i18n-aria="swapTitle" data-i18n-title="swapTitle">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5h10M10.5 3 13 5.5 10.5 8M13 10.5H3M5.5 8 3 10.5 5.5 13"/></svg>
     </button>
   </div>
   <div class="bar-right">
     <span id="file-meta"></span>
-    <button id="save" class="primary" hidden>저장</button>
-    <button id="export" class="ghost" popovertarget="export-menu">내보내기</button>
-    <button class="icon-btn" data-toggle-theme aria-label="테마 전환" title="라이트 / 다크 전환">
+    <button id="save" class="primary" hidden data-i18n="save">Save</button>
+    <button id="export" class="ghost" popovertarget="export-menu" data-i18n="exportBtn">Export</button>
+    <button class="lang-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
+    <button class="icon-btn" data-toggle-theme aria-label="Switch to light theme" title="Switch to light theme">
       <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
       <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
     </button>
-    <button id="toggle-inspector" class="icon-btn" aria-pressed="false" aria-label="속성 패널 (Ctrl+1)" title="속성 패널 (Ctrl+1)">
+    <button id="toggle-inspector" class="icon-btn" aria-pressed="false" aria-label="Properties panel (Ctrl+1)" title="Properties panel (Ctrl+1)" data-i18n-aria="toggleInspector" data-i18n-title="toggleInspector">
       <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg>
     </button>
   </div>
 </header>
 <div id="conflict" class="banner" hidden>
-  <span>다른 곳에서 결함 기록이 변경되었습니다. 다시 불러오면 저장하지 않은 수정이 사라집니다.</span>
-  <button id="reload">다시 불러오기</button>
+  <span data-i18n="conflictBanner">Defects changed elsewhere. Reloading discards unsaved edits.</span>
+  <button id="reload" data-i18n="reload">Reload</button>
 </div>
 <main>
-  <aside class="panel" id="sidebar" aria-label="도면 탐색">
+  <aside class="panel" id="sidebar" aria-label="Drawing navigation" data-i18n-aria="sidebarAria">
     <div id="side-tabs">
-      <button data-side="compare">비교</button>
-      <button data-side="layers">레이어</button>
-      <button data-side="attrs">속성</button>
-      <button data-side="search">검색</button>
+      <button data-side="compare" data-i18n="sideCompare">Diff</button>
+      <button data-side="layers" data-i18n="sideLayers">Layers</button>
+      <button data-side="attrs" data-i18n="sideAttrs">Attrs</button>
+      <button data-side="search" data-i18n="sideSearch">Search</button>
     </div>
     <div id="side-compare" hidden>
       <div id="compare-empty">
-        <p class="hint">도면 2개를 함께 열면 변경된 도형과 문자·치수를 여기에서 확인합니다.</p>
-        <button class="subtle-btn" data-open="compare">2개 도면 비교</button>
+        <p class="hint" data-i18n="compareEmpty">Open two drawings together to inspect geometric, text, and dimension changes here.</p>
+        <button class="subtle-btn" data-open="compare" data-i18n="compareTwo">Compare 2 drawings</button>
       </div>
       <section id="changes">
-        <h2>문자·치수 변경 <span class="count" id="change-count"></span></h2>
+        <h2><span data-i18n="textDimChanges">Text &amp; Dimension Changes</span> <span class="count" id="change-count"></span></h2>
         <ul class="jump-list" id="change-list"></ul>
       </section>
       <section id="zones">
-        <h2>변경 구역 <span class="count" id="zone-count"></span></h2>
+        <h2><span data-i18n="changeAreas">Change Areas</span> <span class="count" id="zone-count"></span></h2>
         <ul class="jump-list" id="zone-list"></ul>
       </section>
     </div>
     <div id="side-layers">
       <section>
-        <h2>레이어 <span class="actions"><button id="layers-on" class="text-btn">켜기</button><button id="layers-off" class="text-btn">끄기</button></span></h2>
-        <input id="layer-filter" type="search" placeholder="필터" aria-label="레이어 필터">
+        <h2><span data-i18n="layers">Layers</span> <span class="actions"><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span></h2>
+        <input id="layer-filter" type="search" placeholder="Filter" aria-label="Filter layers" data-i18n-placeholder="layerFilterPlaceholder" data-i18n-aria="layerFilterAria">
         <ul id="layers"></ul>
       </section>
       <section>
-        <h2>물량</h2>
+        <h2 data-i18n="takeoff">Takeoff</h2>
         <div id="takeoff"></div>
       </section>
     </div>
     <div id="side-attrs" hidden>
       <div class="scope" id="attr-scope">
-        <button data-scope="tab">현재 도면</button>
-        <button data-scope="folder">폴더 전체</button>
+        <button data-scope="tab" data-i18n="scopeTab">Current</button>
+        <button data-scope="folder" data-i18n="scopeFolder">Whole folder</button>
       </div>
-      <select id="attr-block" aria-label="블록"></select>
+      <select id="attr-block" aria-label="Block" data-i18n-aria="blockSelectAria"></select>
       <p class="hint" id="attr-note"></p>
       <div id="attr-table"></div>
-      <button id="attrs-export" class="subtle-btn">Excel 내보내기</button>
+      <button id="attrs-export" class="subtle-btn" data-i18n="exportExcel">Export Excel</button>
     </div>
     <div id="side-search" hidden>
       <form id="search-form">
-        <input id="search-q" type="search" placeholder="문자 검색" aria-label="도면 문자 검색">
-        <button class="subtle-btn">검색</button>
+        <input id="search-q" type="search" placeholder="Search text" aria-label="Search drawing text" data-i18n-placeholder="searchPlaceholder" data-i18n-aria="searchAria">
+        <button class="subtle-btn" data-i18n="searchBtn">Search</button>
       </form>
       <div class="scope" id="search-scope">
-        <button data-scope="tab">현재 도면</button>
-        <button data-scope="folder">폴더 전체</button>
+        <button data-scope="tab" data-i18n="scopeTab">Current</button>
+        <button data-scope="folder" data-i18n="scopeFolder">Whole folder</button>
       </div>
       <p class="hint" id="search-note"></p>
       <ul class="jump-list" id="search-list"></ul>
     </div>
   </aside>
   <div class="canvas-area">
-    <section id="stage" aria-label="도면">
+    <section id="stage" aria-label="Drawing" data-i18n-aria="drawingAria">
       <canvas id="canvas"></canvas>
       <svg id="overlay" aria-hidden="true"></svg>
     </section>
-    <div id="tools" role="toolbar" aria-label="도구" hidden>
+    <div id="tools" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
       <div id="defect-bar" hidden>
-        <button data-tool="line">선</button>
-        <button data-tool="polygon">면</button>
-        <button data-tool="point">점</button>
+        <button data-tool="line" data-i18n="defectLine">Line</button>
+        <button data-tool="polygon" data-i18n="defectPolygon">Area</button>
+        <button data-tool="point" data-i18n="defectPoint">Point</button>
         <span class="dock-sep" aria-hidden="true"></span>
-        <select id="kind" aria-label="결함 종류"></select>
-        <button id="finish" class="primary" hidden>완료</button>
+        <select id="kind" aria-label="Defect type" data-i18n-aria="defectKindAria"></select>
+        <button id="finish" class="primary" hidden data-i18n="finish">Done</button>
       </div>
       <div id="dock">
-        <button class="dock-btn" data-tool="select" aria-pressed="true" aria-label="선택 · 이동" title="선택 · 이동">
+        <button class="dock-btn" data-tool="select" aria-pressed="true" aria-label="Select · Pan" title="Select · Pan" data-i18n-aria="toolSelect" data-i18n-title="toolSelect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5 6.8 13l1.9-3.6L12.5 8z"/></svg>
         </button>
-        <button class="dock-btn" data-tool="measure" aria-label="거리 측정 (DI)" title="거리 측정 (DI)">
+        <button class="dock-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
         </button>
-        <button class="dock-btn" id="defect-toggle" aria-pressed="false" aria-label="결함 마크업" title="결함 마크업">
+        <button class="dock-btn" id="defect-toggle" aria-pressed="false" aria-label="Defect markup" title="Defect markup" data-i18n-aria="toolDefect" data-i18n-title="toolDefect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3z"/></svg>
         </button>
         <span class="dock-sep" aria-hidden="true"></span>
-        <button class="dock-btn" id="fit" aria-label="전체 보기 (ZE)" title="전체 보기 (ZE)">
+        <button class="dock-btn" id="fit" aria-label="Zoom extents (ZE)" title="Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
         </button>
       </div>
     </div>
     <div id="empty-state">
-      <button class="icon-btn empty-theme-btn" data-toggle-theme aria-label="테마 전환" title="라이트 / 다크 전환">
-        <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
-        <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
-      </button>
-      <h1>DWG · DXF 도면을 놓으세요</h1>
-      <p>1개 뷰어 · 2개 변경 비교 · 폴더 속성 및 검색</p>
+      <div class="empty-corner">
+        <button class="lang-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
+        <button class="icon-btn" data-toggle-theme aria-label="Switch to light theme" title="Switch to light theme">
+          <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
+          <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
+        </button>
+      </div>
+      <h1 data-i18n="emptyTitle">Drop DWG · DXF drawings</h1>
+      <p data-i18n="emptySubtitle">1 file to view · 2 to compare · folders for attributes &amp; search</p>
       <div class="empty-actions">
-        <button class="primary" data-open="file">도면 열기</button>
-        <button class="ghost" data-open="compare">비교</button>
-        <button class="ghost" data-open="folder">폴더</button>
+        <button class="primary" data-open="file" data-i18n="emptyOpen">Open drawing</button>
+        <button class="ghost" data-open="compare" data-i18n="emptyCompare">Compare</button>
+        <button class="ghost" data-open="folder" data-i18n="emptyFolder">Folder</button>
       </div>
       <div class="sample-row wasm-only">
-        <button data-sample="diff">설계변경 비교</button>
-        <button data-sample="bridge">교량 결함 점검</button>
-        <button data-sample="folder">3장 폴더</button>
-        <button data-sample="dwg">실제 DWG</button>
+        <button data-sample="diff" data-i18n="sampleDiff">Revision diff</button>
+        <button data-sample="bridge" data-i18n="sampleBridge">Bridge inspection</button>
+        <button data-sample="folder" data-i18n="sampleFolder">3-sheet folder</button>
+        <button data-sample="dwg" data-i18n="sampleDwg">Real DWG</button>
       </div>
-      <p class="empty-note wasm-only">모든 도면은 브라우저 안에서 로컬 처리됩니다 · 서버 전송 없음 · <a class="quiet-link" href="/">BiteFoundry</a></p>
+      <p class="empty-note wasm-only"><span data-i18n="emptyNote">All drawings stay in your browser · No server upload · </span><a class="quiet-link" href="/">BiteFoundry</a></p>
     </div>
     <output id="toast" role="status" hidden></output>
   </div>
-  <aside class="panel" id="inspector" aria-label="속성"></aside>
+  <aside class="panel" id="inspector" aria-label="Properties" data-i18n-aria="inspectorAria"></aside>
 </main>
 <footer class="statusbar">
   <output id="coords"></output>
-  <span id="iso-pill" hidden>격리 <b id="iso-name"></b><button id="iso-clear" class="text-btn">해제</button></span>
+  <span id="iso-pill" hidden><span data-i18n="isoLabel">Isolated</span> <b id="iso-name"></b><button id="iso-clear" class="text-btn" data-i18n="isoClear">Clear</button></span>
   <span id="folder-badge" hidden></span>
   <button id="open-palette" class="text-btn">Ctrl+K</button>
 </footer>
-<div id="export-menu" popover role="menu" aria-label="내보내기">
-  <button role="menuitem" data-kind="diff_pdf">변경 비교 PDF</button>
-  <button role="menuitem" data-kind="diff_xlsx">변경·물량 Excel (5시트)</button>
-  <button role="menuitem" data-kind="takeoff_xlsx">물량 산출 Excel</button>
-  <button role="menuitem" data-kind="attrs_xlsx">속성 일람표 Excel</button>
-  <button role="menuitem" data-kind="drawing_pdf">도면 벡터 PDF</button>
+<div id="export-menu" popover role="menu" aria-label="Export" data-i18n-aria="exportMenuAria">
+  <button role="menuitem" data-kind="diff_pdf" data-i18n="expDiffPdf">Diff Overlay PDF</button>
+  <button role="menuitem" data-kind="diff_xlsx" data-i18n="expDiffXlsx">Diff &amp; Takeoff Excel (5 sheets)</button>
+  <button role="menuitem" data-kind="takeoff_xlsx" data-i18n="expTakeoffXlsx">Quantity Takeoff Excel</button>
+  <button role="menuitem" data-kind="attrs_xlsx" data-i18n="expAttrsXlsx">Block Attributes Excel</button>
+  <button role="menuitem" data-kind="drawing_pdf" data-i18n="expDrawingPdf">Vector Drawing PDF</button>
   <hr>
-  <button role="menuitem" data-kind="report_docx">결함 보고서 DOCX</button>
-  <button role="menuitem" data-kind="report_pdf">결함 보고서 PDF</button>
+  <button role="menuitem" data-kind="report_docx" data-i18n="expReportDocx">Inspection Report DOCX</button>
+  <button role="menuitem" data-kind="report_pdf" data-i18n="expReportPdf">Inspection Report PDF</button>
   <hr class="wasm-only">
-  <button role="menuitem" class="wasm-only" data-action="export_markup_json">결함 기록 JSON 저장</button>
-  <button role="menuitem" class="wasm-only" data-action="import_markup_json">결함 기록 JSON 불러오기</button>
+  <button role="menuitem" class="wasm-only" data-action="export_markup_json" data-i18n="expMarkupJson">Save Defect JSON</button>
+  <button role="menuitem" class="wasm-only" data-action="import_markup_json" data-i18n="impMarkupJson">Load Defect JSON</button>
 </div>
-<dialog id="cmd-palette" aria-label="명령">
-  <input id="cmd-input" placeholder="명령 또는 별칭 (ZE, DI, FIND …)" aria-label="명령" autocomplete="off">
+<dialog id="cmd-palette" aria-label="Commands" data-i18n-aria="paletteAria">
+  <input id="cmd-input" placeholder="Command or alias (ZE, DI, FIND …)" aria-label="Commands" data-i18n-placeholder="palettePlaceholder" data-i18n-aria="paletteAria" autocomplete="off">
   <ul id="cmd-list"></ul>
 </dialog>
-<div id="drop-overlay" hidden>놓아서 열기</div>
+<div id="drop-overlay" hidden data-i18n="dropOverlay">Drop to open</div>
 <input id="pick-file" type="file" accept=".dwg,.dxf" multiple hidden>
 <input id="pick-folder" type="file" webkitdirectory hidden>
 <input id="pick-markup" type="file" accept=".json,application/json" hidden>

@@ -19,7 +19,7 @@ const TYPES = {
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "i18n.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),

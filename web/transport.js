@@ -3,7 +3,8 @@
  * and otherwise the same engine as WebAssembly in a Web Worker of this page.
  */
 
-const CRASHED = "엔진이 중단되었습니다. 결함 기록은 JSON 저장으로 내려받은 뒤 페이지를 새로고침하세요.";
+import { t } from "./i18n.js";
+
 const abortError = () => new DOMException("Aborted", "AbortError");
 const startWorker = () => new Worker(new URL("./wasm-worker.js", import.meta.url), { type: "module" });
 
@@ -86,7 +87,7 @@ class WasmTransport {
 
   request(path, options = {}) {
     return new Promise((resolve, reject) => {
-      if (this.crashed) return reject(new Error(CRASHED));
+      if (this.crashed) return reject(new Error(t("engineCrashed")));
       if (options.signal?.aborted) return reject(abortError());
       const job = { reqId: ++this.#lastId, path, options, resolve, reject, aborted: false };
       job.onAbort = () => this.#cancel(job);
@@ -169,7 +170,8 @@ class WasmTransport {
       } else if (data.ok) {
         release(job).resolve(new Response(data.body, { headers: data.headers }));
       } else {
-        release(job).reject(Object.assign(new Error(data.message), { status: data.status }));
+        const message = data.code === "font_load_failed" ? t("fontLoadError") : data.message;
+        release(job).reject(Object.assign(new Error(message), { status: data.status }));
       }
       this.#pump();
     }
@@ -196,9 +198,9 @@ class WasmTransport {
     } else {
       this.#worker = null;
     }
-    const message = this.crashed ? CRASHED : "엔진을 불러오지 못했습니다. 다시 시도해 주세요.";
+    const message = this.crashed ? t("engineCrashed") : t("engineBootError");
     for (const job of waiting) release(job).reject(new Error(message));
-    if (this.crashed) this.#onCrash(CRASHED);
+    if (this.crashed) this.#onCrash(t("engineCrashed"));
   }
 }
 

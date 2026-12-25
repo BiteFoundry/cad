@@ -17,7 +17,7 @@ use cad::markup::{
     validate_relative_photo_path,
 };
 use cad::model::FileError;
-use cad::report::ReportOptions;
+use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
     ExportError, ExportKind, Scope, TabCore, Visibility, build_tab_core, dedup_folder_name,
@@ -533,15 +533,18 @@ impl MemWorkspace {
         scope: Option<&str>,
         tab: Option<&str>,
         timestamp_utc: &str,
+        lang: Option<&str>,
     ) -> MemResult<Vec<u8>> {
         let kind: ExportKind = parse("kind", kind)?;
         let scope = parse_or_default("scope", scope)?;
+        let lang: ReportLang = parse_or_default("lang", lang)?;
         if kind == ExportKind::AttrsXlsx && scope == Scope::Folder {
             return attrs_xlsx_bytes(&self.attrs(scope, None)?).map_err(internal);
         }
         let tab = self.tab(tab)?;
         let report = ReportOptions {
             timestamp_utc: Some(timestamp_utc.to_owned()),
+            lang,
             ..ReportOptions::default()
         };
         let markup = || Ok(self.markup(tab)?.0);
