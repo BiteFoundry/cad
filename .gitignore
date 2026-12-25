@@ -17,3 +17,4 @@ node_modules/
 *.tgz
 npm/cad-*/bin/
 npm/*/LICENSE
+npm/*/THIRD_PARTY_NOTICES.md

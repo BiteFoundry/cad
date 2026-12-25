@@ -1,4 +1,4 @@
-//! M5 regressions: MCP tool catalog, read-only policy, all twelve tools, and path confinement.
+//! M5 regressions: MCP tool catalog, read-only policy, all fourteen tools, and path confinement.
 
 use std::fs;
 use std::io::Write;
@@ -18,7 +18,9 @@ const PIER: &str = "local/sample-bridge-pier.dxf";
 const GROUND: &str = "open/contoso-cc0/Ground.dwg";
 const LEVEL_2: &str = "open/contoso-cc0/Level_2.dwg";
 const MULTI_SHEET: &str = "local/demo-multi-sheet.dxf";
-const READ_TOOLS: [&str; 10] = [
+const SCHEDULES: &str = "local/demo-schedule-table.dxf";
+const SAMPLE: &str = "open/acadsharp-mit/sample_AC1032.dwg";
+const READ_TOOLS: [&str; 11] = [
     "cad_info",
     "cad_query",
     "cad_measure",
@@ -29,8 +31,9 @@ const READ_TOOLS: [&str; 10] = [
     "cad_grep",
     "cad_lint",
     "cad_sheets",
+    "cad_tables",
 ];
-const WRITE_TOOLS: [&str; 2] = ["cad_markup_add", "cad_export"];
+const WRITE_TOOLS: [&str; 3] = ["cad_markup_add", "cad_export", "cad_sanitize"];
 
 struct Server {
     handler: CadMcpHandler,
@@ -127,7 +130,12 @@ async fn read_only_mode_hides_and_refuses_the_write_tools() {
     let server = Server::new(&root, true);
     assert_eq!(server.tool_names().await, READ_TOOLS);
     let export = json!({ "kind": "svg", "file": "pier.dxf", "output": "out.svg" });
-    for (tool, args) in [("cad_markup_add", crack()), ("cad_export", export)] {
+    let sanitize = json!({ "file": "pier.dxf", "output": "clean.dxf" });
+    for (tool, args) in [
+        ("cad_markup_add", crack()),
+        ("cad_export", export),
+        ("cad_sanitize", sanitize),
+    ] {
         let error = server.err(tool, args).await;
         assert!(error.contains("read-only"), "{error}");
     }
@@ -160,7 +168,7 @@ fn stdio_server_answers_on_the_cad_binary() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 11);
     assert_eq!(replies[1]["result"]["isError"], false);
 }
 
@@ -413,6 +421,125 @@ async fn sheets_lists_a_drawing_or_a_folder() {
 }
 
 #[tokio::test]
+async fn tables_are_listed_and_the_rows_of_one_are_paged() {
+    let server = Server::fixtures();
+    let list = server.ok("cad_tables", json!({ "file": SCHEDULES })).await;
+    assert_eq!(
+        (&list["total_tables"], &list["offset"], &list["has_more"]),
+        (&json!(2), &json!(0), &json!(false))
+    );
+    let rebar = json!({
+        "index": 0, "layout": "Model", "source": "grid", "bbox": [0.0, 54.0, 180.0, 110.0],
+        "rows": 5, "cols": 5, "title": "기초 배근표",
+    });
+    assert_eq!(list["tables"][0], rebar);
+    let second = json!({ "file": SCHEDULES, "limit": 1, "offset": 1 });
+    let second = server.ok("cad_tables", second).await;
+    assert_eq!(second["tables"][0]["index"], 1);
+    assert_eq!(second["tables"][0]["title"], "창호일람표");
+    assert_eq!(second["has_more"], false);
+
+    // Rows 1 and 2 of the five, with the merges that reach them in the rows of the whole table.
+    let page = json!({ "file": SCHEDULES, "table": 0, "limit": 2, "offset": 1 });
+    let page = server.ok("cad_tables", page).await;
+    assert_eq!((&page["rows"], &page["cols"]), (&json!(5), &json!(5)));
+    assert_eq!(
+        (&page["offset"], &page["has_more"]),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(page["merges"], json!([[2, 0, 4, 0], [2, 4, 4, 4]]));
+    let grid = page["grid"].as_array().unwrap();
+    assert_eq!(grid[0], json!(["구분", "부호", "규격", "간격", "비고"]));
+    assert_eq!(
+        (&grid[1][0], &grid[1][3]),
+        (&json!("기초"), &json!("@200 (상부)"))
+    );
+    assert!(
+        grid[1][4]
+            .as_str()
+            .unwrap()
+            .ends_with("10. 시공 전 감리 승인")
+    );
+    assert_eq!(grid.len(), 2);
+    let whole = json!({ "file": SCHEDULES, "table": 0 });
+    let whole = server.ok("cad_tables", whole).await;
+    assert_eq!(whole["grid"].as_array().unwrap().len(), 5);
+    assert_eq!(whole["grid"][3], json!(["", "F2", "D19", "@250", ""]));
+    assert_eq!(whole["merges"].as_array().unwrap().len(), 3);
+    assert_eq!(whole["has_more"], false);
+    assert!(whole.get("handle").is_none() && whole.get("title").is_none());
+
+    // A native table is named by its handle.
+    let native = server.ok("cad_tables", json!({ "file": SAMPLE })).await;
+    assert_eq!(native["total_tables"], 2);
+    assert_eq!(native["tables"][0]["source"], "native");
+    assert!(native["tables"][0]["handle"].is_string());
+    let native = json!({ "file": SAMPLE, "table": 1 });
+    let native = server.ok("cad_tables", native).await;
+    assert!(native["handle"].is_string());
+    assert_eq!(native["grid"].as_array().unwrap().len(), native["rows"]);
+
+    let none = server.ok("cad_tables", json!({ "file": PIER })).await;
+    assert_eq!(
+        (&none["total_tables"], &none["tables"]),
+        (&json!(0), &json!([]))
+    );
+    let error = server.err("cad_tables", json!({ "file": SCHEDULES, "table": 2 }));
+    assert!(error.await.contains("'table': 2"));
+}
+
+#[tokio::test]
+async fn a_table_of_long_rows_is_paged_inside_the_response_cap() {
+    // 40 rows of 4 cells, 30 x 10 each, every cell with some 260 characters: 40,000 in all.
+    let mut dxf = String::from(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n",
+    );
+    let mut handle = 0x100;
+    let mut entity = |kind: &str, body: String| {
+        handle += 1;
+        dxf += &format!("0\n{kind}\n5\n{handle:X}\n8\n0\n{body}");
+    };
+    for y in (0..=400).step_by(10) {
+        entity("LINE", format!("10\n0\n20\n{y}\n11\n120\n21\n{y}\n"));
+    }
+    for x in (0..=120).step_by(30) {
+        entity("LINE", format!("10\n{x}\n20\n0\n11\n{x}\n21\n400\n"));
+    }
+    for (row, col) in (0..40).flat_map(|row| (0..4).map(move |col| (row, col))) {
+        let (x, y) = (col * 30 + 3, (39 - row) * 10 + 3);
+        let text = format!("R{row}C{col} {}", "x".repeat(250));
+        entity("TEXT", format!("10\n{x}\n20\n{y}\n40\n3\n1\n{text}\n"));
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    let root = root_with_pier("tables_cap");
+    fs::write(root.join("long.dxf"), dxf).unwrap();
+    let server = Server::new(&root, true);
+
+    // The default page would hold all 40 rows; each page ends before the cap, and the next one
+    // starts where it ended. `ok` refuses an answer that the cap cut.
+    let mut rows: Vec<Value> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = json!({ "file": "long.dxf", "table": 0, "offset": rows.len() });
+        let page = server.ok("cad_tables", page).await;
+        assert!(page.to_string().chars().count() < 32_000);
+        let grid = page["grid"].as_array().unwrap();
+        assert!(!grid.is_empty() && grid.len() < 40, "{} rows", grid.len());
+        rows.extend(grid.iter().cloned());
+        pages += 1;
+        if page["has_more"] == false {
+            break;
+        }
+    }
+    assert_eq!((rows.len(), pages), (40, 2));
+    for (i, row) in rows.iter().enumerate() {
+        let first = row[0].as_str().unwrap();
+        assert!(first.starts_with(&format!("R{i}C0 ")), "{first}");
+    }
+}
+
+#[tokio::test]
 async fn render_png_returns_an_image_block() {
     let server = Server::fixtures();
     let plain = server
@@ -483,6 +610,8 @@ async fn export_writes_every_kind() {
     fs::copy(root.join("pier.dxf"), root.join("old.dxf")).unwrap();
     let sheets = Path::new("fixtures").join(MULTI_SHEET);
     fs::copy(sheets, root.join("sheets.dxf")).unwrap();
+    let schedules = Path::new("fixtures").join(SCHEDULES);
+    fs::copy(schedules, root.join("schedules.dxf")).unwrap();
 
     for (kind, output) in [
         ("drawing_pdf", "drawing.pdf"),
@@ -496,6 +625,8 @@ async fn export_writes_every_kind() {
         ("lint_xlsx", "lint.xlsx"),
         ("sheets_xlsx", "sheets.xlsx"),
         ("sheets_pdf", "sheets.pdf"),
+        ("tables_xlsx", "tables.xlsx"),
+        ("diff_docx", "diff.docx"),
     ] {
         let mut args = json!({ "kind": kind, "file": "pier.dxf", "output": output });
         if kind == "sheets_pdf" {
@@ -504,6 +635,13 @@ async fn export_writes_every_kind() {
             assert!(error.contains("no sheets"), "{error}");
             assert!(!root.join(output).exists());
             args["file"] = json!("sheets.dxf");
+        }
+        if kind == "tables_xlsx" {
+            // Nor has it a table.
+            let error = server.err("cad_export", args.clone()).await;
+            assert!(error.contains("no tables were detected"), "{error}");
+            assert!(!root.join(output).exists());
+            args["file"] = json!("schedules.dxf");
         }
         if kind.starts_with("diff") {
             let error = server.err("cad_export", args.clone()).await;
@@ -532,6 +670,7 @@ async fn export_writes_every_kind() {
                     "diff_xlsx" => 6,
                     "lint_xlsx" => 2,
                     "sheets_xlsx" => 1,
+                    "tables_xlsx" => 2,
                     _ => 3,
                 };
                 assert_eq!(sheets, expected, "{kind}");
@@ -542,6 +681,57 @@ async fn export_writes_every_kind() {
         }
     }
     assert_eq!(fs::read(root.join("pier.dxf")).unwrap(), original);
+}
+
+#[tokio::test]
+async fn sanitize_writes_a_new_copy_and_replaces_no_file() {
+    let root = root_with_pier("sanitize");
+    fs::copy(Path::new("fixtures").join(SAMPLE), root.join("sample.dwg")).unwrap();
+    let original = fs::read(root.join("sample.dwg")).unwrap();
+    let server = Server::new(&root, false);
+    let drawn = server.ok("cad_info", json!({ "file": "sample.dwg" })).await;
+
+    let clean = json!({ "file": "sample.dwg", "output": "clean.dwg" });
+    let report = server.ok("cad_sanitize", clean.clone()).await;
+    assert_eq!(report["format"], "dwg");
+    assert_eq!(
+        Path::new(report["output"].as_str().unwrap()),
+        root.join("clean.dwg").canonicalize().unwrap()
+    );
+    assert!(report["xdata_records_removed"].is_u64(), "{report}");
+    // The copy draws what the drawing does.
+    let copy = server.ok("cad_info", json!({ "file": "clean.dwg" })).await;
+    assert_eq!(copy["entity_counts"], drawn["entity_counts"]);
+
+    let dropped = json!({
+        "file": "pier.dxf", "output": "no-outline.dxf",
+        "drop_layers": ["OUTLINE"], "keep_third_party_xdata": true,
+    });
+    let dropped = server.ok("cad_sanitize", dropped).await;
+    assert_eq!(
+        (&dropped["format"], &dropped["layers_dropped"]),
+        (&json!("dxf_ascii"), &json!(1))
+    );
+    assert!(
+        dropped["entities_dropped"].as_u64().unwrap() > 0,
+        "{dropped}"
+    );
+
+    // Neither the copy made before, nor the drawing itself, nor any other file is written over.
+    for (output, refusal) in [
+        ("clean.dwg", "already exists"),
+        ("sample.dwg", "already exists"),
+        ("pier.dxf", "must be a .dwg file"),
+        ("clean.dxf", "must be a .dwg file"),
+        ("../clean.dwg", "outside --root"),
+    ] {
+        let args = json!({ "file": "sample.dwg", "output": output });
+        let error = server.err("cad_sanitize", args).await;
+        assert!(error.contains(refusal), "{output}: {error}");
+    }
+    assert_eq!(fs::read(root.join("sample.dwg")).unwrap(), original);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+    assert!(!root.with_file_name("clean.dwg").exists());
 }
 
 // ── Path confinement ────────────────────────────────────────────────────────

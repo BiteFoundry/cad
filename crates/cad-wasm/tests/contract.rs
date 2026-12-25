@@ -1,6 +1,6 @@
 //! The in-memory workspace answers as the HTTP API of `cad serve` does: tabs, same-named
 //! revisions, a folder sent file by file, viewport and pick, attributes and search, markup ETags,
-//! field photos, a registered font, and the ten exports.
+//! field photos, a registered font, and the twelve exports.
 
 use std::fmt::Debug;
 use std::fs;
@@ -17,6 +17,7 @@ const REV1: &str = "fixtures/local/demo-office-rev1.dxf";
 const REV2: &str = "fixtures/local/demo-office-rev2.dxf";
 const BRIDGE: &str = "fixtures/local/sample-bridge-pier.dxf";
 const MULTI_SHEET: &str = "fixtures/local/demo-multi-sheet.dxf";
+const SCHEDULES: &str = "fixtures/local/demo-schedule-table.dxf";
 const FONT: &str = "web/fonts/cad-kr.ttf";
 const NOW: &str = "2026-12-25T00:00:00Z";
 
@@ -847,7 +848,7 @@ fn field_photos_are_stored_upright_as_jpeg_for_their_drawing_only() {
 }
 
 #[test]
-fn a_registered_font_and_the_time_go_into_the_ten_exports() {
+fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     let mut ws = MemWorkspace::default();
     let no_font = ws.register_font(b"<html>404 Not Found</html>".to_vec());
     assert_eq!(status(no_font), 400);
@@ -887,7 +888,7 @@ fn a_registered_font_and_the_time_go_into_the_ten_exports() {
         assert!(bytes.starts_with(magic), "{kind}");
         bytes
     };
-    for kind in ["diff_pdf", "diff_xlsx"] {
+    for kind in ["diff_pdf", "diff_xlsx", "diff_docx"] {
         export(&ws, kind, &diff, NOW, None);
         assert_eq!(
             status(ws.export_bytes(kind, None, Some(&bridge), NOW, None, None)),
@@ -925,6 +926,23 @@ fn a_registered_font_and_the_time_go_into_the_ten_exports() {
     assert_eq!(info["lint"]["summary"]["total"], 3);
     let info = ws.info_json(Some(&bridge)).unwrap();
     assert_eq!(info["sheets"], json!([]));
+    // The schedules of a drawing are a sheet each; a drawing without tables has no workbook.
+    let schedules = open(&mut ws, "demo-schedule-table.dxf", &fixture(SCHEDULES));
+    export(&ws, "tables_xlsx", &schedules, NOW, None);
+    let no_tables = ws.export_bytes("tables_xlsx", None, Some(&bridge), NOW, None, None);
+    let no_tables = no_tables.unwrap_err();
+    assert_eq!(no_tables.status, 400);
+    assert!(no_tables.message.contains("no tables"), "{no_tables:?}");
+    assert_eq!(info["tables"], json!([]));
+    let info = ws.info_json(Some(&schedules)).unwrap();
+    let titles: Vec<_> = info["tables"].as_array().unwrap().iter().collect();
+    let titles: Vec<_> = titles.iter().map(|t| &t["title"]).collect();
+    assert_eq!(titles, ["기초 배근표", "창호일람표"]);
+    assert_eq!(info["tables"][0]["source"], "grid");
+    // The revision summary holds the time it is given, in the language it is asked for.
+    let summary = export(&ws, "diff_docx", &diff, NOW, None);
+    assert!(summary == export(&ws, "diff_docx", &diff, NOW, None));
+    assert_ne!(summary, export(&ws, "diff_docx", &diff, NOW, Some("en")));
     // The report embeds the photo as stored.
     let pdf = export(&ws, "report_pdf", &bridge, NOW, None);
     assert!(

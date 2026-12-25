@@ -33,14 +33,16 @@ use crate::load::load_drawing;
 use crate::markup::{
     Defect, DefectGeometry, append_defect, load_markup, lock_path_for, sidecar_path_for,
 };
-use crate::model::{Drawing, EntityKind, Unit};
+use crate::model::{Drawing, EntityKind, TableMerge, Unit};
 use crate::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use crate::render::{
     PngOptions, RenderTheme, render_diff_png, render_drawing_png, write_drawing_svg,
 };
-use crate::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
+use crate::report::{ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf};
+use crate::sanitize::{SanitizeOptions, write_sanitized};
 use crate::sheets::{detect_sheets, detect_sheets_in_files, write_sheets_pdf, write_sheets_xlsx};
 use crate::spatial::{Aabb, Point, VisitedLeaf, walk_all_leaves, walk_viewport};
+use crate::tables::{ExtractedTable, extract_tables, write_tables_xlsx};
 use crate::takeoff::{
     TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
 };
@@ -48,6 +50,9 @@ use crate::takeoff::{
 const DEFAULT_LIMIT: usize = 50;
 /// Rows per detail list of `cad_diff`, largest changes first, so the lists fit one response together.
 const DIFF_ROWS: usize = 20;
+/// Characters of `grid` in one `cad_tables` answer, which leaves room below the response cap for
+/// the rest of it.
+const GRID_CHARS: usize = 24_000;
 const LEAF_TYPES: [&str; 9] = [
     "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
 ];
@@ -291,6 +296,26 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::read_only(
+            "cad_tables",
+            "List the tables of a drawing: native ACAD_TABLEs and schedules drawn from lines and \
+             text, each with its layout, bounds, size, and title. With table (an index from that \
+             list), page the rows of one table as grid, where a merged cell holds its text at its \
+             top left and \"\" elsewhere, and merges lists [top, left, bottom, right] in 0-based \
+             rows and columns of the whole table. Page with limit and offset; a page of long rows \
+             ends early, and the next one starts at offset plus the rows returned.",
+            schema(
+                &["file"],
+                json!({
+                    "file": file(), "input_unit": unit(),
+                    "table": {
+                        "type": "integer", "minimum": 0,
+                        "description": "Index of the table whose rows to page",
+                    },
+                    "limit": count(1), "offset": count(0),
+                }),
+            ),
+        ),
         McpToolDef::write(
             "cad_markup_add",
             "Record a field defect in the drawing's .cad-markup.json sidecar.",
@@ -325,18 +350,40 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                         "enum": [
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
                             "report_docx", "report_pdf", "png", "svg",
-                            "lint_xlsx", "sheets_pdf", "sheets_xlsx",
+                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx",
                         ],
                     },
                     "file": file(),
-                    "old_file": text("Older revision; required for diff_pdf and diff_xlsx, and \
-                                      makes png show the changes"),
+                    "old_file": text("Older revision; required for diff_pdf, diff_xlsx, and \
+                                      diff_docx, and makes png show the changes"),
                     "output": text("Output path inside the server root, with the extension of kind"),
                     "input_unit": unit(), "out_unit": unit(), "tol": tol(),
                     "fit": text("PDF page: a4, a3, letter (:landscape or :portrait), or WxHmm"),
                     "width": count(1), "height": count(1), "theme": theme(),
                     "title": text("PDF or report title"),
                     "inspector": text("Inspector name on the report"),
+                }),
+            ),
+        ),
+        McpToolDef::write(
+            "cad_sanitize",
+            "Write a copy of a drawing without its author, path, printer, and third-party \
+             metadata, for sending it outside the office. The drawing itself is never changed, \
+             and output must be a new file with the extension of file.",
+            schema(
+                &["file", "output"],
+                json!({
+                    "file": file(),
+                    "output": text("New DWG or DXF path inside the server root; a file that \
+                                    exists is refused"),
+                    "drop_layers": {
+                        "type": "array", "items": { "type": "string" },
+                        "description": "Layers to delete with everything on them",
+                    },
+                    "keep_third_party_xdata": {
+                        "type": "boolean",
+                        "description": "Keep the XDATA of third-party applications (default false)",
+                    },
                 }),
             ),
         ),
@@ -390,8 +437,10 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_grep" => grep(call)?,
         "cad_lint" => lint(call)?,
         "cad_sheets" => sheets(call)?,
+        "cad_tables" => tables(call)?,
         "cad_markup_add" => markup_add(call)?,
         "cad_export" => export(call)?,
+        "cad_sanitize" => sanitize(call)?,
         "cad_focus" => focus(call)?,
         _ => return Err(McpError::unknown_tool(name)),
     };
@@ -861,6 +910,77 @@ fn sheets(call: &Call) -> McpResult<Value> {
     }))
 }
 
+fn tables(call: &Call) -> McpResult<Value> {
+    let (limit, offset) = call.page()?;
+    let index = call.args.optional_usize("table")?;
+    let file = call.path("file")?;
+    let report = extract_tables(&call.load(&file)?);
+    let total = report.tables.len();
+    let describe = |index: usize, t: &ExtractedTable| {
+        let mut row = json!({
+            "index": index, "layout": t.layout, "source": t.source, "bbox": corners(t.bbox),
+            "rows": t.rows, "cols": t.cols,
+        });
+        if let Some(handle) = &t.handle {
+            row["handle"] = json!(handle);
+        }
+        row
+    };
+    let Some(index) = index else {
+        let page = page_of(&report.tables, offset, limit);
+        let seen = format!("{total} tables");
+        match page.first() {
+            Some(first) => call.saw(Some(&file), &first.layout, Some(first.bbox), seen),
+            None => call.saw(Some(&file), "", None, seen),
+        }
+        let rows = page.iter().enumerate().map(|(i, t)| {
+            let mut row = describe(offset + i, t);
+            row["title"] = json!(t.title());
+            row
+        });
+        return Ok(json!({
+            "unit": report.unit.short_name(),
+            "total_tables": total,
+            "offset": offset,
+            "has_more": has_more(offset, limit, total),
+            "tables": rows.collect::<Vec<_>>(),
+        }));
+    };
+    let Some(table) = report.tables.get(index) else {
+        return Err(McpError::invalid_params(format!(
+            "'table': {index} is not the index of one of the {total} tables of this drawing"
+        )));
+    };
+    let mut cells = vec![vec![""; table.cols]; table.rows];
+    for cell in &table.cells {
+        cells[cell.row][cell.col] = &cell.text;
+    }
+    // A page of long rows ends early: past the cap, rows would be cut without `has_more` saying so.
+    let mut grid = Vec::new();
+    let mut chars = 0;
+    for row in cells.iter().skip(offset).take(limit) {
+        chars += json!(row).to_string().chars().count();
+        if chars > GRID_CHARS && !grid.is_empty() {
+            break;
+        }
+        grid.push(row);
+    }
+    let end = offset + grid.len();
+    let on_page = |m: &&TableMerge| m.top_row < end && m.bottom_row >= offset;
+    let merges = table.merges.iter().filter(on_page);
+    let merges: Vec<_> = merges
+        .map(|m| [m.top_row, m.left_col, m.bottom_row, m.right_col])
+        .collect();
+    let seen = format!("table {index}: {} x {} cells", table.rows, table.cols);
+    call.saw(Some(&file), &table.layout, Some(table.bbox), seen);
+    let mut output = describe(index, table);
+    output["offset"] = json!(offset);
+    output["has_more"] = json!(end < table.rows);
+    output["merges"] = json!(merges);
+    output["grid"] = json!(grid);
+    Ok(output)
+}
+
 // ── Write tools ─────────────────────────────────────────────────────────────
 
 fn markup_add(call: &Call) -> McpResult<Value> {
@@ -920,14 +1040,20 @@ enum ExportKind {
     LintXlsx,
     SheetsPdf,
     SheetsXlsx,
+    TablesXlsx,
+    DiffDocx,
 }
 
 impl ExportKind {
     const fn extension(self) -> &'static str {
         match self {
             Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf | Self::SheetsPdf => "pdf",
-            Self::TakeoffXlsx | Self::DiffXlsx | Self::LintXlsx | Self::SheetsXlsx => "xlsx",
-            Self::ReportDocx => "docx",
+            Self::TakeoffXlsx
+            | Self::DiffXlsx
+            | Self::LintXlsx
+            | Self::SheetsXlsx
+            | Self::TablesXlsx => "xlsx",
+            Self::ReportDocx | Self::DiffDocx => "docx",
             Self::Png => "png",
             Self::Svg => "svg",
         }
@@ -985,7 +1111,9 @@ fn export(call: &Call) -> McpResult<Value> {
     let old = old_file.map(|path| call.load(&path)).transpose()?;
     let markup = || load_markup(&file, d.unit).map(|m| m.file);
     let written = match (kind, &old) {
-        (ExportKind::DiffPdf | ExportKind::DiffXlsx, None) => return Err(missing("old_file")),
+        (ExportKind::DiffPdf | ExportKind::DiffXlsx | ExportKind::DiffDocx, None) => {
+            return Err(missing("old_file"));
+        }
         (ExportKind::DiffPdf, Some(old)) => {
             write_diff_pdf(&diff_drawings(old, &d, DiffOptions { tol }), &page, &output)
         }
@@ -994,6 +1122,14 @@ fn export(call: &Call) -> McpResult<Value> {
             let new = compute_takeoff(&d, quantities);
             let delta = diff_takeoff(&compute_takeoff(old, quantities), &new);
             write_diff_xlsx(&new, &delta, &report.text_changes, &output)
+        }
+        (ExportKind::DiffDocx, Some(old)) => {
+            let report = diff_drawings(old, &d, DiffOptions { tol });
+            let new = compute_takeoff(&d, quantities);
+            let delta = diff_takeoff(&compute_takeoff(old, quantities), &new);
+            // In meters, as the viewer exports it, unless the call names a unit.
+            let delta = delta.in_unit(quantities.out_unit.unwrap_or(Unit::Meters));
+            write_diff_docx(&report, &delta, &cover, &output)
         }
         (ExportKind::DrawingPdf, _) => write_drawing_pdf(&d, &page, &output),
         (ExportKind::TakeoffXlsx, _) => {
@@ -1017,12 +1153,27 @@ fn export(call: &Call) -> McpResult<Value> {
         }
         (ExportKind::SheetsPdf, _) => write_sheets_pdf(&d, &detect_sheets(&d), &page, &output),
         (ExportKind::SheetsXlsx, _) => write_sheets_xlsx(&detect_sheets(&d).into(), &output),
+        (ExportKind::TablesXlsx, _) => write_tables_xlsx(&extract_tables(&d), &output),
     };
     let bytes = written.and_then(|()| Ok(std::fs::metadata(&output)?.len()));
     let bytes = bytes.map_err(failed)?;
     let name = output.file_name().unwrap_or_default().to_string_lossy();
     call.saw(Some(&file), "", None, format!("exported {name}"));
     Ok(json!({ "output": output, "bytes": bytes }))
+}
+
+fn sanitize(call: &Call) -> McpResult<Value> {
+    let opts = SanitizeOptions {
+        drop_layers: call.optional("drop_layers")?.unwrap_or_default(),
+        keep_third_party_xdata: call.optional("keep_third_party_xdata")?.unwrap_or(false),
+    };
+    let file = call.path("file")?;
+    let output = call.path("output")?;
+    // Refuses an output that exists or has another extension, so no file is ever replaced.
+    let report = write_sanitized(&file, &output, &opts).map_err(failed)?;
+    let name = output.file_name().unwrap_or_default().to_string_lossy();
+    call.saw(Some(&file), "", None, format!("sanitized copy {name}"));
+    Ok(json!(report))
 }
 
 // ── Viewer tool ─────────────────────────────────────────────────────────────

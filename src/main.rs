@@ -12,12 +12,14 @@ use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg};
-use cad::report::{ReportOptions, write_inspection_docx, write_inspection_pdf};
+use cad::report::{ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf};
+use cad::sanitize::{SanitizeOptions, write_sanitized};
 use cad::serve::ServeArgs;
 use cad::sheets::{
     FolderSheetReport, SheetSource, detect_sheets, detect_sheets_in_files, write_sheets_pdf,
     write_sheets_xlsx, write_split_sheet_pdfs,
 };
+use cad::tables::{TableSource, extract_tables, write_tables_xlsx};
 use cad::takeoff::{
     TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
 };
@@ -43,7 +45,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Compare two revisions geometrically and optionally export a color-overlay vector PDF and delta XLSX.
+    /// Compare two revisions geometrically and optionally export a color-overlay vector PDF, a delta
+    /// XLSX, and a revision summary DOCX.
     Diff {
         old: PathBuf,
         new: PathBuf,
@@ -65,6 +68,9 @@ enum Command {
         /// Write takeoff & delta workbook (.xlsx) to this path.
         #[arg(long)]
         xlsx: Option<PathBuf>,
+        /// Write the A4 revision summary (.docx) to this path, with quantity deltas in --out-unit.
+        #[arg(long)]
+        docx: Option<PathBuf>,
         /// Print JSON summary instead of text.
         #[arg(long)]
         json: bool,
@@ -162,8 +168,8 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
-        /// Also offer cad_markup_add and cad_export on HTTP /mcp. cad_export replaces a file of
-        /// the same extension inside --root.
+        /// Also offer cad_markup_add, cad_export, and cad_sanitize on HTTP /mcp. cad_export
+        /// replaces a file of the same extension inside --root.
         #[arg(long)]
         mcp_allow_write: bool,
     },
@@ -240,12 +246,43 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Extract tables as rows, columns, and merges: native ACAD_TABLEs and schedules drawn from
+    /// lines and text, with one Excel sheet per table.
+    Tables {
+        file: PathBuf,
+        /// Write one sheet per table (.xlsx) to this path.
+        #[arg(long)]
+        xlsx: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+        #[arg(long, value_parser = parse_unit)]
+        input_unit: Option<Unit>,
+    },
+    /// Write a copy of a drawing without its author, path, printer, and third-party metadata. The
+    /// input is never changed, and an output that exists is never replaced.
+    Sanitize {
+        file: PathBuf,
+        /// The sanitized copy: a new file with the extension of the input.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Also delete this layer and everything on it (repeatable).
+        #[arg(long = "drop-layer", value_name = "NAME")]
+        drop_layers: Vec<String>,
+        /// Keep the XDATA of third-party applications.
+        #[arg(long)]
+        keep_xdata: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the JSON-RPC 2.0 MCP server over stdio.
     Mcp {
         /// Root directory boundary for all file tools (defaults to current working directory).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Expose only the 10 read-only tools and refuse markup/export writes.
+        /// Expose only the 11 read-only tools and refuse markup, export, and sanitize writes.
         #[arg(long)]
         read_only: bool,
     },
@@ -335,6 +372,7 @@ fn main() -> Result<()> {
             pdf,
             fit,
             xlsx,
+            docx,
             json,
         } => run_diff(
             &old,
@@ -345,6 +383,7 @@ fn main() -> Result<()> {
             pdf.as_deref(),
             fit,
             xlsx.as_deref(),
+            docx.as_deref(),
             json,
         ),
         Command::Takeoff {
@@ -447,6 +486,19 @@ fn main() -> Result<()> {
             xlsx.as_deref(),
             json,
         ),
+        Command::Tables {
+            file,
+            xlsx,
+            json,
+            input_unit,
+        } => run_tables(&file, xlsx.as_deref(), json, input_unit),
+        Command::Sanitize {
+            file,
+            out,
+            drop_layers,
+            keep_xdata,
+            json,
+        } => run_sanitize(&file, &out, drop_layers, keep_xdata, json),
         Command::Mcp { root, read_only } => {
             let root = match root {
                 Some(r) => r,
@@ -514,15 +566,13 @@ fn run_diff(
     pdf_out: Option<&Path>,
     fit: PageFit,
     xlsx_out: Option<&Path>,
+    docx_out: Option<&Path>,
     json: bool,
 ) -> Result<()> {
-    let mut outputs = Vec::new();
-    if let Some(p) = pdf_out {
-        outputs.push(p);
-    }
-    if let Some(x) = xlsx_out {
-        outputs.push(x);
-    }
+    let outputs: Vec<&Path> = [pdf_out, xlsx_out, docx_out]
+        .into_iter()
+        .flatten()
+        .collect();
     check_output_collisions(&[old_path, new_path], &outputs)?;
 
     let old_doc = cad::load::load_drawing(old_path, input_unit)?;
@@ -543,13 +593,16 @@ fn run_diff(
         write_diff_pdf(&report, &opts, pdf_dst)?;
     }
 
-    let takeoff_delta = if xlsx_out.is_some() || json {
+    let takeoff_delta = if xlsx_out.is_some() || docx_out.is_some() || json {
         let t_opts = TakeoffOptions { out_unit };
         let old_to = compute_takeoff(&old_doc, t_opts);
         let new_to = compute_takeoff(&new_doc, t_opts);
         let delta = diff_takeoff(&old_to, &new_to);
         if let Some(xlsx_dst) = xlsx_out {
             write_diff_xlsx(&new_to, &delta, &report.text_changes, xlsx_dst)?;
+        }
+        if let Some(docx_dst) = docx_out {
+            write_diff_docx(&report, &delta, &ReportOptions::default(), docx_dst)?;
         }
         Some(delta)
     } else {
@@ -560,7 +613,7 @@ fn run_diff(
         let payload = diff_json(&report, takeoff_delta.as_ref());
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        print_diff(&report, pdf_out, xlsx_out);
+        print_diff(&report, pdf_out, xlsx_out, docx_out);
     }
     Ok(())
 }
@@ -932,6 +985,80 @@ fn run_sheets(
     Ok(())
 }
 
+fn run_tables(
+    file: &Path,
+    xlsx_out: Option<&Path>,
+    json: bool,
+    input_unit: Option<Unit>,
+) -> Result<()> {
+    if let Some(dst) = xlsx_out {
+        check_output_collisions(&[file], &[dst])?;
+    }
+    // Indexed, because the tables are found through the bounds of what is drawn.
+    let report = extract_tables(&cad::load::load_drawing(file, input_unit)?);
+    if let Some(dst) = xlsx_out {
+        write_tables_xlsx(&report, dst)?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("File:   {}", report.file);
+        println!("Tables: {}", report.tables.len());
+        for (i, t) in report.tables.iter().enumerate() {
+            let source = match t.source {
+                TableSource::Native => "native",
+                TableSource::Grid => "grid",
+            };
+            let (layout, rows, cols) = (&t.layout, t.rows, t.cols);
+            println!("  #{i} {layout} {source} {rows}x{cols} | {}", t.title());
+        }
+        if let Some(dst) = xlsx_out {
+            println!("Wrote XLSX: {}", dst.display());
+        }
+    }
+    Ok(())
+}
+
+fn run_sanitize(
+    file: &Path,
+    out: &Path,
+    drop_layers: Vec<String>,
+    keep_third_party_xdata: bool,
+    json: bool,
+) -> Result<()> {
+    let opts = SanitizeOptions {
+        drop_layers,
+        keep_third_party_xdata,
+    };
+    let r = write_sanitized(file, out, &opts)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    println!("Input:    {}", r.input);
+    println!("Output:   {} ({})", r.output, r.format);
+    println!(
+        "Cleared:  {} summary field(s), {} header field(s), {} metadata record(s), preview {}",
+        r.summary_fields_cleared,
+        r.header_fields_cleared,
+        r.xrecords_scrubbed,
+        if r.preview_removed { "removed" } else { "none" }
+    );
+    println!(
+        "Paths:    {} external path(s) cut to the file name, {} file dependencies removed",
+        r.external_paths_scrubbed, r.file_dependencies_removed
+    );
+    println!("XDATA:    {} record(s) removed", r.xdata_records_removed);
+    println!(
+        "Dropped:  {} entities on {} layer(s)",
+        r.entities_dropped, r.layers_dropped
+    );
+    for (what, count) in &r.kept_opaque {
+        println!("Kept:     {what} x{count}");
+    }
+    Ok(())
+}
+
 fn diff_json(r: &DiffReport, delta: Option<&cad::takeoff::TakeoffDiff>) -> serde_json::Value {
     serde_json::json!({
         "old_file": r.old_file,
@@ -946,7 +1073,12 @@ fn diff_json(r: &DiffReport, delta: Option<&cad::takeoff::TakeoffDiff>) -> serde
     })
 }
 
-fn print_diff(r: &DiffReport, pdf_out: Option<&Path>, xlsx_out: Option<&Path>) {
+fn print_diff(
+    r: &DiffReport,
+    pdf_out: Option<&Path>,
+    xlsx_out: Option<&Path>,
+    docx_out: Option<&Path>,
+) {
     println!("Old:          {}", r.old_file);
     println!("New:          {}", r.new_file);
     println!("Unit / Tol:   {} / {:.4}", r.unit.short_name(), r.tol);
@@ -977,6 +1109,9 @@ fn print_diff(r: &DiffReport, pdf_out: Option<&Path>, xlsx_out: Option<&Path>) {
     }
     if let Some(dst) = xlsx_out {
         println!("Wrote XLSX:   {}", dst.display());
+    }
+    if let Some(dst) = docx_out {
+        println!("Wrote DOCX:   {}", dst.display());
     }
 }
 

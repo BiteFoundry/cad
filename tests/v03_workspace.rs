@@ -1,5 +1,5 @@
 //! v0.3 workspace regressions for `cad serve`: an empty start, a served folder, browser uploads,
-//! tabs, sidecar ownership, the ten exports, and measured picks. Every request goes over real
+//! tabs, sidecar ownership, the twelve exports, and measured picks. Every request goes over real
 //! loopback TCP.
 
 use std::collections::BTreeMap;
@@ -19,6 +19,7 @@ const SHEETS: &str = "fixtures/local/demo-sheets";
 const GROUND: &str = "fixtures/open/contoso-cc0/Ground.dwg";
 const LEVEL_2: &str = "fixtures/open/contoso-cc0/Level_2.dwg";
 const MULTI_SHEET: &str = "fixtures/local/demo-multi-sheet.dxf";
+const SCHEDULES: &str = "fixtures/local/demo-schedule-table.dxf";
 /// Part of every path below the directory that keeps the uploads of a server run.
 const SESSION_DIR: &str = "cad-session";
 
@@ -841,6 +842,9 @@ fn every_export_kind_downloads_with_a_fixed_ascii_name() {
     let sheets = fs::read(MULTI_SHEET).unwrap();
     let sheets = server.open(&[("file", Some("sheets.dxf"), &sheets)]);
     assert_eq!(sheets.json()["opened_tab"], "t3");
+    let schedules = fs::read(SCHEDULES).unwrap();
+    let schedules = server.open(&[("file", Some("schedules.dxf"), &schedules)]);
+    assert_eq!(schedules.json()["opened_tab"], "t4");
 
     const PDF: (&str, &[u8], &str) = ("pdf", b"%PDF-", "application/pdf");
     const XLSX: (&str, &[u8], &str) = (
@@ -864,13 +868,17 @@ fn every_export_kind_downloads_with_a_fixed_ascii_name() {
         ("lint_xlsx", XLSX),
         ("sheets_xlsx", XLSX),
         ("sheets_pdf", PDF),
+        ("tables_xlsx", XLSX),
+        ("diff_docx", DOCX),
     ] {
-        for tab in ["t1", "t2", "t3"] {
+        for tab in ["t1", "t2", "t3", "t4"] {
             let reply = server.post(&format!("/api/export?kind={kind}&tab={tab}"));
-            // A tab that compares nothing has no Diff, and one without sheets nothing to print.
+            // A tab that compares nothing has no Diff, and one without sheets or tables
+            // nothing to print.
             let is_refused = match kind {
-                "diff_pdf" | "diff_xlsx" => tab != "t1",
+                "diff_pdf" | "diff_xlsx" | "diff_docx" => tab != "t1",
                 "sheets_pdf" => tab != "t3",
+                "tables_xlsx" => tab != "t4",
                 _ => false,
             };
             if is_refused {
@@ -920,6 +928,24 @@ fn every_export_kind_downloads_with_a_fixed_ascii_name() {
         (&plain["sheets"], &plain["lint"]["summary"]["total"]),
         (&json!([]), &json!(0))
     );
+    // The two schedules of the upload are listed, and each is a sheet of its workbook.
+    let info = server.get("/api/info?tab=t4").json();
+    let table = json!({
+        "layout": "Model", "source": "grid", "rows": 5, "cols": 5, "title": "기초 배근표",
+        "bbox": { "min_x": 0.0, "min_y": 54.0, "max_x": 180.0, "max_y": 110.0 },
+    });
+    assert_eq!(info["tables"].as_array().unwrap().len(), 2);
+    assert_eq!(info["tables"][0], table);
+    assert_eq!(info["tables"][1]["title"], "창호일람표");
+    assert_eq!(plain["tables"], json!([]));
+    let xlsx = server.post("/api/export?kind=tables_xlsx&tab=t4");
+    assert_no_session_path("tables_xlsx", &xlsx.body);
+    let found = workbook_texts("export_tables_xlsx", &xlsx.body);
+    for text in ["기초 배근표", "@200 (상부)", "창호일람표", "1500x1200"] {
+        assert!(found.iter().any(|t| t == text), "{text}: {found:?}");
+    }
+    let no_tables = server.post("/api/export?kind=tables_xlsx&tab=t2");
+    assert!(no_tables.text().contains("no tables were detected"));
 
     // Without ?tab= the first tab is exported, and a folder scope is only for attributes.
     assert_eq!(server.post("/api/export?kind=diff_pdf").status, 200);

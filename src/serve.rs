@@ -64,7 +64,7 @@ const I18N_JS: &str = include_str!("../web/i18n.js");
 const TRANSPORT_JS: &str = include_str!("../web/transport.js");
 const MARKUP_STORE_JS: &str = include_str!("../web/markup-store.js");
 const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
-const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.txt");
+const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.md");
 const PUBLIC_SANS_LATIN: &[u8] = include_bytes!("../web/fonts/public-sans-latin.woff2");
 const PUBLIC_SANS_LATIN_EXT: &[u8] = include_bytes!("../web/fonts/public-sans-latin-ext.woff2");
 const TOKEN_SLOT: &str = "__CAD_TOKEN__";
@@ -89,7 +89,8 @@ pub struct ServeArgs {
     pub port: u16,
     pub open: bool,
     pub root: PathBuf,
-    /// Offer `cad_markup_add` and `cad_export` on `/mcp`, which is read-only without it.
+    /// Offer `cad_markup_add`, `cad_export`, and `cad_sanitize` on `/mcp`, which is read-only
+    /// without it.
     pub mcp_allow_write: bool,
 }
 

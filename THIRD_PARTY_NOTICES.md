@@ -34,7 +34,8 @@ with or endorsed by Autodesk, Inc.
 
 3. Fonts (SIL Open Font License 1.1)
 ------------------------------------
-  - Public Sans (U.S. Web Design System, https://github.com/uswds/public-sans)
+  - Public Sans (U.S. Web Design System):
+    Copyright 2015 The Public Sans Project Authors (https://github.com/uswds/public-sans)
   - NanumGothic (Copyright (c) 2010, NHN Corporation, bundled as ./fonts/cad-kr.ttf
     in the web WASM distribution)
   Full SIL Open Font License 1.1 text: ./fonts/OFL.txt (web/fonts/OFL.txt).

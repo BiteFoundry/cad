@@ -1,8 +1,9 @@
 [package]
 name = "cad"
-version = "0.1.0"
+version = "0.10.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/BiteFoundry/cad"
 description = "Pure-Rust 2D CAD diff, quantity takeoff, field markup, viewer, and MCP server"
 
 [lints.rust]
@@ -61,6 +62,12 @@ opt-level = 3
 
 [profile.dev.package.krilla]
 opt-level = 3
+
+# CI builds and tests: no debug info, so the target directory and link times stay small.
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
 
 [profile.release]
 opt-level = 3

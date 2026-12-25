@@ -201,7 +201,9 @@ function build(triple, options = {}) {
     return { triple: normalized, ok: false, reason: `missing package manifest: ${packageJson}` };
   }
 
-  fs.copyFileSync(path.join(ROOT, 'LICENSE'), path.join(packageDir, 'LICENSE'));
+  for (const notice of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+    fs.copyFileSync(path.join(ROOT, notice), path.join(packageDir, notice));
+  }
   const destination = copyBinary(source, packageDir, mapping.binary);
   return {
     triple: normalized,

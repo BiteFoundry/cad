@@ -164,7 +164,7 @@ fn a_read_only_server_tells_its_tool_calls_in_order() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 11, "{names:?}");
+    assert_eq!(names.len(), 12, "{names:?}");
     assert!(names.contains(&"cad_focus") && !names.contains(&"cad_markup_add"));
 
     // A page is already waiting when the first call ends.
