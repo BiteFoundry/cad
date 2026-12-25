@@ -38,7 +38,7 @@ function run(command, args, env = process.env) {
 }
 
 function build() {
-  if (!spawnSync("wasm-bindgen", ["--version"], { encoding: "utf8" }).stdout?.includes(WASM_BINDGEN)) {
+  if (spawnSync("wasm-bindgen", ["--version"], { encoding: "utf8" }).stdout?.trim() !== `wasm-bindgen ${WASM_BINDGEN}`) {
     console.error(`wasm-bindgen ${WASM_BINDGEN} is needed: cargo binstall wasm-bindgen-cli@${WASM_BINDGEN}`);
     process.exit(1);
   }

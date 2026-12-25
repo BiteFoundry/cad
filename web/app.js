@@ -897,11 +897,17 @@ function readMarkupJson(tab, text) {
     candidate.drawing_file = tab.info.file;
   }
   const isPoint = (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
-  const bad = candidate.defects.findIndex((d) => !(d
-    && typeof d.id === "string" && d.id && typeof d.code === "string" && d.code
-    && Object.hasOwn(KINDS, d.kind) && Object.hasOwn(MIN_POINTS, d.geometry)
-    && Array.isArray(d.points) && d.points.length >= MIN_POINTS[d.geometry] && d.points.every(isPoint)));
-  if (bad >= 0) throw new Error(`결함 ${num(bad + 1)}번째 항목이 올바르지 않아 불러오지 않았습니다`);
+  const seenIds = new Set();
+  for (let i = 0; i < candidate.defects.length; i += 1) {
+    const d = candidate.defects[i];
+    const ok = d
+      && typeof d.id === "string" && d.id && typeof d.code === "string"
+      && Object.hasOwn(KINDS, d.kind) && Object.hasOwn(MIN_POINTS, d.geometry)
+      && Array.isArray(d.points) && d.points.length >= MIN_POINTS[d.geometry] && d.points.every(isPoint);
+    if (!ok) throw new Error(`결함 ${num(i + 1)}번째 항목이 올바르지 않아 불러오지 않았습니다`);
+    if (seenIds.has(d.id)) throw new Error(`결함 ID가 중복되어 불러오지 않았습니다 (${d.id})`);
+    seenIds.add(d.id);
+  }
   return candidate;
 }
 
@@ -937,11 +943,23 @@ async function importMarkupJson(tab, picked) {
         clearedPhotos += 1;
       }
     }
-    const etag = await putMarkup(tab, tab.markup.etag, candidate);
+    let etag;
+    try {
+      etag = await putMarkup(tab, tab.markup.etag, candidate);
+    } catch (e) {
+      if (e.status === 412) {
+        tab.conflict = true;
+        if (tab.id === activeTabId) $("conflict").hidden = false;
+        return;
+      }
+      throw e;
+    }
     if (!tabsMap.has(tab.id)) return;
     tab.markup = { etag, file: candidate };
     tab.savedEdits = tab.edits;
+    tab.conflict = false;
     tab.selectedId = null;
+    if (tab.id === activeTabId) $("conflict").hidden = true;
     const loaded = `결함 ${num(candidate.defects.length)}건을 불러왔습니다`;
     toast(clearedPhotos ? `${loaded} (현장 사진은 다시 첨부해 주세요)` : loaded);
   } finally {
