@@ -69,7 +69,7 @@ pub struct SanitizeReport {
   4. `doc.file_dependencies.clear()`.
   5. **Root dictionary metadata XRecords & Layout printer/plot settings**:
      - Remove `ACAD_LAST_SAVED_VERSION_INFO` entry from root dictionary and remove its `XRecord` from `doc.objects`.
-     - Clear string & timestamp entries in `DWGPROPS` `XRecord` (AC1015 author/date carrier).
+     - Clear string & timestamp entries in `DWGPROPS` `XRecord` (AC1015 author/date carrier), preserving the initial code-1 `"DWGPROPS COOKIE"` entry.
      - On every `ObjectType::Layout`: set `plot_printer_name = "none_device"`, clear `plot_style_sheet`, scrub raw plot settings codes `2` (printer) and `7` (style sheet) in `raw_plot_settings_codes`, and call `doc.remove_object_xdata_record(layout_handle, "ACAD_PSEXT")`.
   6. **External path scrubbing** (replace full paths with basename only): `BlockRecord.xref_path`, `ImageDefinition.file_name`, `RasterImage.file_path`, `UnderlayDefinition.file_path`, `PlotSettings.printer_name` & `current_style_sheet`, `TextStyle.font_file` & `big_font_file`.
   7. **Third-party XDATA** (when `!opts.keep_third_party_xdata`):
@@ -77,8 +77,8 @@ pub struct SanitizeReport {
      - For objects/tables: call **`doc.remove_object_xdata_record(handle, &app)`** (`document.rs:4460`) for every non-Autodesk app; also clear `Layer.description` on every layer.
      - For entities: remove non-Autodesk `ExtendedDataRecord`s from `common.extended_data` and matching `raw_dwg_eed` entries.
   8. **`--drop-layer` (delete only, case-insensitive match)**:
-     - Refuse `"0"` (`Err`), and refuse any requested layer name not found in `doc.layers` (`Err`, catches typos instead of silently succeeding with exit 0!).
-     - Delete matching entities in Model Space, Paper Space, and block definitions via **`CadDocument::remove_entity`** (`document.rs:3944`); remove matching `Insert.attributes`; if a `Block` marker itself sits on a dropped layer, reset its layer to `"0"`; remove matching `LAYER` table entry; reset `header.current_layer_name` / `current_layer_handle` to `"0"` if matched; remove dropped layer handle from `Viewport.frozen_layers`.
+     - Refuse `"0"` (`Err`), and refuse any requested layer name absent from BOTH `doc.layers` AND every entity/attribute layer name (`Err`, catches typos while still allowing deletion of undeclared ghost layers shown in the viewer!).
+     - Delete matching entities in Model Space, Paper Space, and block definitions via **`CadDocument::remove_entity`** (`document.rs:3944`); remove matching `Insert.attributes`; if a `Block` or `BlockEnd` marker sits on a dropped layer, reset its layer to `"0"`; remove matching `LAYER` table entry; reset `header.current_layer_name` / `current_layer_handle` to `"0"` if matched; remove dropped layer handle from `Viewport.frozen_layers`.
   9. **Opaque reporting**: count intact `ObjectType::Unknown` by `type_name`, `EntityType::Ole2Frame`, and remaining non-Autodesk `APPID`s into `report.kept_opaque`.
   10. **Overwrite safety**: `write_sanitized(input, output, opts)` refuses `output.exists()` (covers both `input == output` and clobbering any other drawing!) and refuses extension mismatch (`.dwg` → `.dwg`, `.dxf` → `.dxf` preserving ASCII vs binary via `b"AutoCAD Binary DXF"` sniff), writes atomically via `bitefoundry_runtime`.
 - **CLI (`src/main.rs`)**: `cad sanitize <file> --out <output> [--drop-layer <name>]... [--keep-xdata] [--json]`.
@@ -112,7 +112,7 @@ pub struct SanitizeReport {
 - Filter `#overlay` text-change pins and `#change-list` / `#zone-list` in `paintOverlay` & `renderCompare`:
   - `TextChange` status rule: `c.old_text === null ? "added" : c.new_text === null ? "removed" : "modified"`.
   - Cluster visibility rule: visible iff the sum of counts across active `diffStatuses` is `> 0`.
-  - Preserve each row's original `data-change` index `i` and match active-row highlight (`web/app.js:1824-1825`) by `Number(btn.dataset.change) === tab.selectedChange` (not DOM index!).
+  - Preserve each row's original `data-change` index `i` and match active-row highlight (`web/app.js:1824-1825`) by `Number(btn.dataset.change) === tab.selectedChangeIdx` (not DOM index!).
 
 ### 1.5 Two Micro-Polishes
 1. **`src/lint.rs`**: add `seen_empty_text: HashSet<u64>` (separate from `seen_in_blocks`) and gate ONLY at the `empty-text` push inside `check_text` (`!is_attrib && (path.is_empty() || seen_empty_text.insert(leaf.entity.handle))`). Keeps `Ground.dwg` (`641`) & `Level_2.dwg` (`552`) unchanged; updates `tests/v08_lint.rs::each_rule_fires_on_what_it_names_and_on_nothing_else` (drops the 2 duplicate block rows at `:194-198`, updates summary `(0, 4, 5, 9)` → `(0, 4, 3, 7)` and `:202` `layouts[6..]` → `layouts[4..]`).
@@ -159,7 +159,7 @@ pub struct SanitizeReport {
 ## 5. Acceptance Criteria & Verification
 
 1. **`cad sanitize` (`tests/v10_sanitize.rs`)**:
-   - Round-trips `Ground.dwg`, `Level_2.dwg`, `sample_AC1015.dwg`–`sample_AC1032.dwg`, `sample_AC1032_ascii.dxf`, `sample_AC1032_binary.dxf`, `demo-multi-sheet.dxf`, `demo-office-rev2.dxf`, `sample-bridge-pier.dxf`, plus inline-constructed CP949 & UTF-8 Korean DXF bytes (zero reliance on gitignored `fixtures/synth/*`!): asserts entity equality, object-type histogram (verifying AC1015 R2000 behavior + AC1015 gradient hatch count preserved!), and 100% exact Korean text preservation.
+   - Round-trips `Ground.dwg`, `Level_2.dwg`, `sample_AC1015.dwg`–`sample_AC1032.dwg`, `sample_AC1032_ascii.dxf`, `sample_AC1032_binary.dxf`, `demo-multi-sheet.dxf`, `demo-office-rev2.dxf`, `sample-bridge-pier.dxf`, plus inline-constructed CP949 & UTF-8 Korean DXF bytes (zero reliance on gitignored `fixtures/synth/*`!): asserts entity equality, object-type histogram (verifying AC1015 R2000 behavior + AC1015 gradient hatch count preserved!), and 100% exact decoded text preservation via `cad::load` (avoiding raw `MText.value` `\n` → `\P` normalization noise).
    - Verifies on reload that `Ground.dwg`, `Level_2.dwg`, and `sample_AC1015..AC1032` contain **0** `last_saved_by`, **0** leaked `C:\Users\alber\...` paths, **0** printer names (`MON-MUR-09-PRINT`, `HP OfficeJet`), **0** `DWGPROPS` author/date, empty `Layer.description` on all layers, no PNG/BMP preview, `UnderlayDefinition`/`ImageDefinition` basenames only, and `Unknown` objects reported in `kept_opaque`.
    - Verifies `--drop-layer A-ANNO`, `--drop-layer A-TITLE`, and `--drop-layer A-DIM` (24/28 entities inside block definitions!) on `demo-office-rev2.dxf` delete all matching entities/block entities/`INSERT` attributes/`LAYER` entry and reset header `current_layer` with 0 surviving references on reload; verifies `--drop-layer 0`, nonexistent layer name, and existing `output` path are rejected.
 2. **Revision Clouds & `diff_docx` (`tests/v10_diff.rs`, `tests/m2_pdf.rs`, `web/geom2d.test.mjs`)**:

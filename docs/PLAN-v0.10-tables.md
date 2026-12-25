@@ -3,7 +3,7 @@
 > **Goal:** Extract both native `ACAD_TABLE` entities and hand-drawn Korean/engineering fake CAD schedules (`LINE`/`LWPOLYLINE` + `TEXT`/`MTEXT`/`ATTRIB` grids) into structured row/column/merge data and styled multi-sheet `.xlsx` workbooks across CLI, MCP, HTTP, WASM, and Web UI — with zero new Cargo crates and zero false positives across all 29 corpus drawings.
 > **Size:** Core about **680 lines** (`src/tables.rs` Tier 1 + Tier 2 + XLSX writer ~600 lines, `src/model.rs`/`src/load.rs` native table capture ~80 lines; stop line `3 × N = 2,040 lines`, tests and wiring excluded).
 > **Don't:** No 8th topbar workflow button (1280px `#side-tabs` is already 459px leaving only 165px for `#tabs`; place inside `#side-attrs` right below `#sheets`); no narrow-sidebar HTML preview table or `#table-select` dropdown (jump list + `Tables Excel` button only); no redundant `/api/tables` HTTP route or WASM `tables_json` binding (`info["tables"]` summary matches `info["sheets"]`); no 14-column `Tables` index sheet or numeric-cell type guessing in `.xlsx` (one sheet per table, all values exact text strings); no `full-span ≥ 80%` gate or `th/row` bounds (proven to reject real Korean 배근표/재료마감표/기둥일람표); no text-height CV / `--layout` / `--include-frames` bloat; no `CellValue::numeric_value` reads (always `CellValue::display()` + `parse_mtext`); no gitignored `fixtures/synth/bench_100k.dxf` dependency in CI tests.
-> **Done when:** All acceptance criteria in Section 5 hold: every one of the 29 tracked corpus drawings matches its exact expected table count (9 `acadsharp-mit` files = 2 native tables each with exact merges & decoded display strings; other 20 tracked files = 0); synthetic Korean schedule fixture `fixtures/local/demo-schedule-table.dxf` extracts both schedules cleanly; synthetic large-grid perf test in `CARGO_TARGET_TMPDIR` returns 0 tables promptly via `FlatBvh`; generated `.xlsx` reopens cleanly via `XlsxWorkbook::from_bytes`; `cad_tables` MCP stays strictly under 32k chars with summary + `table: i` row pagination; zero-table `tables_xlsx` fails cleanly with `"no tables were detected in this drawing"` (HTTP 400); all workspace, wasm32, JS, and local Aside QA gates pass.
+> **Done when:** All acceptance criteria in Section 5 hold: every one of the 25 tracked corpus drawings (explicit list, never referencing gitignored `fixtures/synth/*`) matches its exact expected table count (9 `acadsharp-mit` files = 2 native tables each with exact merges & decoded display strings; other 16 tracked files = 0); synthetic Korean schedule fixture `fixtures/local/demo-schedule-table.dxf` extracts both schedules cleanly; synthetic large-grid perf test in `CARGO_TARGET_TMPDIR` returns 0 tables promptly via `FlatBvh`; generated `.xlsx` reopens cleanly via `XlsxWorkbook::from_bytes`; `cad_tables` MCP stays bounded under 32k chars with summary + `table: i` row pagination (`limit`); zero-table `tables_xlsx` fails cleanly with `"no tables were detected in this drawing"` (HTTP 400); all workspace, wasm32, JS, and local Aside QA gates pass.
 > **Objections:** One section per worker report with `file:line` evidence.
 
 ---
@@ -18,7 +18,7 @@
    - **Native bbox fallback**: compute fallback `bbox: Aabb` on `NativeTable` at load time from `insertion_point`, `horizontal_direction`, `total_width()`, and `total_height()` (`acadrust table.rs:2296-2303`) so even a table without a `*T` block never emits non-finite `Aabb::EMPTY`.
    - **Native formatting & merges**: pass `CellValue::display()` through `parse_mtext(raw, true).to_plain_text()`; filter `canonical_merged_ranges()` to valid non-single, non-overlapping `TableMerge`s (`bitefoundry-xlsx` rejects overlapping merges with `invalid merge`, `struct_edit.rs:878`).
    - **Tier 2 exact rules verified by scratchpad implementation**:
-     - Title-block exclusion MUST check **"owning `instance_path` is non-empty AND ANY insert block matches"** (checking ALL on an empty path is vacuously true and rejects every top-level table!). Matching rule: lowercased alphanumeric-stripped full block name equals `"title"` or `"titleblock"`, OR contains `"도곽"` or `"표제란"` (so `TITLE_BLOCK`/`A1-TITLE` are excluded while `TABLE_TITLE`/`A1-창호일람표`/`SCHEDULE-A3` pass!).
+     - Title-block exclusion MUST check **"owning `instance_path` is non-empty AND ANY insert block matches"** (checking ALL on an empty path is vacuously true and rejects every top-level table!). Matching rule: lowercased alphanumeric-stripped full block name equals `"title"` or `"titleblock"`, OR contains `"도곽"` or `"표제란"` (so `TITLE_BLOCK`/`표제란`/`A1도곽` are excluded while `A1-TITLE`/`TABLE_TITLE`/`A1-창호일람표`/`SCHEDULE-A3` pass!).
      - DSU segment connectivity MUST test **exact segment-to-segment distance `<= tol`** (expanding both segment AABBs by `tol` bridges `2·tol` gaps and glues window elevations to cell borders!).
      - Outer perimeter (`>= 0.85` on all 4 sides) measured on **clustered outermost grid levels** (`xl[0]`, `xl[last]`, `yl[0]`, `yl[last]`).
      - **Solid-rectangle missing-wall union** replaces `full-span`: union adjacent atomic cells across walls with coverage `< 0.60`, then require every resulting group to be a solid filled rectangle with zero internal walls (`>= 0.60`), plus `merged_cells >= 4`, `filled >= 2`, `fill >= 0.15`.
@@ -120,7 +120,7 @@
    - Sort final tables by `(layout order, bbox.max_y desc, bbox.min_x asc)`.
 
 ### 1.3 Excel Writer (`tables_xlsx_bytes` / `write_tables_xlsx`)
-- When `report.tables.is_empty()`: return `Err(anyhow!("no tables were detected in this drawing"))` (HTTP/WASM translates to `ExportError::BadRequest`, HTTP 400, matching `attrs_xlsx` & `sheets_xlsx` at `src/workspace.rs:495-499`!).
+- When `report.tables.is_empty()`: return `Err(anyhow!("no tables were detected in this drawing"))` (HTTP/WASM translates to `ExportError::BadRequest`, HTTP 400, matching `sheets_pdf` at `src/workspace.rs:495-499`!).
 - One sheet per extracted table (no index sheet).
 - Sheet name: pass `t.title()` (falling back to `format!("Table_{}", i + 1)`) into shared `pub(crate)` `attrs::sheet_name` updated to scrub ASCII control chars (`\n`, `\r`, `\t`, `< 0x20`) in addition to `: \ / ? * [ ]` and outer `'` within 31 chars.
 - 3-phase `bitefoundry-xlsx` write:
@@ -134,7 +134,7 @@
 - **MCP (`src/mcp.rs`)**:
   - `McpToolDef::read_only("cad_tables", ...)` taking `{ file, input_unit?, table?, limit?, offset? }` (and emits `call.saw` for live agent watch!):
     - **Without `table`**: pages table summaries `[{ index, layout, source, handle?, bbox, rows, cols, title }]` with `total_tables`, `offset`, `has_more` (stays tiny under 32k chars).
-    - **With `table: <index>`**: pages rows of that table returning `{ index, layout, source, handle?, bbox, rows, cols, offset, has_more, merges: [[top, left, bottom, right]], grid: [[string]] }` (rectangular slice of rows, `""` for empty/covered cells, guaranteed under 32k chars!).
+    - **With `table: <index>`**: pages rows of that table returning `{ index, layout, source, handle?, bbox, rows, cols, offset, has_more, merges: [[top, left, bottom, right]], grid: [[string]] }` (rectangular slice of rows, `""` for empty/covered cells; `merges` uses table-global 0-based row/col indices; narrowable via `limit` to stay well under 32k chars).
   - Add `"tables_xlsx"` to `cad_export` (fails with `"no tables were detected in this drawing"` if 0 tables).
   - Update tool count assertions in `tests/m5_mcp.rs:21-32,163` (`READ_TOOLS` 10 → 11, inserting `"cad_tables"` after `"cad_sheets"`), `tests/v09_agent_watch.rs:167` (`names.len()` 11 → 12), `src/main.rs:248`, `README.md:12-13,52`, `AGENTS.md:26`.
 - **HTTP / WASM (`src/workspace.rs`, `crates/cad-wasm`)**:
@@ -180,21 +180,23 @@
 - **Standalone numbered rectangular grids (e.g. numbered 2×6 parking stalls)**: may match as a geometric grid table.
 - **Rotated geometric fake schedules**: Tier 1 native `ACAD_TABLE` handles rotated tables; Tier 2 handles axis-aligned schedules only in v1.
 - **Numeric type coercion in Excel**: every cell is exported as exact text (`"60"`, `"35.00%"`, `"D13@200"`, `"01"`) so formatting and leading zeros stay intact.
+- **Empty thin outer bands (`<= 1.5 * local_h`)**: the double-border strip cleanup trims empty outermost rows/columns narrower than `1.5 * local_h` (zero text loss, fewer trailing blank bands).
+- **Oversized native tables (`> 20,000` cells)**: skipped by both Tier 1 and Tier 2 to prevent degenerate memory/XLSX blow-ups.
 - **HTML table preview in Web sidebar & `/api/tables` endpoint**: omitted; users jump to tables on the canvas and export `.xlsx`.
 
 ---
 
 ## 5. Acceptance Criteria & Verification
 
-1. **Full 29-Tracked-Corpus Gate (`tests/v10_tables.rs`)**:
-   - Loops over **all 29 tracked fixtures** in `fixtures/`: asserts all 9 `acadsharp-mit` drawings yield exact 2 native tables (`*T9` 7×3 merges `[(0,0,0,2), (4,0,5,2)]`; `*T16` 4×5 merge `[(0,0,0,4)]`, decoded display values `"60"`, `"35.00%"`, `"$100.00"`, `"CELL FORMAT 1"` with MTEXT stripped), and all remaining 20 tracked drawings (`Ground.dwg`, `Level_2.dwg`, `sample-bridge-pier.dxf`, `demo-multi-sheet.dxf`, `demo-office-rev1/2.dxf`, `demo-sheets/*`, `ezdxf-mit/*`) yield **0 tables**.
-   - Verifies narrow title-block name matching unit test: `TITLE_BLOCK`, `A1-TITLE`, `표제란`, `A1도곽` excluded; `TABLE_TITLE`, `A1-창호일람표`, `SCHEDULE-A3`, `DOOR_SCHEDULE_SHEET` accepted.
+1. **Full 25-Tracked-Corpus Gate (`tests/v10_tables.rs`)**:
+   - Uses an **explicit fixture list** (never a blind directory scan, and never references gitignored `fixtures/synth/*`) covering **all 25 tracked fixtures** in `fixtures/`: asserts all 9 `acadsharp-mit` drawings yield exact 2 native tables (`*T9` 7×3 merges `[(0,0,0,2), (4,0,5,2)]`; `*T16` 4×5 merge `[(0,0,0,4)]`, decoded display values `"60"`, `"35.00%"`, `"$100.00"`, `"CELL FORMAT 1"` with MTEXT stripped), and all remaining 16 tracked drawings (`Ground.dwg`, `Level_2.dwg`, `sample-bridge-pier.dxf`, `demo-multi-sheet.dxf`, `demo-office-rev1/2.dxf`, `demo-sheets/*`, `ezdxf-mit/*`) yield **0 tables**.
+   - Verifies narrow title-block name matching unit test: `TITLE_BLOCK`, `TITLE`, `표제란`, `A1도곽` excluded; `A1-TITLE`, `TABLE_TITLE`, `A1-창호일람표`, `SCHEDULE-A3`, `DOOR_SCHEDULE_SHEET` accepted.
    - Existing `tests/m1_loader_corpus.rs` `*T` insert assertions and takeoff totals remain unchanged.
 2. **Korean Fake Schedule Fixture (`fixtures/local/demo-schedule-table.dxf` + `tests/v10_tables.rs`)**:
    - Contains: (a) Korean 배근표 with double outer border (row/col lines extending to outer border), merged title row, merged left category column (`구분` spanning 3 rows), 10-line remarks cell, 1.5mm overshoot line, and an off-layer line; (b) 창호일람표 with a 2×2 window elevation drawn inside one cell (separated from grid walls by > `tol`).
    - Asserts exact 2 extracted tables, exact rows/cols/merges/Korean text, 0 nested-elevation duplicates, and 0 off-layer corruption.
 3. **Large-Grid Performance & Fresh-CI Safety (`tests/v10_tables.rs`)**:
-   - Generates a synthetic 10,000+ segment floorplan grid inside `CARGO_TARGET_TMPDIR` (zero dependency on gitignored `fixtures/synth/*`!) and asserts 0 tables returned cleanly via `FlatBvh`.
+   - Generates a synthetic 10,000+ segment floorplan grid with a handful of room labels (and cells `<= 20_000` so BVH, clustering, and fill gates all execute rather than early-exiting on `< 2` texts) inside `CARGO_TARGET_TMPDIR` (zero dependency on gitignored `fixtures/synth/*`!) and asserts 0 tables returned cleanly.
 4. **Excel Round-Trip (`tests/v10_tables.rs`)**:
    - `tables_xlsx_bytes` reopens via `bitefoundry_xlsx::XlsxWorkbook::from_bytes`, verifying sheet count, sanitized sheet names (≤ 31 chars, no `\n`/control chars), `view_meta().sheets[..].merges`, and exact cell text; 0-table report returns expected error.
 5. **CLI / MCP / WASM / Web**:
