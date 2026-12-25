@@ -1,0 +1,562 @@
+// The 3D viewport of the page: WebGL2 with no library. It draws the model of stl.js, whose positions
+// are relative to model.origin, with Z up, and keeps what the user set in the tab it is given.
+
+const FOV = Math.PI / 4;
+const RAD = Math.PI / 180;
+/** Where the eye stands for each view: azimuth and elevation in degrees. */
+const PRESETS = { iso: [-45, 35.264], top: [-90, 90], front: [-90, 0], right: [0, 0] };
+const CREASE_COS = Math.cos(28 * RAD);
+const SNAP_PX = 10;
+const CLICK_PX = 4;
+const FALLBACK_COLOR = [0.72, 0.74, 0.78];
+const SVG = "http://www.w3.org/2000/svg";
+
+const SURFACE_VS = `#version 300 es
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uProjection;
+uniform mat4 uView;
+out vec3 vNormal;
+out vec3 vEye;
+void main() {
+  vec4 eye = uView * vec4(aPosition, 1.0);
+  vNormal = mat3(uView) * aNormal;
+  vEye = eye.xyz;
+  gl_Position = uProjection * eye;
+}`;
+// Matte, lit from the eye's side: a sky and ground hemisphere, a key light and a fill light. Both sides
+// of a triangle are lit alike, so a mesh wound inside out looks the same.
+const SURFACE_FS = `#version 300 es
+precision highp float;
+in vec3 vNormal;
+in vec3 vEye;
+uniform vec3 uColor;
+uniform float uSelected;
+out vec4 outColor;
+void main() {
+  vec3 n = normalize(vNormal);
+  if (dot(n, vEye) > 0.0) n = -n;
+  float key = max(dot(n, normalize(vec3(0.35, 0.55, 0.75))), 0.0);
+  float fill = max(dot(n, normalize(vec3(-0.6, -0.1, 0.5))), 0.0);
+  vec3 lit = max(uColor, 0.14) * (mix(0.3, 0.48, 0.5 + 0.5 * n.y) + 0.52 * key + 0.16 * fill);
+  outColor = vec4(mix(lit, vec3(0.23, 0.51, 0.96), 0.3 * uSelected), 1.0);
+}`;
+const LINE_VS = `#version 300 es
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uProjection;
+uniform mat4 uView;
+void main() {
+  gl_Position = uProjection * uView * vec4(aPosition, 1.0);
+}`;
+const LINE_FS = `#version 300 es
+precision mediump float;
+uniform vec4 uColor;
+out vec4 outColor;
+void main() {
+  outColor = uColor;
+}`;
+
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (a) => a.map((v) => v / Math.hypot(...a));
+
+/**
+ * The outline of a part as line segments: the edges with one triangle, and the edges whose two
+ * triangles meet at more than 28 degrees.
+ */
+function creaseEdges({ positions: p, indices }) {
+  const ids = new Map();
+  const weld = Uint32Array.from({ length: p.length / 3 }, (_, v) => {
+    const key = p[v * 3] + "," + p[v * 3 + 1] + "," + p[v * 3 + 2];
+    if (!ids.has(key)) ids.set(key, ids.size);
+    return ids.get(key);
+  });
+  const at = (v) => [p[v * 3], p[v * 3 + 1], p[v * 3 + 2]];
+  const normal = (t) => {
+    const a = at(indices[t]);
+    return unit(cross(at(indices[t + 1]).map((v, k) => v - a[k]), at(indices[t + 2]).map((v, k) => v - a[k])));
+  };
+  const lines = [];
+  const add = (slot) => lines.push(...at(indices[slot]), ...at(indices[slot - (slot % 3) + ((slot % 3) + 1) % 3]));
+  const first = new Map(); // welded edge -> the first triangle corner on it, or -1 once it has its second
+  for (let t = 0; t < indices.length; t += 3) {
+    const n = normal(t);
+    for (let e = 0; e < 3; e++) {
+      const a = weld[indices[t + e]], b = weld[indices[t + (e + 1) % 3]];
+      if (a === b) continue;
+      const key = Math.min(a, b) * ids.size + Math.max(a, b);
+      const slot = first.get(key);
+      if (slot === undefined) first.set(key, t + e);
+      else if (slot >= 0) {
+        if (dot(n, normal(slot - (slot % 3))) < CREASE_COS) add(slot);
+        first.set(key, -1);
+      }
+    }
+  }
+  for (const slot of first.values()) if (slot >= 0) add(slot);
+  return new Float32Array(lines);
+}
+
+/**
+ * The viewport on `canvas`, with measurements drawn into the SVG `overlay` above it.
+ *
+ * A tab is a model of stl.js with an `id`. The viewport reads `part.visible` (false hides a part) and
+ * keeps `cam3d`, `tool`, `edges`, `selectedPartId`, `measurePts` and `measureFinished` in the tab.
+ *
+ * `onSelectPart(part | null)`, `onMeasureChange({ from, to, length, dx, dy, dz } | null)` and
+ * `onHoverInfo({ part, point } | null)` speak in file coordinates. `onContextError()` is called by
+ * `mount`, which then returns false, when the browser has no WebGL2.
+ */
+export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange, onHoverInfo, onContextError }) {
+  let gl = null;
+  let programs = null; // null while the context is lost
+  let tab = null;
+  let grid = true;
+  let frame = 0;
+  let hover = null; // { part, point } under the pointer, point in model coordinates
+  let hoverEvent = null; // the last pointer move not yet looked at
+  let drag = null;
+  let lastMiddle = -Infinity;
+  const gpu = new Map(); // tab id -> its vertex arrays
+  const pointers = new Map();
+
+  function compile() {
+    programs = {};
+    for (const [name, vs, fs] of [["surface", SURFACE_VS, SURFACE_FS], ["line", LINE_VS, LINE_FS]]) {
+      const id = gl.createProgram();
+      for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        gl.attachShader(id, shader);
+      }
+      gl.linkProgram(id);
+      const uniform = (key) => gl.getUniformLocation(id, key);
+      programs[name] = { id, projection: uniform("uProjection"), view: uniform("uView"), color: uniform("uColor"), selected: uniform("uSelected") };
+    }
+  }
+
+  /** A vertex array of 3-vectors, one attribute for each of `arrays`. */
+  function vertexArray(arrays, indices) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const buffers = arrays.map((data, location) => {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, 3, gl.FLOAT, false, 0, 0);
+      return buffer;
+    });
+    if (indices) {
+      buffers.push(gl.createBuffer());
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers.at(-1));
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    }
+    gl.bindVertexArray(null);
+    return { vao, buffers, count: indices ? indices.length : arrays[0].length / 3 };
+  }
+
+  const radius = () => Math.hypot(tab.bbox.max_x - tab.bbox.min_x, tab.bbox.max_y - tab.bbox.min_y, tab.bbox.max_z - tab.bbox.min_z) / 2 || 1;
+
+  /** The ground grid under the model, on round file coordinates a 1-2-5 step apart, and the axes of the file's origin. */
+  function ground() {
+    const r = radius();
+    const power = 10 ** Math.floor(Math.log10(r / 5));
+    const step = [1, 2, 5, 10].find((m) => m * power >= r / 5) * power;
+    const half = Math.ceil(r * 1.5 / step) * step;
+    const z = tab.bbox.min_z - tab.origin[2];
+    const minor = [];
+    const major = [];
+    for (const axis of [0, 1]) {
+      for (let k = Math.ceil((tab.origin[axis] - half) / step); k * step <= tab.origin[axis] + half; k++) {
+        const at = k * step - tab.origin[axis];
+        (k % 5 ? minor : major).push(...(axis ? [-half, at, z, half, at, z] : [at, -half, z, at, half, z]));
+      }
+    }
+    const zero = tab.origin.map((v) => -v);
+    const axes = [0, 1, 2].flatMap((axis) => [...zero, ...zero.map((v, k) => v + (k === axis ? half : 0))]);
+    return { lines: vertexArray([new Float32Array([...minor, ...major, ...axes])]), minor: minor.length / 3, major: major.length / 3 };
+  }
+
+  function resources() {
+    if (!gpu.has(tab.id)) {
+      gpu.set(tab.id, { parts: tab.parts.map((part) => ({ part, mesh: vertexArray([part.positions, part.normals], part.indices), edges: null })), ground: ground() });
+    }
+    return gpu.get(tab.id);
+  }
+
+  /** The eye, its axes in model coordinates, and the two matrices. */
+  function camera() {
+    const { target, distance, azimuth, elevation } = tab.cam3d;
+    const back = [Math.cos(elevation * RAD) * Math.cos(azimuth * RAD), Math.cos(elevation * RAD) * Math.sin(azimuth * RAD), Math.sin(elevation * RAD)];
+    const eye = target.map((v, k) => v + back[k] * distance);
+    // Straight down, Z cannot be "up": Y is, so the top view has no roll.
+    const right = unit(cross(Math.abs(elevation) === 90 ? [0, 1, 0] : [0, 0, 1], back));
+    const up = cross(back, right);
+    const aspect = canvas.clientWidth / canvas.clientHeight || 1;
+    // Near and far hold the sphere around the model, its grid and axes.
+    const reach = radius() * 4;
+    const away = Math.hypot(...eye);
+    const near = Math.max(away - reach, distance * 0.02);
+    const far = away + reach;
+    const f = 1 / Math.tan(FOV / 2);
+    return {
+      eye, right, up, back, aspect, f,
+      view: new Float32Array([right[0], up[0], back[0], 0, right[1], up[1], back[1], 0, right[2], up[2], back[2], 0, -dot(right, eye), -dot(up, eye), -dot(back, eye), 1]),
+      projection: new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]),
+    };
+  }
+
+  /** A model point in CSS pixels of the canvas, or null behind the eye. */
+  function project(point, cam) {
+    const d = point.map((v, k) => v - cam.eye[k]);
+    const depth = -dot(cam.back, d);
+    if (depth <= 0) return null;
+    return [(0.5 + 0.5 * cam.f / cam.aspect * dot(cam.right, d) / depth) * canvas.clientWidth, (0.5 - 0.5 * cam.f * dot(cam.up, d) / depth) * canvas.clientHeight];
+  }
+
+  /** The nearest triangle of a visible part under the pointer: both of its sides count. */
+  function pick(event, cam = camera()) {
+    const rect = canvas.getBoundingClientRect();
+    const x = ((event.clientX - rect.left) / rect.width * 2 - 1) * cam.aspect / cam.f;
+    const y = (1 - (event.clientY - rect.top) / rect.height * 2) / cam.f;
+    const [ox, oy, oz] = cam.eye;
+    const [dx, dy, dz] = [0, 1, 2].map((k) => cam.right[k] * x + cam.up[k] * y - cam.back[k]);
+    const pad = radius() * 1e-6;
+    let best = null;
+    for (const part of tab.parts) {
+      if (part.visible === false) continue;
+      // Skip the part when the ray misses its box.
+      let enter = 0;
+      let leave = Infinity;
+      [[ox, dx, "x"], [oy, dy, "y"], [oz, dz, "z"]].forEach(([o, d, axis], k) => {
+        const a = (part.bbox["min_" + axis] - tab.origin[k] - pad - o) / d;
+        const b = (part.bbox["max_" + axis] - tab.origin[k] + pad - o) / d;
+        enter = Math.max(enter, Math.min(a, b));
+        leave = Math.min(leave, Math.max(a, b));
+      });
+      if (!(enter <= leave)) continue;
+      const { positions: p, indices } = part;
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+        const e1x = p[b] - p[a], e1y = p[b + 1] - p[a + 1], e1z = p[b + 2] - p[a + 2];
+        const e2x = p[c] - p[a], e2y = p[c + 1] - p[a + 1], e2z = p[c + 2] - p[a + 2];
+        const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
+        const det = e1x * hx + e1y * hy + e1z * hz;
+        if (det === 0) continue;
+        const sx = ox - p[a], sy = oy - p[a + 1], sz = oz - p[a + 2];
+        const u = (sx * hx + sy * hy + sz * hz) / det;
+        if (u < 0 || u > 1) continue;
+        const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const v = (dx * qx + dy * qy + dz * qz) / det;
+        if (v < 0 || u + v > 1) continue;
+        const t = (e2x * qx + e2y * qy + e2z * qz) / det;
+        if (t > 0 && !(best?.t <= t)) best = { part, t, corners: [a, b, c], point: [ox + dx * t, oy + dy * t, oz + dz * t] };
+      }
+    }
+    return best;
+  }
+
+  /** The measured point of a hit: a corner of its triangle within 10 px of the pointer, else the point on the surface. */
+  function snap(hit, event, cam) {
+    const rect = canvas.getBoundingClientRect();
+    let point = hit.point;
+    let nearest = SNAP_PX;
+    for (const corner of hit.corners) {
+      const vertex = [...hit.part.positions.subarray(corner, corner + 3)];
+      const px = project(vertex, cam);
+      const away = px ? Math.hypot(px[0] - (event.clientX - rect.left), px[1] - (event.clientY - rect.top)) : Infinity;
+      if (away <= nearest) [point, nearest] = [vertex, away];
+    }
+    return point;
+  }
+
+  const inFile = (point) => point.map((v, k) => v + tab.origin[k]);
+
+  function measurement([a, b] = tab.measurePts) {
+    if (!b) return null;
+    const [dx, dy, dz] = a.map((v, k) => Math.abs(b[k] - v));
+    return { from: inFile(a), to: inFile(b), length: Math.hypot(dx, dy, dz), dx, dy, dz };
+  }
+
+  function drawOverlay(cam = camera()) {
+    const light = document.documentElement.dataset.theme === "light";
+    const node = (name, attributes, text = "") => {
+      const el = document.createElementNS(SVG, name);
+      for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
+      el.textContent = text;
+      return el;
+    };
+    // While measuring, the pointer leads the second point.
+    const measuring = tab.tool === "measure" && hover;
+    const points = measuring && tab.measurePts.length !== 2 ? [...tab.measurePts, hover.point] : tab.measurePts;
+    const px = points.map((point) => project(point, cam));
+    const shapes = [];
+    const m = measurement(points);
+    if (px[0] && px[1] && m.length) {
+      const number = (value) => String(Number(value.toFixed(3)));
+      const label = "L " + number(m.length) + " " + tab.unit + "   ΔX " + number(m.dx) + "   ΔY " + number(m.dy) + "   ΔZ " + number(m.dz);
+      shapes.push(
+        node("line", { class: "measure3d-line", x1: px[0][0], y1: px[0][1], x2: px[1][0], y2: px[1][1], stroke: "#facc15", "stroke-width": 1.5 }),
+        node("text", {
+          class: "measure3d-label", x: (px[0][0] + px[1][0]) / 2, y: (px[0][1] + px[1][1]) / 2 - 10, "text-anchor": "middle", "font-size": 12,
+          fill: light ? "#09090b" : "#fafafa", stroke: light ? "#fafafa" : "#09090b", "stroke-width": 3, "paint-order": "stroke",
+        }, label),
+      );
+    }
+    for (const at of measuring && tab.measurePts.length === 2 ? [...px, project(hover.point, cam)] : px) {
+      if (at) shapes.push(node("circle", { class: "measure3d-point", cx: at[0], cy: at[1], r: 4, fill: "#facc15", stroke: "#09090b", "stroke-width": 1.5 }));
+    }
+    overlay.replaceChildren(...shapes);
+  }
+
+  function draw() {
+    frame = 0;
+    if (!tab || !programs || !canvas.clientWidth || !canvas.clientHeight) return;
+    const light = document.documentElement.dataset.theme === "light";
+    const cam = camera();
+    const scene = resources();
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(...(light ? [0.98, 0.98, 0.98] : [0.035, 0.035, 0.043]), 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    const shown = scene.parts.filter(({ part }) => part.visible !== false);
+
+    // Surfaces sit a little behind their own edges, so the lines drawn after them are not half hidden.
+    const { surface, line } = programs;
+    gl.useProgram(surface.id);
+    gl.uniformMatrix4fv(surface.projection, false, cam.projection);
+    gl.uniformMatrix4fv(surface.view, false, cam.view);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.0, 1.0);
+    for (const { part, mesh } of shown) {
+      gl.uniform3fv(surface.color, part.color ?? FALLBACK_COLOR);
+      gl.uniform1f(surface.selected, part.id === tab.selectedPartId ? 1 : 0);
+      gl.bindVertexArray(mesh.vao);
+      gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
+    }
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+
+    gl.useProgram(line.id);
+    gl.uniformMatrix4fv(line.projection, false, cam.projection);
+    gl.uniformMatrix4fv(line.view, false, cam.view);
+    if (tab.edges) {
+      gl.uniform4f(line.color, 0.05, 0.05, 0.07, 1);
+      for (const item of shown) {
+        item.edges ??= vertexArray([creaseEdges(item.part)]);
+        gl.bindVertexArray(item.edges.vao);
+        gl.drawArrays(gl.LINES, 0, item.edges.count);
+      }
+    }
+    if (grid) {
+      const ink = light ? 0 : 1;
+      const { lines, minor, major } = scene.ground;
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.bindVertexArray(lines.vao);
+      gl.uniform4f(line.color, ink, ink, ink, 0.1);
+      gl.drawArrays(gl.LINES, 0, minor);
+      gl.uniform4f(line.color, ink, ink, ink, 0.24);
+      gl.drawArrays(gl.LINES, minor, major);
+      [[0.9, 0.3, 0.3], [0.3, 0.75, 0.35], [0.3, 0.5, 0.95]].forEach((rgb, axis) => {
+        gl.uniform4f(line.color, ...rgb, 0.75);
+        gl.drawArrays(gl.LINES, minor + major + axis * 2, 2);
+      });
+      gl.disable(gl.BLEND);
+    }
+    gl.bindVertexArray(null);
+    drawOverlay(cam);
+  }
+
+  function redraw() {
+    frame ||= requestAnimationFrame(draw);
+  }
+
+  function resize() {
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(canvas.clientWidth * ratio);
+    canvas.height = Math.round(canvas.clientHeight * ratio);
+    redraw();
+  }
+
+  function fit() {
+    const aspect = canvas.clientWidth / canvas.clientHeight || 1;
+    const half = Math.atan(Math.tan(FOV / 2) * Math.min(aspect, 1));
+    Object.assign(tab.cam3d, { target: [0, 0, 0], distance: radius() / Math.sin(half) * 1.05 });
+    redraw();
+  }
+
+  function zoom(factor) {
+    tab.cam3d.distance = Math.min(Math.max(tab.cam3d.distance * factor, radius() * 1e-4), radius() * 100);
+  }
+
+  function setViewPreset(name) {
+    [tab.cam3d.azimuth, tab.cam3d.elevation] = PRESETS[name];
+    fit();
+  }
+
+  function setTool(tool) {
+    tab.tool = tool;
+    canvas.style.cursor = tool === "measure" ? "crosshair" : "";
+    redraw();
+  }
+
+  function clearMeasure() {
+    tab.measurePts = [];
+    tab.measureFinished = false;
+    onMeasureChange?.(null);
+    redraw();
+  }
+
+  /** Show a tab. False, after onContextError, when the browser has no WebGL2. */
+  function mount(next) {
+    gl ??= canvas.getContext("webgl2");
+    if (!gl) {
+      onContextError?.();
+      return false;
+    }
+    if (!programs && !gl.isContextLost()) compile();
+    unmount();
+    tab = next;
+    tab.tool ??= "orbit";
+    tab.measurePts ??= [];
+    canvas.style.cursor = tab.tool === "measure" ? "crosshair" : "";
+    resize();
+    if (!tab.cam3d) {
+      tab.cam3d = {};
+      setViewPreset("iso");
+    }
+    onMeasureChange?.(measurement());
+    return true;
+  }
+
+  function unmount() {
+    tab = hover = hoverEvent = drag = null;
+    pointers.clear();
+    overlay.replaceChildren();
+  }
+
+  /** Free what a tab holds on the GPU. */
+  function disposeTab(id) {
+    if (tab?.id === id) unmount();
+    const scene = gpu.get(id);
+    gpu.delete(id);
+    if (!scene || !programs) return;
+    for (const { vao, buffers } of [scene.ground.lines, ...scene.parts.flatMap(({ mesh, edges }) => (edges ? [mesh, edges] : [mesh]))]) {
+      gl.deleteVertexArray(vao);
+      buffers.forEach((buffer) => gl.deleteBuffer(buffer));
+    }
+  }
+
+  /** Not dragging: say what is under the pointer and, while measuring, show where a click would land. */
+  function lookUnderPointer() {
+    const event = hoverEvent;
+    hoverEvent = null;
+    if (!tab || !event) return;
+    const cam = camera();
+    const hit = pick(event, cam);
+    hover = hit && { part: hit.part, point: tab.tool === "measure" ? snap(hit, event, cam) : hit.point };
+    onHoverInfo?.(hover && { part: hover.part, point: inFile(hover.point) });
+    if (tab.tool === "measure") drawOverlay(cam);
+  }
+
+  function click(event) {
+    const cam = camera();
+    const hit = pick(event, cam);
+    if (tab.tool === "measure") {
+      if (!hit) return;
+      tab.measurePts = tab.measurePts.length === 1 ? [tab.measurePts[0], snap(hit, event, cam)] : [snap(hit, event, cam)];
+      tab.measureFinished = tab.measurePts.length === 2;
+      onMeasureChange?.(measurement());
+    } else {
+      tab.selectedPartId = hit?.part.id ?? null;
+      onSelectPart?.(hit?.part ?? null);
+    }
+    redraw();
+  }
+
+  canvas.style.touchAction = "none";
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+  canvas.addEventListener("pointerdown", (event) => {
+    if (!tab) return;
+    event.preventDefault();
+    canvas.setPointerCapture(event.pointerId);
+    pointers.set(event.pointerId, [event.clientX, event.clientY]);
+    if (event.button === 1) {
+      if (event.timeStamp - lastMiddle < 400) fit();
+      lastMiddle = event.timeStamp;
+    }
+    drag = { pan: event.button !== 0 || event.shiftKey, click: event.button === 0, travel: 0 };
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (!tab) return;
+    const last = pointers.get(event.pointerId);
+    if (!last) {
+      if (!hoverEvent) requestAnimationFrame(lookUnderPointer);
+      hoverEvent = event;
+      return;
+    }
+    const cam = tab.cam3d;
+    const [dx, dy] = [event.clientX - last[0], event.clientY - last[1]];
+    const perPixel = 2 * cam.distance * Math.tan(FOV / 2) / canvas.clientHeight;
+    const pan = (x, y) => {
+      const { right, up } = camera();
+      cam.target = cam.target.map((v, k) => v - right[k] * x * perPixel + up[k] * y * perPixel);
+    };
+    if (pointers.size === 2) {
+      // Two fingers: their spread zooms and their middle pans.
+      const [other] = [...pointers].filter(([id]) => id !== event.pointerId).map(([, at]) => at);
+      zoom(Math.hypot(last[0] - other[0], last[1] - other[1]) / Math.hypot(event.clientX - other[0], event.clientY - other[1]) || 1);
+      pan(dx / 2, dy / 2);
+    } else if (drag.pan) pan(dx, dy);
+    else {
+      cam.azimuth -= dx * 0.4;
+      cam.elevation = Math.min(Math.max(cam.elevation + dy * 0.4, -89), 89);
+    }
+    drag.travel += Math.hypot(dx, dy);
+    pointers.set(event.pointerId, [event.clientX, event.clientY]);
+    redraw();
+  });
+  for (const type of ["pointerup", "pointercancel"]) {
+    canvas.addEventListener(type, (event) => {
+      if (!pointers.delete(event.pointerId) || !tab) return;
+      if (type === "pointerup" && drag.click && drag.travel < CLICK_PX && !pointers.size) click(event);
+    });
+  }
+  canvas.addEventListener("wheel", (event) => {
+    if (!tab) return;
+    event.preventDefault();
+    zoom(Math.exp(event.deltaY * 0.0015));
+    redraw();
+  }, { passive: false });
+  canvas.addEventListener("pointerleave", () => {
+    if (!tab || !hover) return;
+    hover = null;
+    onHoverInfo?.(null);
+    drawOverlay();
+  });
+  // A lost context takes the programs and buffers with it; they are made again when it returns.
+  canvas.addEventListener("webglcontextlost", (event) => {
+    event.preventDefault();
+    programs = null;
+    gpu.clear();
+  });
+  canvas.addEventListener("webglcontextrestored", () => {
+    compile();
+    redraw();
+  });
+
+  return {
+    mount, unmount, disposeTab, resize, redraw, fit, setViewPreset, setTool, clearMeasure,
+    setTheme: redraw,
+    setGrid(on) {
+      grid = on;
+      redraw();
+    },
+    setEdges(on) {
+      tab.edges = on;
+      redraw();
+    },
+  };
+}
