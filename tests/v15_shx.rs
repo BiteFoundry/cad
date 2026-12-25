@@ -585,10 +585,12 @@ fn bigfont_primitives_are_fitted_into_their_cell() {
     );
 
     // Any other Big Font gives a primitive a height only: here half of the font's 16.
+    // Neither the glyph nor the primitive needs an initial `1` because SHX starts with pen down.
+    let plain_primitive = (0x8140, glyph(&[0x80]));
     let plain = [
         (0, info(&[16, 2, 0, 0])),
-        primitive,
-        (GA, glyph(&[7, 0, 0x81, 0x40, 2, 4, 8, 1, 0x14])),
+        plain_primitive,
+        (GA, glyph(&[7, 0, 0x81, 0x40, 2, 4, 8, 0x14])),
     ];
     let font = ShxFont::parse(&bigfont_file(true, &KOREAN, &plain)).expect("a Big Font");
     let ga = layout_text_with_fonts("가", 16.0, 1.0, None, Some(&font), "ANSI_949");

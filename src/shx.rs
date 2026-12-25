@@ -157,8 +157,8 @@ impl ShxFont {
             x: 0.0,
             y: 0.0,
             scale: 1.0,
-            // A shape starts with the pen down, a Big Font glyph with it up.
-            down: self.kind != Kind::Bigfont,
+            // Every SHX shape and Big Font glyph starts with the pen down.
+            down: true,
             origin: (x, 0.0),
             unit,
         };
@@ -302,7 +302,7 @@ impl ShxFont {
             x: 0.0,
             y: 0.0,
             scale: 1.0,
-            down: false,
+            down: true,
             origin: (
                 origin.0 + (caller.x + x * scale) * unit.0,
                 origin.1 + (caller.y + y * scale) * unit.1,
