@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,10 +30,13 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 use crate::markup::resolve_photo_path;
 use serde::Deserialize;
 
+use crate::diff::DiffReport;
 use crate::markup::{Defect, DefectGeometry, DefectKind, MarkupFile};
 use crate::model::Drawing;
-use crate::render::{OverlayMarker, PngOptions, RenderTheme, render_drawing_png};
+use crate::pdf::file_name;
+use crate::render::{OverlayMarker, PngOptions, RenderTheme, render_diff_png, render_drawing_png};
 use crate::spatial::{Aabb, Point};
+use crate::takeoff::{LayerDeltaRow, TakeoffDiff};
 
 const EMU_PER_MM: f64 = 36_000.0;
 const EMU_PER_PT: f32 = 12_700.0;
@@ -516,6 +518,199 @@ fn docx_edits(data: &ReportData) -> Vec<DocEdit> {
         }
     }
     docx.edits
+}
+
+/// Write a bilingual A4 Design Revision Summary `.docx`: what changed between two revisions,
+/// where, and by how much. Quantities are printed in the unit of `delta`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_diff_docx(
+    report: &DiffReport,
+    delta: &TakeoffDiff,
+    opts: &ReportOptions,
+    dst: &Path,
+) -> Result<()> {
+    let edits = diff_docx_edits(report, delta, opts)?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create directory {}", parent.display()))?;
+    }
+    DocxDocument::create_blank()?
+        .apply_edits_save(dst, &edits, &edit_options(opts))
+        .with_context(|| format!("cannot save {}", dst.display()))?;
+    Ok(())
+}
+
+/// [`write_diff_docx`] as the bytes of the document.
+pub fn diff_docx_bytes(
+    report: &DiffReport,
+    delta: &TakeoffDiff,
+    opts: &ReportOptions,
+) -> Result<Vec<u8>> {
+    let edits = diff_docx_edits(report, delta, opts)?;
+    let (bytes, _) =
+        DocxDocument::create_blank()?.apply_edits_bytes(&edits, &edit_options(opts))?;
+    Ok(bytes)
+}
+
+fn diff_docx_edits(
+    report: &DiffReport,
+    delta: &TakeoffDiff,
+    opts: &ReportOptions,
+) -> Result<Vec<DocEdit>> {
+    let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
+    let cells = |cells: &[&str]| cells.iter().map(|cell| clean(cell)).collect::<Vec<_>>();
+    let quantity = |v: f64| format!("{v:.3}");
+    let signed = |v: f64, decimals: usize| {
+        if v == 0.0 {
+            "0".to_string()
+        } else {
+            format!("{v:+.decimals$}")
+        }
+    };
+    let unit = report.unit.short_name();
+    let out_unit = delta.out_unit.short_name();
+    let (added, removed) = (t("Added", "추가"), t("Removed", "삭제"));
+    let (modified, relayered) = (t("Modified", "수정"), t("Layer changed", "레이어 변경"));
+    let (layer, old, new) = (t("Layer", "레이어"), t("Old", "이전"), t("New", "변경"));
+    let areas = t("Change Areas", "변경 영역");
+    let texts = t("Text & Dimension Changes", "문자·치수 변경");
+
+    let default_title = t("Design Revision Summary", "설계 변경 요약서");
+    let mut docx = DocxBuilder::new(&clean(opts.title.as_deref().unwrap_or(default_title)));
+    let file = |path: &str| file_name(Path::new(path));
+    let drawings = format!("{} → {}", file(&report.old_file), file(&report.new_file));
+    let tolerance = format!("{} {unit}", report.tol);
+    let stamp = opts.timestamp_utc.as_deref().map(minute_stamp);
+    let metadata = [
+        (t("Drawings", "도면"), Some(drawings)),
+        (t("Unit", "단위"), Some(unit.to_string())),
+        (t("Tolerance", "허용오차"), Some(tolerance)),
+        (t("Generated", "작성"), stamp),
+    ];
+    for (label, value) in metadata {
+        if let Some(value) = value {
+            docx.paragraph(&clean(&format!("{label}: {value}")), None);
+        }
+    }
+
+    docx.paragraph(t("Summary", "변경 요약"), Some(2));
+    let n = &report.summary;
+    let counts = [
+        (added, n.added),
+        (removed, n.removed),
+        (modified, n.modified),
+        (relayered, n.layer_changed),
+        (t("Unchanged", "변경 없음"), n.unchanged),
+        (areas, report.clusters.len()),
+        (texts, report.text_changes.len()),
+    ];
+    let deltas = [
+        (
+            t("Block count delta", "블록 개수 증감").to_string(),
+            signed(delta.delta_block_instances as f64, 0),
+        ),
+        (
+            format!("{} ({out_unit})", t("Length delta", "길이 증감")),
+            signed(delta.delta_length, 3),
+        ),
+        (
+            format!("{} ({out_unit}²)", t("Area delta", "면적 증감")),
+            signed(delta.delta_area, 3),
+        ),
+    ];
+    let counts = counts.map(|(label, n)| vec![label.to_string(), n.to_string()]);
+    let deltas = deltas.map(|(label, delta)| vec![label, delta]);
+    let header = [t("Item", "항목"), t("Value", "값")];
+    docx.table(&header, vec![5102, 5102], counts.into_iter().chain(deltas));
+
+    let png = PngOptions {
+        width: OVERVIEW_PX.0,
+        height: OVERVIEW_PX.1,
+        ..PngOptions::default()
+    };
+    let overview = Picture::new(render_diff_png(report, &png)?)?;
+    let at = docx.paragraph("", None);
+    let alt = t("Revision Overview", "변경 개요도");
+    docx.image(at, &overview, OVERVIEW_MM, alt);
+
+    docx.paragraph(areas, Some(2));
+    let extent = format!("{} ({unit})", t("Extent", "범위"));
+    let items = t("Items", "객체 수");
+    let header = [
+        t("No.", "번호"),
+        items,
+        added,
+        removed,
+        modified,
+        relayered,
+        &extent,
+    ];
+    let rows = report.clusters.iter().map(|c| {
+        let counts = [
+            c.id,
+            c.item_count,
+            c.added,
+            c.removed,
+            c.modified,
+            c.layer_changed,
+        ];
+        let mut row: Vec<String> = counts.iter().map(usize::to_string).collect();
+        row.push(format!(
+            "({:.2}, {:.2}) – ({:.2}, {:.2})",
+            c.min_x, c.min_y, c.max_x, c.max_y
+        ));
+        row
+    });
+    docx.table(&header, vec![800, 1000, 1000, 1000, 1000, 1400, 4004], rows);
+
+    docx.paragraph(texts, Some(2));
+    let header = [t("Area", "영역"), t("Kind", "종류"), layer, old, new];
+    let rows = report.text_changes.iter().map(|c| {
+        let area = c.cluster_id.map(|id| id.to_string()).unwrap_or_default();
+        let old = c.old_text.as_deref().unwrap_or_default();
+        let new = c.new_text.as_deref().unwrap_or_default();
+        cells(&[&area, &c.kind, &c.layer, old, new])
+    });
+    docx.table(&header, vec![900, 1000, 2100, 3102, 3102], rows);
+
+    docx.paragraph(t("Block Quantity Changes", "블록 수량 증감"), Some(2));
+    let header = [t("Block", "블록"), layer, old, new, t("Delta", "증감")];
+    let rows = delta.blocks.iter().filter(|b| b.delta != 0).map(|b| {
+        let (old, new) = (b.old_count.to_string(), b.new_count.to_string());
+        let delta = signed(b.delta as f64, 0);
+        cells(&[&b.block_name, &b.layer, &old, &new, &delta])
+    });
+    docx.table(&header, vec![3402, 3402, 1100, 1100, 1200], rows);
+
+    let heading = t("Layer Quantity Changes", "레이어 물량 증감");
+    docx.paragraph(&format!("{heading} ({out_unit}, {out_unit}²)"), Some(2));
+    let header = [
+        layer,
+        t("Old length", "이전 길이"),
+        t("New length", "변경 길이"),
+        t("Length delta", "길이 증감"),
+        t("Old area", "이전 면적"),
+        t("New area", "변경 면적"),
+        t("Area delta", "면적 증감"),
+    ];
+    let changed = |l: &&LayerDeltaRow| l.delta_length != 0.0 || l.delta_area != 0.0;
+    let rows = delta.layers.iter().filter(changed).map(|l| {
+        vec![
+            clean(&l.layer),
+            quantity(l.old_length),
+            quantity(l.new_length),
+            signed(l.delta_length, 3),
+            quantity(l.old_area),
+            quantity(l.new_area),
+            signed(l.delta_area, 3),
+        ]
+    });
+    docx.table(
+        &header,
+        vec![2404, 1300, 1300, 1300, 1300, 1300, 1300],
+        rows,
+    );
+    Ok(docx.edits)
 }
 
 /// One batch of edits that only ever appends to the body, so every path is known up front.

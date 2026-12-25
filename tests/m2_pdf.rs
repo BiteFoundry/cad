@@ -471,8 +471,8 @@ fn diff_draws_every_status_in_z_order_with_korean_text() {
         [unchanged, layer_changed, old, modified, removed, added]
     );
     assert_eq!(count_op(&tokens, "f*"), 1);
-    // The center-line entity and the callout box.
-    assert_eq!(count_op(&tokens, "d"), 2);
+    // The center-line entity alone: a revision cloud is a solid line.
+    assert_eq!(count_op(&tokens, "d"), 1);
 }
 
 #[test]
@@ -484,32 +484,51 @@ fn diff_callouts_stay_inside_outer_sheet_border() {
     let tokens = page_tokens(&pdf);
     let (page_w, page_h) = PageFit::default().size_pt(2.0);
     let margin = 10.0 * (72.0 / 25.4);
-    let mut dashed = false;
-    let mut checked = 0usize;
-    for i in 0..tokens.len() {
-        if tokens[i] == "d" && i >= 2 {
-            dashed = tokens[i - 2] != "[]";
-        }
-        if dashed && (tokens[i] == "m" || tokens[i] == "l") && i >= 2 {
-            let x: f64 = tokens[i - 2].parse().unwrap();
-            let y: f64 = tokens[i - 1].parse().unwrap();
-            assert!(
-                x >= margin - 0.5 && x <= (f64::from(page_w) - margin) + 0.5,
-                "callout x={x} escaped outer border [{margin}, {}]",
-                f64::from(page_w) - margin
-            );
-            assert!(
-                y >= margin - 0.5 && y <= (f64::from(page_h) - margin) + 0.5,
-                "callout y={y} escaped outer border [{margin}, {}]",
-                f64::from(page_h) - margin
-            );
-            checked += 1;
+    let (max_x, max_y) = (f64::from(page_w) - margin, f64::from(page_h) - margin);
+    let number = |i: usize| tokens[i].parse::<f64>().unwrap();
+
+    // Every other curve is flattened, so a path of Bezier curves is a revision cloud: its start,
+    // and the two control points and the end of each scallop.
+    let mut clouds: Vec<(Point, Vec<[Point; 3]>)> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let point = |back: usize| Point::new(number(i - back), number(i - back + 1));
+        match token.as_str() {
+            "m" => clouds.push((point(2), Vec::new())),
+            "c" => {
+                let scallops = &mut clouds.last_mut().unwrap().1;
+                scallops.push([point(6), point(4), point(2)]);
+            }
+            _ => {}
         }
     }
-    assert!(
-        checked >= 8,
-        "expected dashed callout rectangles, got {checked} points"
-    );
+    clouds.retain(|(_, scallops)| !scallops.is_empty());
+    assert!(!report.clusters.is_empty());
+    assert_eq!(clouds.len(), report.clusters.len().min(20));
+
+    for (start, scallops) in &clouds {
+        // One scallop or more on each of the four edges.
+        assert!(scallops.len() >= 4, "{scallops:?}");
+        let ends = Aabb::from_points(scallops.iter().map(|s| s[2])).unwrap();
+        let mut from = *start;
+        for &[c1, c2, end] in scallops {
+            for p in [c1, c2, end] {
+                assert!(
+                    p.x > margin && p.x < max_x && p.y > margin && p.y < max_y,
+                    "cloud point {p:?} escaped outer border [{margin}, {max_x}] x [{margin}, {max_y}]"
+                );
+            }
+            // A scallop spans 8 pt at most, and bulges out of the box its ends lie on.
+            assert!(from.dist(end) <= 8.0 + 1e-3, "{from:?} {end:?}");
+            for c in [c1, c2] {
+                let is_outside =
+                    c.x < ends.min_x || c.x > ends.max_x || c.y < ends.min_y || c.y > ends.max_y;
+                assert!(is_outside, "control point {c:?} inside {ends:?}");
+            }
+            from = end;
+        }
+        // The cloud closes on its start.
+        assert!(from.dist(*start) < 1e-2, "{from:?} {start:?}");
+    }
 }
 
 #[test]

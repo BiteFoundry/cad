@@ -473,7 +473,7 @@ const fn with_alpha(c: Rgba, a: u8) -> Rgba {
     Rgba { a, ..c }
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
         .to_string_lossy()
@@ -948,7 +948,8 @@ fn flatten_curve(kind: &EntityKind, xform: Affine2d) -> Option<(Vec<Point>, bool
     })
 }
 
-/// Dashed highlight box with a small tag around one change cluster, clamped inside `bounds`.
+/// CAD revision cloud with a small tag around one change cluster. The scallops bulge outward
+/// of the cluster and stay inside `bounds`.
 fn draw_callout(
     s: &mut Surface,
     text: &mut TextEngine,
@@ -957,23 +958,59 @@ fn draw_callout(
     bounds: Aabb,
     k: f64,
 ) {
+    // The longest chord of a scallop, which bulges a quarter of its chord.
+    let chord = 8.0 * k;
+    let bulge = chord / 4.0;
     let raw = Aabb::new(cluster.min_x, cluster.min_y, cluster.max_x, cluster.max_y);
     let raw = to_page.apply_aabb(raw).expand(4.0 * k);
+    let inner = bounds.expand(-bulge);
     let area = Aabb::new(
-        raw.min_x.max(bounds.min_x),
-        raw.min_y.max(bounds.min_y),
-        raw.max_x.min(bounds.max_x),
-        raw.max_y.min(bounds.max_y),
+        raw.min_x.max(inner.min_x),
+        raw.min_y.max(inner.min_y),
+        raw.max_x.min(inner.max_x),
+        raw.max_y.min(inner.max_y),
     );
-    let pen = Pen {
-        rgba: with_alpha(CALLOUT, 200),
-        width_pt: 0.6 * k,
-        linetype: ResolvedLineType::Dashed,
-    };
-    stroke_rect(s, area, pen.stroke());
+    // Clockwise on the y-down page, so that `(dy, -dx)` points out of every edge.
+    let corners = [
+        (area.min_x, area.min_y),
+        (area.max_x, area.min_y),
+        (area.max_x, area.max_y),
+        (area.min_x, area.max_y),
+    ];
+    let mut path = PathBuilder::new();
+    path.move_to(corners[0].0 as f32, corners[0].1 as f32);
+    for (i, &(ax, ay)) in corners.iter().enumerate() {
+        let (bx, by) = corners[(i + 1) % corners.len()];
+        let (dx, dy) = (bx - ax, by - ay);
+        let len = dx.hypot(dy);
+        if len <= 1e-3 {
+            continue;
+        }
+        let scallops = (len / chord).ceil().max(1.0);
+        let d = len / scallops;
+        // Handles of a cubic that rises `d / 4` above its chord.
+        let handle = 5.0 * d / 12.0;
+        let (along, out) = (0.6 * handle, 0.8 * handle);
+        let (ux, uy) = (dx / len, dy / len);
+        let at = |t: f64, out: f64| {
+            let x = ax + ux * t + uy * out;
+            let y = ay + uy * t - ux * out;
+            (x as f32, y as f32)
+        };
+        for j in 0..scallops as usize {
+            let (start, end) = (j as f64 * d, (j + 1) as f64 * d);
+            let ((x1, y1), (x2, y2)) = (at(start + along, out), at(end - along, out));
+            let (x, y) = at(end, 0.0);
+            path.cubic_to(x1, y1, x2, y2, x, y);
+        }
+    }
+    path.close();
+    if let Some(path) = path.finish() {
+        stroke_path(s, &path, hairline(with_alpha(CALLOUT, 200), 0.8 * k));
+    }
     let tag = format!("#{} ({})", cluster.id, cluster.item_count);
     let tag_size = 6.0 * k;
-    let above_y = area.min_y - 2.0 * k;
+    let above_y = area.min_y - (bulge + 2.0 * k);
     let tag_y = if above_y - tag_size >= bounds.min_y {
         above_y
     } else {

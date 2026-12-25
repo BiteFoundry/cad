@@ -190,18 +190,17 @@ fn each_rule_fires_on_what_it_names_and_on_nothing_else() {
         ),
         // Ends that meet without the closed flag; a gap of 10 on a length of 60 is a shape.
         ("unclosed-polyline", "A-WALL", "B1", ""),
-        // The blank text of the block in each placement, and the blank texts of each space.
-        ("empty-text", "0", "33", ""),
+        // The blank text of the block once for three placements, and the blank texts of each
+        // space.
         ("empty-text", "A-ANNO", "C1", ""),
-        ("empty-text", "A-DOOR", "33", ""),
         ("empty-text", "A-DOOR", "33", ""),
         ("empty-text", "A-ANNO", "C5", ""),
     ];
     assert_eq!(rows(&report), expected);
     let layouts: Vec<_> = report.findings.iter().map(|f| f.layout.as_str()).collect();
-    assert_eq!(layouts[6..], ["Model", "Model", "Sheet"]);
+    assert_eq!(layouts[4..], ["Model", "Model", "Sheet"]);
     let n = report.summary;
-    assert_eq!((n.errors, n.warnings, n.infos, n.total), (0, 4, 5, 9));
+    assert_eq!((n.errors, n.warnings, n.infos, n.total), (0, 4, 3, 7));
 }
 
 #[test]

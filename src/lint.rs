@@ -129,6 +129,7 @@ pub fn lint_drawing(drawing: &Drawing, opts: &LintOptions) -> LintReport {
     let mut used_layers: BTreeSet<SmolStr> = BTreeSet::new();
     let mut seen = HashSet::new();
     let mut seen_in_blocks: HashSet<u64> = HashSet::new();
+    let mut seen_empty_text: HashSet<u64> = HashSet::new();
     walk_all_leaves(drawing, &mut |leaf| {
         used_layers.insert(leaf.style.layer.clone());
         let kind = &leaf.entity.kind;
@@ -168,13 +169,25 @@ pub fn lint_drawing(drawing: &Drawing, opts: &LintOptions) -> LintReport {
             let unclosed = "unclosed-polyline";
             findings.push(finding(unclosed, Severity::Warning, &model, &leaf, detail));
         }
-        check_text(&mut findings, &model, &leaf, is_attrib);
+        check_text(
+            &mut findings,
+            &mut seen_empty_text,
+            &model,
+            &leaf,
+            is_attrib,
+        );
     });
     for layout in drawing.layouts.iter().filter(|l| l.has_content()) {
         walk_layout_leaves(drawing, layout, &mut |leaf| {
             used_layers.insert(leaf.style.layer.clone());
             let is_attrib = attribs.contains(&std::ptr::from_ref(leaf.entity));
-            check_text(&mut findings, &layout.name, &leaf, is_attrib);
+            check_text(
+                &mut findings,
+                &mut seen_empty_text,
+                &layout.name,
+                &leaf,
+                is_attrib,
+            );
         });
     }
     if let Some(rules) = &opts.rules {
@@ -274,8 +287,11 @@ fn open_gap(kind: &EntityKind, xform: Affine2d, gap_tol: f64) -> Option<f64> {
     (len > 0.0 && gap <= gap_tol && gap <= 0.05 * len).then_some(gap)
 }
 
+/// `seen_empty_text` holds the blank texts of blocks: one is one finding, however often its
+/// block is placed.
 fn check_text(
     findings: &mut Vec<LintFinding>,
+    seen_empty_text: &mut HashSet<u64>,
     layout: &SmolStr,
     leaf: &VisitedLeaf,
     is_attrib: bool,
@@ -286,7 +302,8 @@ fn check_text(
     let shown = content.trim();
     if shown.is_empty() {
         // A title block may leave a field such as REV blank.
-        if !is_attrib {
+        let path = &leaf.key.instance_path;
+        if !is_attrib && (path.is_empty() || seen_empty_text.insert(leaf.entity.handle)) {
             findings.push(finding(
                 "empty-text",
                 Severity::Info,
