@@ -52,6 +52,28 @@ function reader(item, where) {
   return { fail, num, pos, vec, rows };
 }
 
+/** The lines of a dim, each [x1, y1, x2, y2]: extension line and tick at its first point, the same at its second, then the dimension line. And its text. */
+function dimLayout(entity, { fail, num, pos }, toMm) {
+  const x1 = num("x1"), y1 = num("y1"), x2 = num("x2"), y2 = num("y2");
+  const dist = Math.hypot(x2 - x1, y2 - y1);
+  if (!(dist > 0)) fail("the two points of a dim must differ");
+  const offset = num("offset", 400 / toMm);
+  if (offset === 0) fail("offset must not be 0");
+  const height = pos("height", Math.max(dist * 0.035, 12 / toMm));
+  const ux = (x2 - x1) / dist, uy = (y2 - y1) / dist; // along the span; (-uy, ux) is its left
+  const ox = -uy * offset, oy = ux * offset; // from the span to the dimension line
+  // The extension lines and ticks are sized by the offset alone, so two dims that meet at a point draw the same ones there.
+  const ex = ox * 0.15, ey = oy * 0.15;
+  const tx = (ux * offset + ox) * 0.1, ty = (uy * offset + oy) * 0.1;
+  const segs = [[x1, y1], [x2, y2]].flatMap(([px, py]) => [[px + ex, py + ey, px + ox + ex, py + oy + ey], [px + ox - tx, py + oy - ty, px + ox + tx, py + oy + ty]]);
+  segs.push([x1 + ox, y1 + oy, x2 + ox, y2 + oy]);
+  // The text sits centred above the dimension line and reads left to right, or bottom to top.
+  const side = ux < 0 || (ux === 0 && uy < 0) ? -1 : 1;
+  const x = (x1 + x2) / 2 + ox - uy * side * height * 0.4, y = (y1 + y2) / 2 + oy + ux * side * height * 0.4;
+  const value = oneLine(entity.text) || String(Math.round(dist * 100) / 100);
+  return { segs, text: { x, y, height, rotation: (Math.atan2(uy * side, ux * side) * 180) / Math.PI, value } };
+}
+
 /**
  * A minimal AC1027 DXF of the spec { file, unit, layers, entities }: line, polyline, rect, circle, arc, text and dim.
  * A dim is drawn as lines and a text. A line that is already on its layer is not written twice, whichever way it runs,
@@ -81,7 +103,8 @@ export function buildDxf(spec) {
   };
 
   spec.entities.forEach((entity, i) => {
-    const { fail, num, pos, rows } = reader(entity, `entities[${i}]`);
+    const read = reader(entity, `entities[${i}]`);
+    const { fail, num, pos, rows } = read;
     const layer = oneLine(entity.layer) || "A-GEOM";
     if (!layers.has(layer)) layers.set(layer, 7);
     const polyline = (points, closed) => out.push(["LWPOLYLINE", layer, [90, points.length, 70, closed ? 1 : 0, ...points.flatMap(([x, y]) => [10, x, 20, y])]]);
@@ -114,27 +137,9 @@ export function buildDxf(spec) {
         break;
       }
       case "dim": {
-        const x1 = num("x1"), y1 = num("y1"), x2 = num("x2"), y2 = num("y2");
-        const dist = Math.hypot(x2 - x1, y2 - y1);
-        if (!(dist > 0)) fail("the two points of a dim must differ");
-        const offset = num("offset", 400 / toMm);
-        if (offset === 0) fail("offset must not be 0");
-        const height = pos("height", Math.max(dist * 0.035, 12 / toMm));
-        const ux = (x2 - x1) / dist, uy = (y2 - y1) / dist; // along the span; (-uy, ux) is its left
-        const ox = -uy * offset, oy = ux * offset; // from the span to the dimension line
-        // The extension lines and ticks are sized by the offset alone, so two dims that meet at a point draw the same ones there.
-        const ex = ox * 0.15, ey = oy * 0.15;
-        const tx = (ux * offset + ox) * 0.1, ty = (uy * offset + oy) * 0.1;
-        for (const [px, py] of [[x1, y1], [x2, y2]]) {
-          line(layer, px + ex, py + ey, px + ox + ex, py + oy + ey);
-          line(layer, px + ox - tx, py + oy - ty, px + ox + tx, py + oy + ty);
-        }
-        line(layer, x1 + ox, y1 + oy, x2 + ox, y2 + oy);
-        // The text sits centred above the dimension line and reads left to right, or bottom to top.
-        const side = ux < 0 || (ux === 0 && uy < 0) ? -1 : 1;
-        const mx = (x1 + x2) / 2 + ox - uy * side * height * 0.4, my = (y1 + y2) / 2 + oy + ux * side * height * 0.4;
-        const value = oneLine(entity.text) || String(Math.round(dist * 100) / 100);
-        out.push(["TEXT", layer, [10, mx, 20, my, 40, height, 1, value, 50, (Math.atan2(uy * side, ux * side) * 180) / Math.PI, 72, 1, 11, mx, 21, my]]);
+        const { segs, text } = dimLayout(entity, read, toMm);
+        for (const seg of segs) line(layer, ...seg);
+        out.push(["TEXT", layer, [10, text.x, 20, text.y, 40, text.height, 1, text.value, 50, text.rotation, 72, 1, 11, text.x, 21, text.y]]);
         break;
       }
       default:
@@ -153,6 +158,61 @@ export function buildDxf(spec) {
     [0, "ENDSEC", 0, "EOF"],
   ];
   return { file, text: rows.flat().join("\n") + "\n", entityCount: out.length, layerCount: layers.size };
+}
+
+/**
+ * The entities of a drawing as the strokes of a pen, in the order drawn and in drawing units: a seg, an arc that runs
+ * counter-clockwise from startDeg up to endDeg, or the place of a text. `len` is the share of the pen's time each one takes.
+ */
+export function buildStrokes2d(entities, unit = "mm") {
+  const toMm = (UNITS[unit] ?? UNITS.mm)[1];
+  const out = [];
+  entities.forEach((entity, i) => {
+    const read = reader(entity, `entities[${i}]`);
+    const { num, pos, rows } = read;
+    const layer = oneLine(entity.layer) || "A-GEOM";
+    const seg = (x1, y1, x2, y2) => {
+      const len = Math.hypot(x2 - x1, y2 - y1);
+      if (len > 0) out.push({ kind: "seg", layer, x1, y1, x2, y2, len });
+    };
+    const path = (points, closed) => points.slice(0, closed ? undefined : -1).forEach((point, k) => seg(...point, ...points[(k + 1) % points.length]));
+    const arc = (cx, cy, r, startDeg, sweep) => out.push({ kind: "arc", layer, cx, cy, r, startDeg, endDeg: startDeg + sweep, len: (r * sweep * Math.PI) / 180 });
+    const text = (x, y, value, height) => out.push({ kind: "text", layer, x, y, text: value, len: Math.max(height * Math.max(value.length, 1) * 0.4, 1) });
+    switch (entity.type) {
+      case "line":
+        seg(num("x1"), num("y1"), num("x2"), num("y2"));
+        break;
+      case "polyline": {
+        const points = rows("points", 2, 2);
+        const loop = points.length >= 4 && near(points[0], points.at(-1));
+        path(loop ? points.slice(0, -1) : points, loop || entity.closed === true);
+        break;
+      }
+      case "rect": {
+        const x = num("x"), y = num("y"), w = pos("w"), h = pos("h");
+        path([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], true);
+        break;
+      }
+      case "circle":
+        arc(num("cx"), num("cy"), pos("r"), 0, 360);
+        break;
+      case "arc": {
+        const start = num("start_deg");
+        arc(num("cx"), num("cy"), pos("r"), start, (((num("end_deg") - start) % 360) + 360) % 360 || 360);
+        break;
+      }
+      case "text":
+        text(num("x"), num("y"), oneLine(entity.text), pos("height", 200 / toMm));
+        break;
+      case "dim": {
+        const layout = dimLayout(entity, read, toMm);
+        for (const line of layout.segs) seg(...line);
+        text(layout.text.x, layout.text.y, layout.text.value, layout.text.height);
+        break;
+      }
+    }
+  });
+  return out;
 }
 
 /**

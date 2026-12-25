@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { buildDxf, buildMesh3d, encodeBinaryStl } from "./cad-gen.js";
+import { buildDxf, buildMesh3d, buildStrokes2d, encodeBinaryStl } from "./cad-gen.js";
 import { computeMeshMetrics, parseStl } from "./stl.js";
 
 // ---- DXF ----
@@ -252,6 +252,121 @@ test("the file name loses path separators and control characters and gains its e
   assert.equal(buildMesh3d({ file: "turbine.stl", parts: part }).file, "turbine.stl");
   for (const file of ["", "/\\", ".dxf", undefined, 7]) assert.throws(() => buildDxf({ file, entities: one }), { message: 'file must be a name like "model.dxf"' });
   assert.throws(() => buildMesh3d({ file: "\n", parts: part }), { message: 'file must be a name like "model.stl"' });
+});
+
+// ---- Strokes ----
+
+const segs = (list) => list.filter((s) => s.kind === "seg").map((s) => [s.x1, s.y1, s.x2, s.y2]);
+const lens = (list) => list.map((s) => s.len);
+
+test("buildStrokes2d turns the 7 entity types into pen strokes in the order drawn", () => {
+  const list = buildStrokes2d([
+    { type: "line", layer: "A-WALL", x1: 0, y1: 0, x2: 3, y2: 4 },
+    { type: "polyline", layer: "A-WALL", points: [[0, 0], [0, 3000], [4000, 3000]] },
+    { type: "rect", x: 500, y: 500, w: 1200, h: 800 },
+    { type: "circle", cx: 2000, cy: 1500, r: 300 },
+    { type: "arc", cx: 2000, cy: 1500, r: 450, start_deg: 30, end_deg: 150 },
+    { type: "text", layer: "A-ANNO", x: 100, y: 3200, text: "평면도 Plan", height: 150, rotation: 15 },
+    { type: "dim", layer: "A-ANNO", x1: 0, y1: 0, x2: 4000, y2: 0, offset: -600 },
+  ]);
+  assert.deepEqual(list.map((s) => s.kind), [...Array(7).fill("seg"), "arc", "arc", "text", ...Array(5).fill("seg"), "text"]);
+  assert.deepEqual(list.map((s) => s.layer), [...Array(3).fill("A-WALL"), ...Array(6).fill("A-GEOM"), ...Array(7).fill("A-ANNO")]);
+  assert.ok(list.every((s) => s.len > 0));
+
+  const [line, , , , , , , circle, arc, text] = list;
+  assert.deepEqual(line, { kind: "seg", layer: "A-WALL", x1: 0, y1: 0, x2: 3, y2: 4, len: 5 });
+  assert.deepEqual(segs(list.slice(1, 3)), [[0, 0, 0, 3000], [0, 3000, 4000, 3000]]);
+  // The four edges of a rect, counter-clockwise from its corner and back to it.
+  assert.deepEqual(segs(list.slice(3, 7)), [[500, 500, 1700, 500], [1700, 500, 1700, 1300], [1700, 1300, 500, 1300], [500, 1300, 500, 500]]);
+  assert.deepEqual(lens(list.slice(3, 7)), [1200, 800, 1200, 800]);
+  assert.deepEqual(circle, { kind: "arc", layer: "A-GEOM", cx: 2000, cy: 1500, r: 300, startDeg: 0, endDeg: 360, len: 2 * Math.PI * 300 });
+  assert.deepEqual({ ...arc, len: 0 }, { kind: "arc", layer: "A-GEOM", cx: 2000, cy: 1500, r: 450, startDeg: 30, endDeg: 150, len: 0 });
+  close([arc.len], [(450 * 120 * Math.PI) / 180]);
+  // A text is the place of its insertion point; the pen stays there for 0.4 of its height for each character.
+  assert.deepEqual({ ...text, len: 0 }, { kind: "text", layer: "A-ANNO", x: 100, y: 3200, text: "평면도 Plan", len: 0 });
+  close([text.len], [150 * 8 * 0.4]);
+});
+
+test("buildStrokes2d keeps drawing units and scales only the default sizes by the unit", () => {
+  const label = "A".repeat(20);
+  for (const [unit, toMm] of [["mm", 1], ["m", 1000], [undefined, 1]]) {
+    const span = 5000 / toMm;
+    const list = buildStrokes2d([
+      { type: "text", x: 1, y: 2, text: label },
+      { type: "dim", x1: 0, y1: 0, x2: span, y2: 0, text: label },
+      { type: "dim", x1: 0, y1: 0, x2: 0, y2: -100 / toMm, text: label },
+    ], unit);
+    assert.deepEqual(list.map((s) => s.kind), ["text", ...Array(5).fill("seg"), "text", ...Array(5).fill("seg"), "text"]);
+    // A text is 200 mm high unless it says so.
+    assert.deepEqual([list[0].x, list[0].y], [1, 2]);
+    close([list[0].len], [(200 / toMm) * 20 * 0.4]);
+    // The dimension line is the default 400 mm to the left of its span, which keeps its own coordinates.
+    close(segs(list)[4], [0, 400 / toMm, span, 400 / toMm]);
+    close([list[5].len], [span]);
+    // The text of the long dim is 3.5% of the span high; that of the short one 12 mm, whose pen time is never under 1.
+    close([list[6].len], [span * 0.035 * 20 * 0.4]);
+    close([list[12].len], [Math.max((12 / toMm) * 20 * 0.4, 1)]);
+  }
+  assert.equal(buildStrokes2d([{ type: "dim", x1: 0, y1: 0, x2: 0, y2: -0.1, text: label }], "m").at(-1).len, 1);
+  assert.equal(buildStrokes2d([{ type: "text", x: 0, y: 0, text: "A", height: 0.5 }]).at(-1).len, 1);
+});
+
+test("buildStrokes2d runs an arc counter-clockwise, so it always ends above where it starts", () => {
+  const arc = (start_deg, end_deg) => buildStrokes2d([{ type: "arc", cx: 5, cy: -5, r: 10, start_deg, end_deg }])[0];
+  for (const [start, end, sweep] of [[30, 150, 120], [350, 10, 20], [90, -90, 180], [-90, 90, 180], [0, 360, 360], [45, 45, 360], [-30, -390, 360], [10, 730, 360], [200, 100, 260]]) {
+    const { startDeg, endDeg, len, ...rest } = arc(start, end);
+    assert.deepEqual([startDeg, endDeg], [start, start + sweep], start + " to " + end);
+    assert.ok(endDeg > startDeg);
+    close([len], [(10 * sweep * Math.PI) / 180]);
+    assert.deepEqual(rest, { kind: "arc", layer: "A-GEOM", cx: 5, cy: -5, r: 10 });
+  }
+});
+
+test("buildStrokes2d draws a polyline edge by edge and closes a loop once", () => {
+  const edges = (points, more = {}) => segs(buildStrokes2d([{ type: "polyline", points, ...more }]));
+  assert.deepEqual(edges([[0, 0], [10, 0], [10, 10]]), [[0, 0, 10, 0], [10, 0, 10, 10]]);
+  assert.deepEqual(edges([[0, 0], [10, 0], [10, 10]], { closed: true }), [[0, 0, 10, 0], [10, 0, 10, 10], [10, 10, 0, 0]]);
+  // Drawn back to its first point, as buildDxf closes it: four edges, with or without "closed".
+  const square = [[0, 0, 10, 0], [10, 0, 10, 10], [10, 10, 0, 10], [0, 10, 0, 0]];
+  assert.deepEqual(edges([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]), square);
+  assert.deepEqual(edges([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], { closed: true }), square);
+  assert.deepEqual(edges([[0, 0], [10, 0], [10, 10], [0, 10]], { closed: true }), square);
+  // Three points are too few for a loop: there and back.
+  assert.deepEqual(edges([[0, 0], [10, 0], [0, 0]]), [[0, 0, 10, 0], [10, 0, 0, 0]]);
+});
+
+test("buildStrokes2d leaves out a segment of no length", () => {
+  assert.deepEqual(buildStrokes2d([{ type: "line", x1: 7, y1: 7, x2: 7, y2: 7 }]), []);
+  const list = buildStrokes2d([
+    { type: "polyline", points: [[0, 0], [0, 0], [5, 0], [5, 0]] },
+    { type: "polyline", points: [[1, 1], [1, 1]], closed: true },
+    { type: "line", x1: 0, y1: 0, x2: 0, y2: 2 },
+  ]);
+  assert.deepEqual(segs(list), [[0, 0, 5, 0], [0, 0, 0, 2]]);
+  assert.deepEqual(lens(list), [5, 2]);
+  assert.deepEqual(buildStrokes2d([]), []);
+});
+
+test("buildStrokes2d draws a dim as buildDxf does: extension line and tick twice, the dimension line, then the text", () => {
+  const list = buildStrokes2d([{ type: "dim", layer: "A-DIMS", x1: 0, y1: 0, x2: 1000, y2: 0 }]);
+  assert.deepEqual(list.map((s) => [s.kind, s.layer]), [...Array(5).fill(["seg", "A-DIMS"]), ["text", "A-DIMS"]]);
+  const [ext1, tick1, ext2, tick2, dimLine] = segs(list);
+  close(ext1, [0, 60, 0, 460]);
+  close(tick1, [-40, 360, 40, 440]);
+  close(ext2, [1000, 60, 1000, 460]);
+  close(tick2, [960, 360, 1040, 440]);
+  close(dimLine, [0, 400, 1000, 400]);
+  close(lens(list), [400, Math.hypot(80, 80), 400, Math.hypot(80, 80), 1000, 35 * 4 * 0.4]);
+  assert.deepEqual({ ...list[5], len: 0 }, { kind: "text", layer: "A-DIMS", x: 500, y: 414, text: "1000", len: 0 });
+
+  // Slanted, to the right of its span and with its own text: the five lines of the DXF, in its order.
+  const slanted = [{ type: "dim", x1: 100, y1: 50, x2: 400, y2: 450, offset: -250, height: 40, text: "L=500" }];
+  const strokes = buildStrokes2d(slanted);
+  const drawn = entities(dxf(slanted).text);
+  assert.deepEqual(segs(strokes), drawn.filter((e) => e.type === "LINE").map(ends));
+  assert.deepEqual([strokes[5].x, strokes[5].y, strokes[5].text], [drawn[5].num(10), drawn[5].num(20), "L=500"]);
+  close([strokes[5].len], [40 * 5 * 0.4]);
+  assert.throws(() => buildStrokes2d([{ type: "dim", x1: 3, y1: 4, x2: 3, y2: 4 }]), { message: "entities[0]: the two points of a dim must differ" });
 });
 
 // ---- 3D ----

@@ -116,6 +116,16 @@ export function animateCamera3d(from, to, durationMs, onStep) {
 }
 
 /**
+ * How many of `totalCount` parts are shown `elapsedMs` into a reveal of `durationMs` that began with `fromCount`:
+ * one more at once, the rest one by one, and all of them at the end.
+ */
+export function computeRevealStep(fromCount, totalCount, elapsedMs, durationMs) {
+  if (durationMs <= 0 || elapsedMs >= durationMs || fromCount >= totalCount) return totalCount;
+  const added = totalCount - fromCount;
+  return fromCount + Math.max(1, Math.min(added, Math.ceil((Math.max(0, elapsedMs) / durationMs) * added)));
+}
+
+/**
  * The outline of a part as line segments: the edges with one triangle, and the edges whose two
  * triangles meet at more than 28 degrees.
  */
@@ -172,6 +182,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   let hoverEvent = null; // the last pointer move not yet looked at
   let drag = null;
   let agentView = null; // { modelId, cam, label, mutated } shown live on #overlay3d
+  let reveal = null; // { fromCount, totalCount, startMs, durationMs, visibleCount, timer, raf, resolve, signal } while parts arrive one by one
   let lastMiddle = -Infinity;
   const gpu = new Map(); // tab id -> its vertex arrays
   const pointers = new Map();
@@ -441,18 +452,36 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
         );
       }
     }
+    if (reveal) {
+      // The part that is arriving: a crosshair on the middle of its box and its name beside it.
+      const part = tab.parts[reveal.visibleCount - 1];
+      const at = project(["x", "y", "z"].map((axis, k) => (part.bbox["min_" + axis] + part.bbox["max_" + axis]) / 2 - tab.origin[k]), cam);
+      if (at) {
+        const [px, py] = at;
+        const label = "+ " + part.name;
+        const estW = label.length * 6.5 + 14;
+        const lx = Math.max(6, Math.min(px + 18, canvas.clientWidth - estW - 6));
+        const ly = Math.max(19, Math.min(py - 18, canvas.clientHeight - 11));
+        shapes.push(
+          node("path", { class: "build-crosshair", d: `M${px - 14},${py}H${px + 14} M${px},${py - 14}V${py + 14}` }),
+          node("rect", { class: "build-badge-bg", x: lx, y: ly - 13, width: estW, height: 18, rx: 4 }),
+          node("text", { class: "build-badge-text", x: lx + 7, y: ly }, label),
+        );
+      }
+    }
     overlay.replaceChildren(...shapes);
   }
 
-  /** Draw `tab` as `cam` sees it into the lower left `w` by `h` pixels of the canvas. */
-  function paint(tab, cam, w, h) {
+  /** Draw `tab` as `cam` sees it into the lower left `w` by `h` pixels of the canvas: only its first `visibleLimit` parts, the last of them lit, while they arrive. */
+  function paint(tab, cam, w, h, visibleLimit = Infinity) {
     const light = document.documentElement.dataset.theme === "light";
     const scene = resources(tab);
     gl.viewport(0, 0, w, h);
     gl.clearColor(...(light ? [0.984, 0.984, 0.973] : [0.043, 0.059, 0.086]), 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
-    const shown = scene.parts.filter(({ part }) => part.visible !== false);
+    const shown = scene.parts.filter(({ part }, i) => i < visibleLimit && part.visible !== false);
+    const arrivingId = visibleLimit < scene.parts.length ? scene.parts[visibleLimit - 1]?.part.id : null;
 
     // Surfaces sit a little behind their own edges, so the lines drawn after them are not half hidden.
     const { surface, line } = programs;
@@ -463,7 +492,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     gl.polygonOffset(1.0, 1.0);
     for (const { part, mesh } of shown) {
       gl.uniform3fv(surface.color, part.color ?? FALLBACK_COLOR);
-      gl.uniform1f(surface.selected, part.id === cam.selected ? 1 : 0);
+      gl.uniform1f(surface.selected, part.id === cam.selected || part.id === arrivingId ? 1 : 0);
       gl.bindVertexArray(mesh.vao);
       gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
     }
@@ -503,7 +532,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     frame = 0;
     if (!tab || !programs || !canvas.clientWidth || !canvas.clientHeight) return;
     const cam = camera();
-    paint(tab, cam, canvas.width, canvas.height);
+    paint(tab, cam, canvas.width, canvas.height, reveal ? reveal.visibleCount : Infinity);
     drawOverlay(cam);
   }
 
@@ -596,6 +625,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     tab = hover = hoverEvent = drag = null;
     pointers.clear();
     overlay.replaceChildren();
+    stopReveal();
   }
 
   /** Free what a tab holds on the GPU. */
@@ -608,6 +638,38 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
       gl.deleteVertexArray(vao);
       buffers.forEach((buffer) => gl.deleteBuffer(buffer));
     }
+  }
+
+  /**
+   * Show the parts of the mounted tab after the first `fromCount` one by one over `durationMs`. Resolves when all are
+   * shown: at the end, or as soon as it is stopped. A timer ends it, so a page in the background, which has no frames, ends on time.
+   */
+  function startReveal(fromCount, durationMs, signal) {
+    stopReveal();
+    if (!tab || fromCount >= tab.parts.length || durationMs <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const step = () => {
+        reveal.visibleCount = computeRevealStep(fromCount, reveal.totalCount, performance.now() - reveal.startMs, durationMs);
+        reveal.raf = requestAnimationFrame(step);
+        draw();
+      };
+      reveal = {
+        fromCount, totalCount: tab.parts.length, startMs: performance.now(), durationMs, visibleCount: Math.max(1, fromCount + 1),
+        timer: setTimeout(stopReveal, durationMs), raf: requestAnimationFrame(step), resolve, signal,
+      };
+      signal?.addEventListener("abort", stopReveal);
+    });
+  }
+
+  function stopReveal() {
+    if (!reveal) return;
+    const { timer, raf, resolve, signal } = reveal;
+    reveal = null;
+    clearTimeout(timer);
+    cancelAnimationFrame(raf);
+    signal?.removeEventListener("abort", stopReveal);
+    resolve();
+    draw(); // all the parts now; nothing when no tab is mounted
   }
 
   /** Not dragging: say what is under the pointer and, while measuring, show where a click would land. */
@@ -641,6 +703,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("pointerdown", (event) => {
     if (!tab) return;
+    stopReveal(); // every part is there to be picked
     event.preventDefault();
     canvas.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, [event.clientX, event.clientY]);
@@ -709,7 +772,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   });
 
   return {
-    mount, unmount, disposeTab, resize, redraw, fit, setViewPreset, setTool, clearMeasure, renderSnapshot,
+    mount, unmount, disposeTab, resize, redraw, fit, setViewPreset, setTool, clearMeasure, renderSnapshot, startReveal, stopReveal,
     setTheme: redraw,
     setAgentView(next) {
       agentView = next;
