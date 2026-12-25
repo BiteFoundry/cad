@@ -349,6 +349,7 @@ pub fn pack_layout_viewport_cadv(
             packer.next_layer();
         }
     }
+    packer.begin_paper_space();
     spatial::walk_layout_viewport(drawing, layout, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
             let shape = Shape::plain(&leaf.entity.kind, leaf.xform, &leaf.style);
@@ -1169,6 +1170,8 @@ struct CadvPacker<'a> {
     fill_cnt: u32,
     texts: Vec<u8>,
     text_cnt: u32,
+    /// First style id belonging to direct Paper Space entities (`0` when single-pass).
+    paper_style_start: u32,
 }
 
 impl<'a> CadvPacker<'a> {
@@ -1200,6 +1203,7 @@ impl<'a> CadvPacker<'a> {
             fill_cnt: 0,
             texts: Vec::new(),
             text_cnt: 0,
+            paper_style_start: 0,
         }
     }
 
@@ -1226,6 +1230,13 @@ impl<'a> CadvPacker<'a> {
     /// Start a new draw layer so subsequent segments never merge into earlier style buckets.
     fn next_layer(&mut self) {
         self.style_ids.clear();
+    }
+
+    /// Mark the boundary between Model Space viewports/frames and direct Paper Space entities so
+    /// the canvas draws Paper Space (fills, segments, and texts) strictly on top.
+    fn begin_paper_space(&mut self) {
+        self.style_ids.clear();
+        self.paper_style_start = self.segs.len() as u32;
     }
 
     fn add(&mut self, shape: &Shape, diff_state: u8) {
@@ -1348,7 +1359,14 @@ impl<'a> CadvPacker<'a> {
         put_u32(&mut out, (seg_bytes / SEG_LEN) as u32);
         put_u32(&mut out, self.fill_cnt);
         put_u32(&mut out, self.text_cnt);
-        out.extend(0_u64.to_le_bytes());
+        let split =
+            if self.paper_style_start > 0 && (self.paper_style_start as usize) < self.segs.len() {
+                self.paper_style_start
+            } else {
+                0
+            };
+        put_u32(&mut out, split);
+        put_u32(&mut out, 0);
         out.extend(self.styles);
         self.segs.iter().for_each(|segs| out.extend(segs));
         out.extend(self.fills);

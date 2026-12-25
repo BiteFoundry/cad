@@ -1,4 +1,4 @@
-import { clipSegment, parseCadv } from "./cadv.js";
+import { drawCadv, parseCadv } from "./cadv.js";
 import {
   adjustCadColor, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
@@ -425,66 +425,20 @@ function draw(cadv, view, dpr) {
   canvas.style.height = `${height / dpr}px`;
   const ctx = canvas.getContext("2d");
   // Payload coordinates start at the lower left corner of the view without its overscan.
-  const k = view.scale * dpr;
-  const left = (view.width * (OVERSCAN - 1) * dpr) / 2;
-  const bottom = (view.height * (OVERSCAN + 1) * dpr) / 2;
-  const colors = cadv.styles.map(cssColor);
-
-  for (const { styleId, loops } of cadv.fills) {
-    const path = new Path2D();
-    for (const loop of loops) {
-      path.moveTo(left + loop[0] * k, bottom - loop[1] * k);
-      for (let i = 2; i < loop.length; i += 2) path.lineTo(left + loop[i] * k, bottom - loop[i + 1] * k);
-      path.closePath();
-    }
-    ctx.fillStyle = colors[styleId];
-    ctx.fill(path, "evenodd");
-  }
-
-  const { segF32: xy, segU32: ids } = cadv;
-  ctx.lineJoin = "round";
-  for (let at = 0; at < ids.length; ) {
-    const id = ids[at + 4];
-    const style = cadv.styles[id];
-    const dashed = style.dash > 0;
-    ctx.strokeStyle = colors[id];
-    ctx.lineWidth = style.widthPx * dpr;
-    ctx.lineCap = dashed ? "butt" : "round";
-    ctx.setLineDash(DASHES[style.dash].map((d) => d * ctx.lineWidth));
-    ctx.beginPath();
-    let [endX, endY] = [NaN, NaN];
-    for (; at < ids.length && ids[at + 4] === id; at += 5) {
-      let x0 = left + xy[at] * k;
-      let y0 = bottom - xy[at + 1] * k;
-      let x1 = left + xy[at + 2] * k;
-      let y1 = bottom - xy[at + 3] * k;
-      if (dashed) {
-        // Zoomed in, a grid line would otherwise cost millions of dashes off screen.
-        const inside = clipSegment(x0, y0, x1, y1, width, height);
-        if (!inside) continue;
-        [x0, y0, x1, y1] = inside;
-      }
-      // Joined segments stay one line, which keeps dashes running along flattened curves.
-      if (x0 !== endX || y0 !== endY) ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      [endX, endY] = [x1, y1];
-    }
-    ctx.stroke();
-  }
-
-  for (const text of cadv.texts) {
-    const size = text.height * k;
-    const lines = text.text.split("\n");
-    const below = (lines.length - 1) * LINE_PITCH;
-    const first = [0, below + DESCENDER, (below - 1) / 2, -1][text.vAlign];
-    const [cos, sin] = [Math.cos(text.rot), Math.sin(text.rot)];
-    ctx.setTransform(cos, -sin, sin, cos, left + text.x * k, bottom - text.y * k);
-    ctx.font = `${size / CAP_HEIGHT_EM}px ${FONT}`;
-    ctx.textAlign = ["left", "center", "right"][text.hAlign];
-    ctx.fillStyle = colors[text.styleId];
-    lines.forEach((line, i) => ctx.fillText(line, 0, (i * LINE_PITCH - first) * size));
-  }
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  drawCadv(ctx, cadv, {
+    width,
+    height,
+    k: view.scale * dpr,
+    left: (view.width * (OVERSCAN - 1) * dpr) / 2,
+    bottom: (view.height * (OVERSCAN + 1) * dpr) / 2,
+    dpr,
+    colors: cadv.styles.map(cssColor),
+    dashes: DASHES,
+    font: FONT,
+    capHeightEm: CAP_HEIGHT_EM,
+    descender: DESCENDER,
+    linePitch: LINE_PITCH,
+  });
 }
 
 /** Lift dark linework on dark obsidian, and darken bright linework on light vellum with its hue kept: see adjustCadColor. */

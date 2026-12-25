@@ -24,6 +24,7 @@ export function parseCadv(buffer) {
   const segCnt = view.getUint32(28, true);
   const fillCnt = view.getUint32(32, true);
   const textCnt = view.getUint32(36, true);
+  const paperStyleStart = view.getUint32(40, true);
 
   let at = HEADER_BYTES;
   const styles = [];
@@ -80,7 +81,85 @@ export function parseCadv(buffer) {
     texts.push({ x, y, height, rot, styleId, hAlign: align & 15, vAlign: align >> 4, text });
   }
 
-  return { version, flags, originX, originY, styles, segCnt, segF32, segU32, fills, texts };
+  return {
+    version, flags, originX, originY, paperStyleStart, styles, segCnt, segF32, segU32, fills, texts,
+  };
+}
+
+/**
+ * Draw a parsed CADV payload onto a 2D canvas context. When `paperStyleStart` splits Model Space
+ * viewports/frames from direct Paper Space entities, each pass draws fills → segments → texts so
+ * opaque Paper Space hatches sit cleanly on top of Model Space lines and texts.
+ */
+export function drawCadv(ctx, cadv, {
+  width, height, k, left, bottom, dpr, colors, dashes, font, capHeightEm, descender, linePitch,
+  createPath = () => new Path2D(),
+}) {
+  const split = cadv.paperStyleStart > 0 && cadv.paperStyleStart < cadv.styles.length
+    ? cadv.paperStyleStart
+    : 0;
+  const passes = split ? [[0, split], [split, cadv.styles.length]] : [[0, cadv.styles.length]];
+  const { segF32: xy, segU32: ids } = cadv;
+  let segAt = 0;
+
+  for (const [lo, hi] of passes) {
+    for (const { styleId, loops } of cadv.fills) {
+      if (styleId < lo || styleId >= hi) continue;
+      const path = createPath();
+      for (const loop of loops) {
+        path.moveTo(left + loop[0] * k, bottom - loop[1] * k);
+        for (let i = 2; i < loop.length; i += 2) path.lineTo(left + loop[i] * k, bottom - loop[i + 1] * k);
+        path.closePath();
+      }
+      ctx.fillStyle = colors[styleId];
+      ctx.fill(path, "evenodd");
+    }
+
+    ctx.lineJoin = "round";
+    while (segAt < ids.length && ids[segAt + 4] < hi) {
+      const id = ids[segAt + 4];
+      const style = cadv.styles[id];
+      const dashed = style.dash > 0;
+      ctx.strokeStyle = colors[id];
+      ctx.lineWidth = style.widthPx * dpr;
+      ctx.lineCap = dashed ? "butt" : "round";
+      ctx.setLineDash(dashes[style.dash].map((d) => d * ctx.lineWidth));
+      ctx.beginPath();
+      let [endX, endY] = [NaN, NaN];
+      for (; segAt < ids.length && ids[segAt + 4] === id; segAt += 5) {
+        let x0 = left + xy[segAt] * k;
+        let y0 = bottom - xy[segAt + 1] * k;
+        let x1 = left + xy[segAt + 2] * k;
+        let y1 = bottom - xy[segAt + 3] * k;
+        if (dashed) {
+          // Zoomed in, a grid line would otherwise cost millions of dashes off screen.
+          const inside = clipSegment(x0, y0, x1, y1, width, height);
+          if (!inside) continue;
+          [x0, y0, x1, y1] = inside;
+        }
+        // Joined segments stay one line, which keeps dashes running along flattened curves.
+        if (x0 !== endX || y0 !== endY) ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        [endX, endY] = [x1, y1];
+      }
+      ctx.stroke();
+    }
+
+    for (const text of cadv.texts) {
+      if (text.styleId < lo || text.styleId >= hi) continue;
+      const size = text.height * k;
+      const lines = text.text.split("\n");
+      const below = (lines.length - 1) * linePitch;
+      const first = [0, below + descender, (below - 1) / 2, -1][text.vAlign];
+      const [cos, sin] = [Math.cos(text.rot), Math.sin(text.rot)];
+      ctx.setTransform(cos, -sin, sin, cos, left + text.x * k, bottom - text.y * k);
+      ctx.font = `${size / capHeightEm}px ${font}`;
+      ctx.textAlign = ["left", "center", "right"][text.hAlign];
+      ctx.fillStyle = colors[text.styleId];
+      lines.forEach((line, i) => ctx.fillText(line, 0, (i * linePitch - first) * size));
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
 }
 
 /** Part of a segment inside the rectangle (0, 0)-(w, h) as [x0, y0, x1, y1], or null. */

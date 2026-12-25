@@ -485,6 +485,7 @@ struct Label {
 struct Cadv {
     flags: u16,
     origin: (f64, f64),
+    paper_style_start: u32,
     styles: Vec<Style>,
     segs: Vec<([f32; 4], u32)>,
     fills: Vec<(u32, Vec<Vec<[f32; 2]>>)>,
@@ -525,7 +526,8 @@ fn parse(payload: &[u8]) -> Cadv {
     let flags = r.u16();
     let origin = (r.f64(), r.f64());
     let [style_cnt, seg_cnt, fill_cnt, text_cnt] = [r.u32(), r.u32(), r.u32(), r.u32()];
-    assert_eq!(r.take::<8>(), [0; 8]);
+    let paper_style_start = r.u32();
+    assert_eq!(r.u32(), 0);
     assert_eq!(payload.len() - r.0.len(), 48);
 
     let styles: Vec<Style> = (0..style_cnt)
@@ -578,6 +580,7 @@ fn parse(payload: &[u8]) -> Cadv {
     Cadv {
         flags,
         origin,
+        paper_style_start,
         styles,
         segs,
         fills,
@@ -988,6 +991,14 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
     ));
     // Every segment from Paper Space (layer 0, red) must come strictly after Model Space (layer 1,
     // green) and the viewport frame (layer 2, VP), never merged back into Model's red style bucket.
+    // paper_style_start must separate all Model+Frame styles (< split) from all Paper styles (>= split)
+    // so the canvas draws Paper Space hatches on top of Model Space lines and texts.
+    let split = cadv.paper_style_start;
+    assert!(
+        split > 0 && (split as usize) < cadv.styles.len(),
+        "expected paper_style_start inside 1..{}; got {split}",
+        cadv.styles.len()
+    );
     let seg_layers: Vec<u16> = cadv
         .segs
         .iter()
@@ -1005,7 +1016,19 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
         first_paper_red > last_frame && last_frame > last_model_green,
         "expected model ({last_model_green}) < frame ({last_frame}) < paper ({first_paper_red}); seg_layers={seg_layers:?}"
     );
-    // Paper fill and text also come strictly after Model fill and text.
+    assert!(
+        cadv.segs[..first_paper_red]
+            .iter()
+            .all(|&(_, id)| id < split)
+    );
+    assert!(
+        cadv.segs[first_paper_red..]
+            .iter()
+            .all(|&(_, id)| id >= split)
+    );
+    // Paper fill and text have style_id >= split while Model fill and text have style_id < split.
+    assert!(cadv.fills[0].0 < split && cadv.fills[1].0 >= split);
+    assert!(cadv.texts[0].style_id < split && cadv.texts[1].style_id >= split);
     let fill_layers: Vec<u16> = cadv
         .fills
         .iter()

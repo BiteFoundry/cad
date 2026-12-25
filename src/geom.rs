@@ -257,6 +257,66 @@ impl ArcSeg {
             .collect()
     }
 
+    /// Exact parameter values `s` in `(lo, hi)` where `x(s) = target` (if `!is_y`) or `y(s) = target`.
+    fn axis_hits(&self, is_y: bool, target: f64, out: &mut Vec<f64>) {
+        let (u, v, c) = if is_y {
+            (self.u.y, self.v.y, self.center().y)
+        } else {
+            (self.u.x, self.v.x, self.center().x)
+        };
+        let amp = u.hypot(v);
+        if amp == 0.0 {
+            return;
+        }
+        let ratio = (target - c) / amp;
+        if ratio.abs() > 1.0 {
+            return;
+        }
+        let (lo, hi) = (self.sweep.min(0.0), self.sweep.max(0.0));
+        let phase = v.atan2(u);
+        let delta = ratio.acos();
+        for base in [phase + delta, phase - delta] {
+            let k0 = ((lo - base) / TAU).ceil() as i64;
+            let k1 = ((hi - base) / TAU).floor() as i64;
+            for k in k0..=k1 {
+                let s = base + k as f64 * TAU;
+                if s > lo && s < hi {
+                    out.push(s);
+                }
+            }
+        }
+    }
+
+    /// Shortest exact distance from `q` to the portion of this arc inside `clip`.
+    fn distance_clipped(&self, q: Point, clip: Aabb) -> f64 {
+        let (lo, hi) = (self.sweep.min(0.0), self.sweep.max(0.0));
+        let mut splits = vec![lo, hi];
+        self.axis_hits(false, clip.min_x, &mut splits);
+        self.axis_hits(false, clip.max_x, &mut splits);
+        self.axis_hits(true, clip.min_y, &mut splits);
+        self.axis_hits(true, clip.max_y, &mut splits);
+        splits.sort_unstable_by(f64::total_cmp);
+        let mut best = f64::INFINITY;
+        for w in splits.windows(2) {
+            let (s0, s1) = (w[0], w[1]);
+            if s1 - s0 <= 1e-12 {
+                continue;
+            }
+            if !clip.intersects(Aabb::from_point(self.at((s0 + s1) / 2.0))) {
+                continue;
+            }
+            let (sin, cos) = s0.sin_cos();
+            let piece = Self {
+                p0: self.at(s0),
+                u: combine(cos, self.u, sin, self.v),
+                v: combine(-sin, self.u, cos, self.v),
+                sweep: s1 - s0,
+            };
+            best = best.min(piece.distance(q));
+        }
+        best
+    }
+
     /// X coordinates where the arc crosses the horizontal line at `y` (half-open in y).
     fn crossings(&self, y: f64, out: &mut Vec<f64>) {
         let phase = self.v.y.atan2(self.u.y);
@@ -1128,13 +1188,7 @@ pub fn point_to_entity_distance_clipped(
                 if aabb_contains(clip, abox, 0.0) {
                     best = best.min(arc.distance(query));
                 } else if abox.intersects(clip) {
-                    let chord_err = (clip.max_side().min(abox.max_side()) * 1e-4).max(1e-6);
-                    let pts = arc.flatten(chord_err);
-                    for w in pts.windows(2) {
-                        if let Some((ca, cb)) = clip_segment(w[0], w[1], clip) {
-                            best = best.min(Seg::Line(ca, cb).distance(query));
-                        }
-                    }
+                    best = best.min(arc.distance_clipped(query, clip));
                 }
             }
         }

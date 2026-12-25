@@ -675,7 +675,8 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
         0 LINE\n5 A1\n8 WALL\n10 80\n20 10\n11 100\n21 10\n\
         0 TEXT\n5 A2\n8 NOTE\n10 88\n20 10\n40 4\n1 HIDDEN\n\
         0 LINE\n5 A3\n8 DIAG\n10 80.4\n20 50\n11 100.4\n21 30\n\
-        0 ARC\n5 A4\n8 CURVE\n10 94\n20 44\n40 5\n50 180\n51 270";
+        0 ARC\n5 A4\n8 CURVE\n10 94\n20 44\n40 5\n50 180\n51 270\n\
+        0 CIRCLE\n5 A5\n8 RING\n10 50\n20 0\n40 50";
     let clipped_tab = open(&mut ws, "clipped.dxf", &sheet_dxf(clipped_model));
     let pick_tol = |x: f64, y: f64, tol: f64| {
         ws.pick_json(Some(&clipped_tab), x, y, tol, None, None, Some("Sheet"))
@@ -696,6 +697,14 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
         corner.is_null(),
         "off-viewport diagonal A3 / arc A4 must not be picked: {corner}"
     );
+    // A5 circle centered at Model (50,0) R=50 maps to Paper (50,50) R=25 (partially clipped).
+    // Picking zoomed-in with tight tol=0.0012 at a point ~0.000015 from the arc must still hit A5.
+    let zoomed_circle = pick_tol(67.366459, 67.983495, 0.0012);
+    assert_eq!(
+        zoomed_circle["handle"], "A5",
+        "partially clipped circle must pick accurately at zoomed-in tolerance: {zoomed_circle}"
+    );
+    assert!(zoomed_circle["distance"].as_f64().unwrap() < 1e-4);
 }
 
 #[test]

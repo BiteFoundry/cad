@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { clipSegment, parseCadv } from "./cadv.js";
+import { clipSegment, drawCadv, parseCadv } from "./cadv.js";
 
 /** Little-endian byte writer matching CadvPacker in src/render.rs. */
 function writer() {
@@ -23,13 +23,16 @@ function writer() {
   };
 }
 
-function header(w, { version = 1, flags = 0, origin = [0, 0], counts = [0, 0, 0, 0] } = {}) {
+function header(w, {
+  version = 1, flags = 0, origin = [0, 0], counts = [0, 0, 0, 0], paperStyleStart = 0,
+} = {}) {
   w.raw(new TextEncoder().encode("CADV"));
   w.u16(version);
   w.u16(flags);
   origin.forEach(w.f64);
   counts.forEach(w.u32);
-  w.raw(new Uint8Array(8));
+  w.u32(paperStyleStart);
+  w.u32(0);
 }
 
 test("parses styles, segments, a hatch hole, and unaligned Korean texts", () => {
@@ -124,4 +127,86 @@ test("clips segments to the canvas", () => {
   assert.deepEqual(clipSegment(5, 20, 5, -20, 10, 10), [5, 10, 5, 0]);
   assert.equal(clipSegment(-5, 0, -5, 10, 10, 10), null);
   assert.equal(clipSegment(-5, 8, 8, 21, 10, 10), null);
+});
+
+test("drawCadv draws Paper Space fills, segments, and texts strictly after Model Space", () => {
+  const w = writer();
+  // Style 0 = Model green (seg/fill/text), Style 1 = Paper red (fill/seg/text); paperStyleStart = 1.
+  header(w, { counts: [2, 2, 2, 2], paperStyleStart: 1 });
+  for (const rgba of [0x00ff_00ff, 0xff00_00ff]) {
+    w.u32(rgba);
+    w.f32(1.0);
+    w.u8(0);
+    w.u8(0);
+    w.u16(0);
+  }
+  for (const [x0, y0, x1, y1, style] of [[35, 50, 65, 50, 0], [40, 50, 60, 50, 1]]) {
+    [x0, y0, x1, y1].forEach(w.f32);
+    w.u32(style);
+  }
+  for (const style of [0, 1]) {
+    w.u32(style);
+    w.u32(1);
+    w.u32(4);
+    for (const v of [42, 46, 58, 46, 58, 54, 42, 54]) w.f32(v);
+  }
+  for (const [style, label] of [[0, "MODEL"], [1, "PAPER"]]) {
+    [45, 50, 4, 0].forEach(w.f32);
+    w.u32(style);
+    w.raw([0, 0, 0, 0]);
+    const utf8 = new TextEncoder().encode(label);
+    w.u32(utf8.length);
+    w.raw(utf8);
+  }
+
+  const cadv = parseCadv(w.buffer());
+  assert.equal(cadv.paperStyleStart, 1);
+
+  const ops = [];
+  const ctx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineCap: "round",
+    lineJoin: "round",
+    font: "",
+    textAlign: "left",
+    setLineDash() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    setTransform(...args) { ops.push(["xform", ...args.map((v) => Math.round(v))]); },
+    fill() { ops.push(["fill", this.fillStyle]); },
+    stroke() { ops.push(["stroke", this.strokeStyle]); },
+    fillText(text) { ops.push(["text", this.fillStyle, text]); },
+  };
+  const fakePath = () => ({ moveTo() {}, lineTo() {}, closePath() {} });
+  drawCadv(ctx, cadv, {
+    width: 100,
+    height: 100,
+    k: 1,
+    left: 0,
+    bottom: 100,
+    dpr: 1,
+    colors: ["green", "red"],
+    dashes: [[]],
+    font: "sans-serif",
+    capHeightEm: 0.72,
+    descender: 0.35,
+    linePitch: 5 / 3,
+    createPath: fakePath,
+  });
+
+  const draws = ops.filter(([op]) => op !== "xform");
+  assert.deepEqual(draws, [
+    ["fill", "green"],
+    ["stroke", "green"],
+    ["text", "green", "MODEL"],
+    ["fill", "red"],
+    ["stroke", "red"],
+    ["text", "red", "PAPER"],
+  ]);
+  // Transform resets to identity before Pass 1's Paper Space fill.
+  const firstRedFillIdx = ops.findIndex(([op, c]) => op === "fill" && c === "red");
+  assert.deepEqual(ops[firstRedFillIdx - 1], ["xform", 1, 0, 0, 1, 0, 0]);
 });
