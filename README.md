@@ -7,7 +7,9 @@ A single native Rust binary (`unsafe_code = "forbid"`) for real-world 2D CAD wor
 - **Folder Block-Attribute Register (`cad attrs`) & Text Search (`cad grep`)**: Parallel `std::thread::scope` folder scanning across Model Space and Paper Space layouts — exports all attribute blocks (including title blocks) to one-sheet-per-block `.xlsx` workbooks (`cad attrs`) and searches text/attributes/dimensions/leaders/tables without an index (`cad grep`).
 - **60fps Canvas 2D Browser Viewer (`cad serve`)**: Hardened loopback Axum 0.8 server (`bitefoundry-serve`) streaming 4-byte-aligned `CADV` v1 binary viewports from Rust `FlatBvh` to an embedded zero-bundler HTML5 Canvas 2D + SVG SPA (CSS transform 60fps gestures, clickable per-layer takeoff isolation, clickable text/dimension Diff jumps, visibility-matched `/api/pick`, and 2-point ruler).
 - **Non-Destructive Field Defect Markup → A4 `.docx` & `.pdf`**: Stores defect annotations in model-space `f64` coordinates (`.cad-markup.json`, never normalized bbox coordinates) with SHA-256 ETag (`If-Match` / `If-None-Match: *` → 412), cross-process `.cad-markup.lock` (`std::fs::File::lock()`), atomic writes, 1600 px EXIF-corrected JPEG photo storage, and A4 `.docx` (`bitefoundry-docx`) / `.pdf` (`krilla`) inspection reports.
-- **AI Agent MCP Server (`cad mcp` / `/mcp`)**: Built on `bitefoundry-mcp` with `PathScope` (`--root`), pagination under 32k chars, 10 stdio tools (8 read + 2 write, including `cad_grep`; `--read-only` and HTTP `/mcp` expose the 8 read tools only), and `cad_render_png` returning visual PNG image blocks.
+- **Drawing Quality & Standards Linter (`cad lint`)**: Deterministic 6-rule checker (`unit-assumed`, `layer-zero`, `duplicate-geometry`, `unclosed-polyline`, `empty-text`, `suspicious-text`) plus optional JSON layer rules (`--rules`, `--fail-on error|warning`) exporting bilingual 2-sheet `.xlsx` reports.
+- **Multi-Sheet Frame Detection (`cad sheets`)**: Auto-detects Paper Space layouts and Model Space frame blocks/rectangles (behind a 90% Model Space union coverage gate), exporting combined multi-page or per-sheet (`--pdf-dir`) vector PDFs and bilingual `Sheet_Register` `.xlsx` workbooks across single files or folders.
+- **AI Agent MCP Server (`cad mcp` / `/mcp`)**: Built on `bitefoundry-mcp` with `PathScope` (`--root`), pagination under 32k chars, 12 stdio tools (10 read + 2 write, including `cad_grep`, `cad_lint`, `cad_sheets`; `--read-only` and HTTP `/mcp` expose the 10 read tools only), and `cad_render_png` returning visual PNG image blocks.
 
 ## Quickstart
 
@@ -37,7 +39,13 @@ cad serve fixtures/open/contoso-cc0/Level_2.dwg --diff fixtures/open/contoso-cc0
 # Generate A4 DOCX & PDF field inspection reports
 cad report fixtures/local/sample-bridge-pier.dxf --docx report.docx --pdf report.pdf
 
-# Run stdio MCP server (add --read-only for 8 read tools)
+# Lint a drawing for quality/standards issues (optionally with JSON layer rules and CI exit code)
+cad lint fixtures/local/demo-multi-sheet.dxf --xlsx lint.xlsx
+
+# Auto-detect sheets -> combined or per-sheet vector PDF + Sheet Register Excel
+cad sheets fixtures/local/demo-multi-sheet.dxf --pdf sheets.pdf --xlsx register.xlsx
+
+# Run stdio MCP server (add --read-only for 10 read tools)
 cad mcp --root .
 ```
 
