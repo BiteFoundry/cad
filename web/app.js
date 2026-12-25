@@ -3200,8 +3200,10 @@ function snapAgent(event) {
 async function agentTabId(event) {
   if (workspace.tabs.some((tab) => tab.id === event.tab_id)) return event.tab_id;
   // A drawing the agent made again has a new tab under its old name, and the page without a server has no one to open it.
-  const named = workspace.tabs.find((tab) => tab.file === event.file)?.id;
-  if (named) return named;
+  if (transport.mode === "wasm") {
+    const named = workspace.tabs.find((tab) => tab.file === event.file)?.id;
+    if (named) return named;
+  }
   const opened = await apiJson("/api/agent-open", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3751,8 +3753,8 @@ async function create3dByok(args) {
     viewer3d.disposeTab(old.id);
     tabs3d.delete(old.id);
     renderTabs();
-    renderScopes();
   }
+  renderScopes();
   const summary = `${target} (${model.stats.parts} parts, ${model.stats.triangles} tris)`;
   await heardAgent([{ tool: "cad_create_3d", model_file: target, camera_3d: { preset: "iso" }, summary, mutated: true }]);
   const added = model.parts.slice(-args.parts.length);
