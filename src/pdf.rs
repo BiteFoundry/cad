@@ -207,8 +207,11 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
         legend: Vec::new(),
         unit: drawing.unit,
         bbox,
-        passes: vec![Pass { clip: None, shapes }],
-        frames: Vec::new(),
+        passes: vec![Pass {
+            clip: None,
+            shapes,
+            frame: None,
+        }],
         callouts: Vec::new(),
     }
 }
@@ -247,23 +250,28 @@ pub fn layout_pdf_bytes(
 
 fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOptions) -> Sheet<'a> {
     let mut passes = Vec::new();
-    let mut frames = Vec::new();
     for vp in &layout.viewports {
         let model_view = spatial::view_in(vp.model_to_paper, vp.clip_rect);
-        if let Some(model_view) = model_view.filter(|_| vp.active) {
+        let shapes = if let Some(model_view) = model_view.filter(|_| vp.active) {
             let mut shapes = Vec::new();
             spatial::walk_viewport(drawing, model_view, 0.0, &mut |leaf| {
                 if leaf.style.visible && !vp.is_layer_frozen(&leaf.style.layer) {
                     shapes.push(leaf_shape(&leaf, leaf.xform.then(vp.model_to_paper)));
                 }
             });
-            let clip = Some(vp.clip_rect);
-            passes.push(Pass { clip, shapes });
-        }
+            shapes
+        } else {
+            Vec::new()
+        };
         let style = spatial::resolve_effective_style(drawing, &vp.style, None);
-        if vp.visible && style.visible {
-            let pen = Pen::new(&style, paper_ink(style.rgba), 1.0);
-            frames.push((vp.clip_rect, pen));
+        let frame = (vp.visible && style.visible)
+            .then(|| (vp.clip_rect, Pen::new(&style, paper_ink(style.rgba), 1.0)));
+        if !shapes.is_empty() || frame.is_some() {
+            passes.push(Pass {
+                clip: vp.active.then_some(vp.clip_rect),
+                shapes,
+                frame,
+            });
         }
     }
     let mut shapes = Vec::new();
@@ -272,7 +280,11 @@ fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOpt
             shapes.push(leaf_shape(&leaf, leaf.xform));
         }
     });
-    passes.push(Pass { clip: None, shapes });
+    passes.push(Pass {
+        clip: None,
+        shapes,
+        frame: None,
+    });
     let file = file_name(&drawing.source_path);
     let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
     Sheet {
@@ -288,7 +300,6 @@ fn layout_sheet<'a>(drawing: &'a Drawing, layout: &'a LayoutSpace, opts: &PdfOpt
         // The sheet is the layout; what Model Space holds outside a viewport does not widen it.
         bbox: layout.bbox.unwrap_or(Aabb::EMPTY),
         passes,
-        frames,
         callouts: Vec::new(),
     }
 }
@@ -328,7 +339,11 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
                 }
             })
             .collect::<Vec<_>>();
-        Pass { clip: None, shapes }
+        Pass {
+            clip: None,
+            shapes,
+            frame: None,
+        }
     };
     // Bottom to top: changes always sit on the unchanged background.
     let passes = vec![
@@ -390,7 +405,6 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
         unit: report.unit,
         bbox,
         passes,
-        frames: Vec::new(),
         callouts,
     }
 }
@@ -514,10 +528,12 @@ impl Field {
     }
 }
 
-/// Shapes drawn together, inside the rectangle `clip` when there is one.
+/// Shapes drawn together, inside the rectangle `clip` when there is one, with an optional
+/// viewport border stroked right after the clipped pass (under direct Paper Space entities).
 struct Pass<'a> {
     clip: Option<Aabb>,
     shapes: Vec<Shape<'a>>,
+    frame: Option<(Aabb, Pen)>,
 }
 
 /// Everything on one page, in drawing units except for the title block.
@@ -531,8 +547,6 @@ struct Sheet<'a> {
     bbox: Aabb,
     /// Bottom to top.
     passes: Vec<Pass<'a>>,
-    /// Viewport frames of a layout, stroked over the passes.
-    frames: Vec<(Aabb, Pen)>,
     callouts: Vec<&'a DiffCluster>,
 }
 
@@ -581,18 +595,20 @@ impl Sheet<'_> {
         if let Some(to_page) = to_page {
             for pass in &self.passes {
                 // Fills, strokes, and text alike stop at the clip rectangle.
-                match pass.clip.map(|clip| rect_path(to_page.apply_aabb(clip))) {
-                    None => draw_shapes(&mut surface, &mut text, &pass.shapes, to_page),
-                    Some(Some(clip)) => {
-                        surface.push_clip_path(&clip, &FillRule::NonZero);
-                        draw_shapes(&mut surface, &mut text, &pass.shapes, to_page);
-                        surface.pop();
+                if !pass.shapes.is_empty() {
+                    match pass.clip.map(|clip| rect_path(to_page.apply_aabb(clip))) {
+                        None => draw_shapes(&mut surface, &mut text, &pass.shapes, to_page),
+                        Some(Some(clip)) => {
+                            surface.push_clip_path(&clip, &FillRule::NonZero);
+                            draw_shapes(&mut surface, &mut text, &pass.shapes, to_page);
+                            surface.pop();
+                        }
+                        Some(None) => {}
                     }
-                    Some(None) => {}
                 }
-            }
-            for (frame, pen) in &self.frames {
-                stroke_rect(&mut surface, to_page.apply_aabb(*frame), pen.stroke());
+                if let Some((frame, pen)) = pass.frame {
+                    stroke_rect(&mut surface, to_page.apply_aabb(frame), pen.stroke());
+                }
             }
             for cluster in &self.callouts {
                 draw_callout(&mut surface, &mut text, cluster, to_page, k);
@@ -1104,14 +1120,13 @@ mod tests {
         };
         let sheet = layout_sheet(&drawing, layout, &korean);
         assert_eq!((Some(sheet.bbox), layout.bbox), (layout.bbox, Some(frame)));
-        // The line through the viewport, clipped to it, below the sheet's own (empty) pass.
+        // The line through the viewport, clipped to it with its frame, below the sheet's own pass.
         let passes: Vec<_> = sheet
             .passes
             .iter()
-            .map(|p| (p.clip, p.shapes.len()))
+            .map(|p| (p.clip, p.shapes.len(), p.frame.is_some()))
             .collect();
-        assert_eq!(passes, [(Some(frame), 1), (None, 0)]);
-        assert_eq!(sheet.frames.len(), 1);
+        assert_eq!(passes, [(Some(frame), 1, true), (None, 0, false)]);
         assert_eq!(sheet.fields[1].value, "A1");
         let (captions, ..) = labels(sheet);
         assert_eq!(captions, ["파일", "배치", "단위", "축척"]);

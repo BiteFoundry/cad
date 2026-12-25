@@ -283,10 +283,23 @@ struct Hit<'a> {
 
 impl<'a> Hit<'a> {
     /// A leaf `on_view` places in the picked space, where `bbox` holds what shows of it. The leaf
-    /// keeps its own placement, which its length and area are measured in.
-    fn of_leaf(leaf: VisitedLeaf<'a>, at: Point, on_view: Affine2d, bbox: Aabb) -> Self {
+    /// keeps its own placement, which its length and area are measured in. When `clip` is given
+    /// (a Paper Space viewport), distance is measured strictly to the portion visible inside it.
+    fn of_leaf(
+        leaf: VisitedLeaf<'a>,
+        at: Point,
+        on_view: Affine2d,
+        bbox: Aabb,
+        clip: Option<Aabb>,
+    ) -> Self {
+        let distance = match clip {
+            Some(clip) => {
+                geom::point_to_entity_distance_clipped(at, &leaf.entity.kind, on_view, clip)
+            }
+            None => geom::point_to_entity_distance(at, &leaf.entity.kind, on_view),
+        };
         Self {
-            distance: geom::point_to_entity_distance(at, &leaf.entity.kind, on_view),
+            distance,
             handle: leaf.entity.handle,
             kind: &leaf.entity.kind,
             xform: leaf.xform,
@@ -330,14 +343,14 @@ pub fn pick_entity(
                 let bbox = bbox.and_then(|bbox| intersect_aabb(bbox, r));
                 let is_seen = is_shown(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer);
                 if let Some(bbox) = bbox.filter(|_| is_seen) {
-                    hits.push(Hit::of_leaf(leaf, at, on_paper, bbox));
+                    hits.push(Hit::of_leaf(leaf, at, on_paper, bbox, Some(r)));
                 }
             });
         }
         walk_layout_viewport(&tab.drawing, layout, near, 0.0, &mut |leaf| {
             if is_shown(&leaf.style) {
                 let (on_paper, bbox) = (leaf.xform, leaf.world_bbox);
-                hits.push(Hit::of_leaf(leaf, at, on_paper, bbox));
+                hits.push(Hit::of_leaf(leaf, at, on_paper, bbox, None));
             }
         });
     } else if let Some(report) = tab.diff_for(shown.mode) {
@@ -362,7 +375,7 @@ pub fn pick_entity(
         walk_viewport(&tab.drawing, near, 0.0, &mut |leaf| {
             if is_shown(&leaf.style) {
                 let (on_model, bbox) = (leaf.xform, leaf.world_bbox);
-                hits.push(Hit::of_leaf(leaf, at, on_model, bbox));
+                hits.push(Hit::of_leaf(leaf, at, on_model, bbox, None));
             }
         });
     }

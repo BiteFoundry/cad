@@ -1047,6 +1047,101 @@ pub fn select_hatch_loops(style: HatchStyle, loops: &[HatchLoop]) -> Vec<usize> 
         .collect()
 }
 
+/// Part of the segment `a`-`b` inside `r` (Liang-Barsky).
+pub(crate) fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)> {
+    let d = Point::new(b.x - a.x, b.y - a.y);
+    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+    for (d, lo, hi) in [
+        (d.x, r.min_x - a.x, r.max_x - a.x),
+        (d.y, r.min_y - a.y, r.max_y - a.y),
+    ] {
+        if d == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (enter, leave) = if d > 0.0 {
+            (lo / d, hi / d)
+        } else {
+            (hi / d, lo / d)
+        };
+        (from, to) = (from.max(enter), to.min(leave));
+    }
+    let at = |t: f64| Point::new(a.x + t * d.x, a.y + t * d.y);
+    (from <= to).then(|| {
+        (
+            if from > 0.0 { at(from) } else { a },
+            if to < 1.0 { at(to) } else { b },
+        )
+    })
+}
+
+/// True when the center of `bbox` lies inside (or on the boundary of) `clip`.
+/// Shared by viewport `CADV` packing and viewport picking so both agree on which texts show.
+pub(crate) fn bbox_center_in(bbox: Aabb, clip: Aabb) -> bool {
+    let middle = Point::new(
+        (bbox.min_x + bbox.max_x) / 2.0,
+        (bbox.min_y + bbox.max_y) / 2.0,
+    );
+    clip.intersects(Aabb::from_point(middle))
+}
+
+/// Shortest Euclidean distance from `query` (inside `clip`) to the portion of `kind` actually
+/// visible inside `clip`. Returns `f64::INFINITY` when the entity is clipped away completely.
+pub fn point_to_entity_distance_clipped(
+    query: Point,
+    kind: &EntityKind,
+    xform: Affine2d,
+    clip: Aabb,
+) -> f64 {
+    if matches!(kind, EntityKind::Text { .. }) {
+        let Some(bbox) = entity_bbox(kind, xform) else {
+            return f64::INFINITY;
+        };
+        if !bbox_center_in(bbox, clip) {
+            return f64::INFINITY;
+        }
+        return point_to_entity_distance(query, kind, xform);
+    }
+    let mut segs = Vec::new();
+    match kind {
+        EntityKind::Hatch { style, loops, .. } => {
+            let selected = select_hatch_loops(*style, loops);
+            segs.extend(selected.iter().flat_map(|&i| loop_segs(&loops[i], xform)));
+            if contains(&segs, query) {
+                return 0.0;
+            }
+        }
+        _ => for_each_seg(kind, xform, &mut |s| segs.push(s)),
+    }
+    let mut best = f64::INFINITY;
+    for seg in segs {
+        match seg {
+            Seg::Line(a, b) => {
+                if let Some((ca, cb)) = clip_segment(a, b, clip) {
+                    best = best.min(Seg::Line(ca, cb).distance(query));
+                }
+            }
+            Seg::Arc(arc) => {
+                let abox = arc.bbox();
+                if aabb_contains(clip, abox, 0.0) {
+                    best = best.min(arc.distance(query));
+                } else if abox.intersects(clip) {
+                    let chord_err = (clip.max_side().min(abox.max_side()) * 1e-4).max(1e-6);
+                    let pts = arc.flatten(chord_err);
+                    for w in pts.windows(2) {
+                        if let Some((ca, cb)) = clip_segment(w[0], w[1], clip) {
+                            best = best.min(Seg::Line(ca, cb).distance(query));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Shortest Euclidean distance from world `query` point to a transformed leaf `EntityKind`.
 /// 0 inside a hatch's filled region or a text box; infinite for `Insert` and empty geometry.
 pub fn point_to_entity_distance(query: Point, kind: &EntityKind, xform: Affine2d) -> f64 {

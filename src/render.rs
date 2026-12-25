@@ -329,6 +329,7 @@ pub fn pack_layout_viewport_cadv(
                     packer.add_clipped(&shape, 0, Some(vp.clip_rect));
                 }
             });
+            packer.next_layer();
         }
         // The frame is on the viewport's own layer, which hides it and not what it shows.
         let style = spatial::resolve_effective_style(drawing, &vp.style, None);
@@ -345,6 +346,7 @@ pub fn pack_layout_viewport_cadv(
                 closed: true,
             };
             packer.add(&Shape::plain(&frame, Affine2d::IDENTITY, &style), 0);
+            packer.next_layer();
         }
     }
     spatial::walk_layout_viewport(drawing, layout, view, min_extent, &mut |leaf| {
@@ -894,35 +896,7 @@ fn add_contour(path: &mut PathBuilder, pts: &[Point], closed: bool) {
     }
 }
 
-/// Part of the segment `a`-`b` inside `r`.
-fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)> {
-    let d = Point::new(b.x - a.x, b.y - a.y);
-    let (mut from, mut to) = (0.0_f64, 1.0_f64);
-    for (d, lo, hi) in [
-        (d.x, r.min_x - a.x, r.max_x - a.x),
-        (d.y, r.min_y - a.y, r.max_y - a.y),
-    ] {
-        if d == 0.0 {
-            if lo > 0.0 || hi < 0.0 {
-                return None;
-            }
-            continue;
-        }
-        let (enter, leave) = if d > 0.0 {
-            (lo / d, hi / d)
-        } else {
-            (hi / d, lo / d)
-        };
-        (from, to) = (from.max(enter), to.min(leave));
-    }
-    let at = |t: f64| Point::new(a.x + t * d.x, a.y + t * d.y);
-    (from <= to).then(|| {
-        (
-            if from > 0.0 { at(from) } else { a },
-            if to < 1.0 { at(to) } else { b },
-        )
-    })
-}
+use crate::geom::clip_segment;
 
 /// Part of the closed polygon `pts` inside `r` (Sutherland-Hodgman). Loops cut one by one fill
 /// the same area under the even-odd rule as the uncut loops do inside `r`.
@@ -1249,6 +1223,11 @@ impl<'a> CadvPacker<'a> {
         })
     }
 
+    /// Start a new draw layer so subsequent segments never merge into earlier style buckets.
+    fn next_layer(&mut self) {
+        self.style_ids.clear();
+    }
+
     fn add(&mut self, shape: &Shape, diff_state: u8) {
         self.add_clipped(shape, diff_state, None);
     }
@@ -1264,11 +1243,8 @@ impl<'a> CadvPacker<'a> {
         };
         if shape.is_text() {
             let is_inside = clip.is_none_or(|clip| {
-                let bbox = geom::entity_bbox(shape.kind, shape.xform);
-                bbox.is_some_and(|b| {
-                    let middle = Point::new((b.min_x + b.max_x) / 2.0, (b.min_y + b.max_y) / 2.0);
-                    clip.intersects(Aabb::from_point(middle))
-                })
+                geom::entity_bbox(shape.kind, shape.xform)
+                    .is_some_and(|b| geom::bbox_center_in(b, clip))
             });
             if is_inside {
                 self.add_text(shape, to_local, diff_state);

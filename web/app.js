@@ -1827,6 +1827,7 @@ function renderDiffBar(tab) {
     .map((status) => el("span", { className: status, textContent: `${diffLabel(status)} ${num(summary[status])}` }));
   if (!counts.length) counts.push(el("span", { className: "none", textContent: t("noChanges") }));
   $("diff-counts").replaceChildren(...counts);
+  $("diff-toggle").disabled = !tab.info.world_bbox;
   $("diff-toggle").setAttribute("aria-pressed", tab.layout === "Model" && tab.mode === "diff");
   $("cluster-label").textContent = `${tab.cluster < 0 ? "–" : tab.cluster + 1} / ${clusters.length}`;
   $("cluster-prev").disabled = $("cluster-next").disabled = clusters.length === 0;
@@ -2003,6 +2004,8 @@ function setLayout(tab, nextLayout, focusBox = null) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   draft = [];
   ruler = newRuler();
+  hover = null;
+  lastPointer = null;
   snap = null;
   tab.picked = null;
   tab.selectedId = null;
@@ -2015,6 +2018,7 @@ function setLayout(tab, nextLayout, focusBox = null) {
   tab.fitScale = cached?.fitScale ?? home.scale;
   // A jump keeps the turn of the space it goes to, never that of the one it leaves.
   Object.assign(tab.cam, focusBox ? fitCam(focusBox, 1.08, home.rot) : home);
+  showCoords(tab);
   renderLayoutTabs(tab);
   renderTools();
   renderDiffBar(tab);
@@ -2908,6 +2912,7 @@ $("layer-filter").addEventListener("input", () => renderLayers(cur()));
 $("iso-clear").addEventListener("click", () => toggleIsolation(cur().isolated.name));
 $("diff-toggle").addEventListener("click", () => {
   const tab = cur();
+  if (!tab.info.world_bbox) return;
   if (tab.layout !== "Model") {
     // From a layout the button leads to the diff, which is of Model Space.
     tab.mode = "diff";

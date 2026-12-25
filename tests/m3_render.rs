@@ -849,6 +849,174 @@ fn cadv_layout_cuts_model_space_at_its_viewport_below_the_sheet() {
 }
 
 #[test]
+fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style() {
+    let red = Rgba::rgb(0xFF, 0x00, 0x00);
+    let green = Rgba::rgb(0x00, 0xFF, 0x00);
+    let rect = |x0, y0, x1, y1| HatchLoop {
+        is_external: true,
+        is_outermost: true,
+        polyline: Some(
+            vec![
+                (Point::new(x0, y0), 0.0),
+                (Point::new(x1, y0), 0.0),
+                (Point::new(x1, y1), 0.0),
+                (Point::new(x0, y1), 0.0),
+            ]
+            .into(),
+        ),
+        edges: Vec::new().into(),
+        closed: true,
+    };
+    let on = |layer: &str, color: Rgba| RawStyle {
+        layer: SmolStr::new(layer),
+        color: ColorSpec::Fixed(color),
+        ..Default::default()
+    };
+    let mut drawing = drawing_of(&[("A", true), ("B", true), ("VP", true)], Vec::new());
+    // Model Space: red A line + fill + text first, then green B line + fill + text.
+    drawing.entities = vec![
+        CadEntity {
+            handle: 1,
+            style: on("A", red),
+            visible: true,
+            kind: EntityKind::Line {
+                a: Point::new(32.0, 35.0),
+                b: Point::new(42.0, 35.0),
+            },
+        },
+        CadEntity {
+            handle: 2,
+            style: on("B", green),
+            visible: true,
+            kind: EntityKind::Line {
+                a: Point::new(35.0, 50.0),
+                b: Point::new(65.0, 50.0),
+            },
+        },
+        CadEntity {
+            handle: 3,
+            style: on("B", green),
+            visible: true,
+            kind: EntityKind::Hatch {
+                style: HatchStyle::Normal,
+                loops: vec![rect(40.0, 45.0, 60.0, 55.0)].into(),
+                solid: true,
+                pattern: SmolStr::new("SOLID"),
+                acadrust_area: None,
+            },
+        },
+        CadEntity {
+            handle: 4,
+            style: on("B", green),
+            visible: true,
+            kind: EntityKind::Text {
+                pos: Point::new(45.0, 50.0),
+                height: 4.0,
+                rotation: 0.0,
+                align: TextAlign::default(),
+                content: SmolStr::new("MODEL"),
+                is_mtext: false,
+            },
+        },
+    ];
+    // Paper Space: red A line + fill + text overlapping the green Model Space geometry.
+    drawing.layouts = vec![LayoutSpace {
+        name: SmolStr::new("Sheet"),
+        tab_order: 1,
+        viewports: vec![LayoutViewport {
+            handle: 10,
+            style: RawStyle {
+                layer: SmolStr::new("VP"),
+                ..Default::default()
+            },
+            visible: true,
+            clip_rect: Aabb::new(30.0, 30.0, 70.0, 70.0),
+            model_to_paper: Affine2d::IDENTITY,
+            frozen_layers: Vec::new(),
+            active: true,
+        }],
+        entities: vec![
+            CadEntity {
+                handle: 52,
+                style: on("A", red),
+                visible: true,
+                kind: EntityKind::Line {
+                    a: Point::new(40.0, 50.0),
+                    b: Point::new(60.0, 50.0),
+                },
+            },
+            CadEntity {
+                handle: 53,
+                style: on("A", red),
+                visible: true,
+                kind: EntityKind::Hatch {
+                    style: HatchStyle::Normal,
+                    loops: vec![rect(42.0, 46.0, 58.0, 54.0)].into(),
+                    solid: true,
+                    pattern: SmolStr::new("SOLID"),
+                    acadrust_area: None,
+                },
+            },
+            CadEntity {
+                handle: 54,
+                style: on("A", red),
+                visible: true,
+                kind: EntityKind::Text {
+                    pos: Point::new(45.0, 50.0),
+                    height: 4.0,
+                    rotation: 0.0,
+                    align: TextAlign::default(),
+                    content: SmolStr::new("PAPER"),
+                    is_mtext: false,
+                },
+            },
+        ],
+        ..Default::default()
+    }];
+    index_drawing(&mut drawing);
+    let q = ViewportQuery {
+        view: Aabb::new(0.0, 0.0, 100.0, 100.0),
+        px_w: 1000,
+        px_h: 1000,
+        visible_layers: None,
+        overscan: 1.0,
+    };
+    let cadv = parse(&pack_layout_viewport_cadv(
+        &drawing,
+        &drawing.layouts[0],
+        &q,
+    ));
+    // Every segment from Paper Space (layer 0, red) must come strictly after Model Space (layer 1,
+    // green) and the viewport frame (layer 2, VP), never merged back into Model's red style bucket.
+    let seg_layers: Vec<u16> = cadv
+        .segs
+        .iter()
+        .map(|&(_, id)| cadv.styles[id as usize].layer_id)
+        .collect();
+    let last_model_green = seg_layers.iter().rposition(|&l| l == 1).unwrap();
+    let last_frame = seg_layers.iter().rposition(|&l| l == 2).unwrap();
+    let first_paper_red = seg_layers
+        .iter()
+        .enumerate()
+        .find(|&(i, &l)| i > last_model_green && l == 0)
+        .map(|(i, _)| i)
+        .unwrap();
+    assert!(
+        first_paper_red > last_frame && last_frame > last_model_green,
+        "expected model ({last_model_green}) < frame ({last_frame}) < paper ({first_paper_red}); seg_layers={seg_layers:?}"
+    );
+    // Paper fill and text also come strictly after Model fill and text.
+    let fill_layers: Vec<u16> = cadv
+        .fills
+        .iter()
+        .map(|&(id, _)| cadv.styles[id as usize].layer_id)
+        .collect();
+    assert_eq!(fill_layers, [1, 0]);
+    let text_labels: Vec<&str> = cadv.texts.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(text_labels, ["MODEL", "PAPER"]);
+}
+
+#[test]
 fn cadv_turns_mirrored_text_readable_in_place() {
     let mut drawing = drawing_of(&[("0", true)], Vec::new());
     drawing.blocks.push(cad::model::BlockDef {

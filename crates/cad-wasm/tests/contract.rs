@@ -666,6 +666,36 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
             .unwrap()
             .starts_with(b"%PDF-")
     );
+
+    // Entities clipped away by the viewport must not be picked from inside it:
+    // - text whose midpoint lies outside the viewport (hidden in CADV)
+    // - diagonal line whose bbox overlaps the viewport corner while the segment stays outside
+    // - arc whose bbox overlaps the corner while the curve stays outside
+    let clipped_model = "\
+        0 LINE\n5 A1\n8 WALL\n10 80\n20 10\n11 100\n21 10\n\
+        0 TEXT\n5 A2\n8 NOTE\n10 88\n20 10\n40 4\n1 HIDDEN\n\
+        0 LINE\n5 A3\n8 DIAG\n10 80.4\n20 50\n11 100.4\n21 30\n\
+        0 ARC\n5 A4\n8 CURVE\n10 94\n20 44\n40 5\n50 180\n51 270";
+    let clipped_tab = open(&mut ws, "clipped.dxf", &sheet_dxf(clipped_model));
+    let pick_tol = |x: f64, y: f64, tol: f64| {
+        ws.pick_json(Some(&clipped_tab), x, y, tol, None, None, Some("Sheet"))
+            .unwrap()["hit"]
+            .clone()
+    };
+    // Viewport maps Model x=[10,90], y=[-40,40] onto Paper [30,70] x [30,70].
+    // A1 maps to Paper (65,55)-(70,55); A2 text starts at (69,55) with center > 70 (not drawn).
+    let near_edge = pick_tol(69.5, 55.2, 0.6);
+    assert_eq!(
+        near_edge["handle"], "A1",
+        "clipped-out text A2 must not shadow visible line A1: {near_edge}"
+    );
+    // A3 diagonal maps to Paper (65.2,75)-(75.2,65) (x+y=140.2 > 140) and A4 arc has closest
+    // point (70.23,70.23): both stay outside [30,70]^2 despite AABB overlap and dist < 0.6.
+    let corner = pick_tol(69.9, 69.9, 0.6);
+    assert!(
+        corner.is_null(),
+        "off-viewport diagonal A3 / arc A4 must not be picked: {corner}"
+    );
 }
 
 #[test]
