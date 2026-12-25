@@ -52,6 +52,7 @@ use crate::workspace::{
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const CADV_JS: &str = include_str!("../web/cadv.js");
+const GEOM2D_JS: &str = include_str!("../web/geom2d.js");
 const APP_JS: &str = include_str!("../web/app.js");
 const I18N_JS: &str = include_str!("../web/i18n.js");
 const TRANSPORT_JS: &str = include_str!("../web/transport.js");
@@ -170,6 +171,10 @@ fn page_routes(token: &str, config: &HardenedServeConfig) -> Router {
         .route("/", get(move || async move { (index_headers, index) }))
         .route("/styles.css", asset("text/css; charset=utf-8", STYLES_CSS))
         .route("/cadv.js", asset("text/javascript; charset=utf-8", CADV_JS))
+        .route(
+            "/geom2d.js",
+            asset("text/javascript; charset=utf-8", GEOM2D_JS),
+        )
         .route("/app.js", asset("text/javascript; charset=utf-8", APP_JS))
         .route("/i18n.js", asset("text/javascript; charset=utf-8", I18N_JS))
         .route(

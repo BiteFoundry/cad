@@ -1,4 +1,7 @@
 import { clipSegment, parseCadv } from "./cadv.js";
+import {
+  fitCameraBox, gridStepForScale, normalizeRot, rotatedWorldSize, snapToSegments, toScreenPoint, toWorldPoint,
+} from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, locale, setLang, t } from "./i18n.js";
 import { createTransport } from "./transport.js";
 
@@ -8,6 +11,10 @@ const SETTLE_MS = 120;
 const FLY_MS = 300;
 const CLICK_SLOP_PX = 4;
 const PICK_TOL_PX = 6;
+/** How near an end or a middle of linework takes a point, how much nearer a middle has to be than an end, and how near the first point closes a measured loop. */
+const SNAP_PX = 10;
+const SNAP_END_BIAS_PX = 2;
+const QUARTER_TURN = Math.PI / 2;
 /** Capital height per em and descender depth in text heights, as in src/render.rs. */
 const CAP_HEIGHT_EM = 0.72;
 const DESCENDER = 0.35;
@@ -33,6 +40,7 @@ const $ = (id) => document.getElementById(id);
 const stage = $("stage");
 const canvas = $("canvas");
 const overlay = $("overlay");
+const grid = $("grid");
 
 /** What the server has open: `{ tabs, folder }` of /api/workspace. */
 let workspace = { tabs: [], folder: null };
@@ -43,9 +51,19 @@ const cur = () => tabsMap.get(activeTabId) ?? null;
 /** Camera and stage size the canvas was drawn for, and the last decoded viewport for instant theme redraw. */
 let frame = null;
 let lastCadv = null;
-let ruler = [];
+/** The measured chain of world points: open until `finished`, and a loop once `closed`. */
+const newRuler = (points = []) => ({ points, closed: false, finished: false });
+let ruler = newRuler();
 let draft = [];
 let hover = null;
+/** The end or middle of linework that the pointer is on, as resolvePoint gives it, or null. */
+let snap = null;
+let gridOn = true;
+try {
+  gridOn = localStorage.getItem("cad-grid") !== "off";
+} catch {
+  // Private browsing or blocked storage.
+}
 /** Where and when the middle button last clicked. */
 let lastMidClick = null;
 
@@ -172,27 +190,30 @@ function rows(entries) {
 
 // ── Camera ──────────────────────────────────────────────────────────────────
 
-function toScreen([x, y]) {
-  const { cam } = cur();
-  return [(x - cam.x) * cam.scale + stage.clientWidth / 2, (cam.y - y) * cam.scale + stage.clientHeight / 2];
+function toScreen(point) {
+  return toScreenPoint(point, cur().cam, stage.clientWidth, stage.clientHeight);
 }
-function toWorld([sx, sy]) {
-  const { cam } = cur();
-  return [cam.x + (sx - stage.clientWidth / 2) / cam.scale, cam.y - (sy - stage.clientHeight / 2) / cam.scale];
+function toWorld(point) {
+  return toWorldPoint(point, cur().cam, stage.clientWidth, stage.clientHeight);
 }
 
-/** The camera that shows `box`. */
-function fitCam(box, margin = 1.08) {
-  const { min_x, min_y, max_x, max_y } = box ?? { min_x: 0, min_y: 0, max_x: 1, max_y: 1 };
-  const scale = Math.min(stage.clientWidth / (max_x - min_x), stage.clientHeight / (max_y - min_y)) / margin;
-  // A single point has no size to fit.
-  return { x: (min_x + max_x) / 2, y: (min_y + max_y) / 2, scale: Number.isFinite(scale) && scale > 0 ? scale : 1 };
+/** The camera that shows `box`, turned by `rot`. */
+function fitCam(box, margin = 1.08, rot = 0) {
+  return fitCameraBox(box, stage.clientWidth, stage.clientHeight, margin, rot);
 }
 
 function fitTo(tab, box, margin) {
   if (!cur()) return;
   flight += 1;
-  Object.assign(tab.cam, fitCam(box, margin));
+  Object.assign(tab.cam, fitCam(box, margin, tab.cam.rot));
+  cameraChanged();
+}
+
+/** Turn the view about the stage center, clockwise on screen. */
+function rotateBy(delta) {
+  const { cam } = cur();
+  flight += 1;
+  cam.rot = normalizeRot(cam.rot + delta);
   cameraChanged();
 }
 
@@ -230,8 +251,10 @@ function zoomAt([sx, sy], factor) {
   flight += 1;
   const [x, y] = toWorld([sx, sy]);
   cam.scale = Math.min(Math.max(cam.scale * factor, fitScale * 1e-2), fitScale * 1e6);
-  cam.x = x - (sx - stage.clientWidth / 2) / cam.scale;
-  cam.y = y + (sy - stage.clientHeight / 2) / cam.scale;
+  // The world point under the pointer stays there.
+  const [nowX, nowY] = toWorld([sx, sy]);
+  cam.x += x - nowX;
+  cam.y += y - nowY;
   cameraChanged();
 }
 
@@ -248,10 +271,13 @@ function cameraChanged() {
 
 function frameCoversView() {
   if (!frame) return false;
-  const { cam } = cur();
-  const covers = (axis, size, frameSize) =>
-    Math.abs(cam[axis] - frame[axis]) + size / 2 / cam.scale <= (frameSize * OVERSCAN) / 2 / frame.scale;
-  return covers("x", stage.clientWidth, frame.width) && covers("y", stage.clientHeight, frame.height);
+  const [width, height] = [stage.clientWidth, stage.clientHeight];
+  const [halfW, halfH] = [(frame.width * OVERSCAN) / 2 / frame.scale, (frame.height * OVERSCAN) / 2 / frame.scale];
+  // The drawn bitmap is upright in the world, so a turned view is inside it when its corners are.
+  return [[0, 0], [width, 0], [width, height], [0, height]].every((corner) => {
+    const [x, y] = toWorld(corner);
+    return Math.abs(x - frame.x) <= halfW && Math.abs(y - frame.y) <= halfH;
+  });
 }
 
 let paintQueued = false;
@@ -262,6 +288,7 @@ function requestPaint() {
     paintQueued = false;
     if (!cur()) return;
     placeCanvas();
+    paintGrid();
     paintOverlay();
   });
 }
@@ -273,7 +300,47 @@ function placeCanvas() {
   const left = frame.x - (frame.width * OVERSCAN) / 2 / frame.scale;
   const top = frame.y + (frame.height * OVERSCAN) / 2 / frame.scale;
   const [x, y] = toScreen([left, top]);
-  canvas.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${cam.scale / frame.scale})`;
+  canvas.style.transform = `translate3d(${x}px, ${y}px, 0) rotate(${cam.rot}rad) scale(${cam.scale / frame.scale})`;
+}
+
+function setText(id, text) {
+  if ($(id).textContent !== text) $(id).textContent = text;
+}
+
+/** Draw the grid behind the drawing on whole device pixels, and say in the status bar how wide it is and how far the view is turned. */
+function paintGrid() {
+  const tab = cur();
+  const { cam } = tab;
+  $("rot-pill").hidden = cam.rot === 0;
+  setText("rot-pill", `${num((cam.rot * 180) / Math.PI, 1)}° ×`);
+  const dpr = window.devicePixelRatio;
+  const [width, height] = [Math.round(stage.clientWidth * dpr), Math.round(stage.clientHeight * dpr)];
+  if (grid.width !== width || grid.height !== height) [grid.width, grid.height] = [width, height];
+  const ctx = grid.getContext("2d");
+  ctx.clearRect(0, 0, width, height);
+  if (!gridOn) return;
+  const step = gridStepForScale(cam.scale);
+  setText("grid-step", `${num(step, 9)} ${tab.info.unit}`);
+  const corners = [[0, 0], [stage.clientWidth, 0], [stage.clientWidth, stage.clientHeight], [0, stage.clientHeight]].map(toWorld);
+  const [xs, ys] = [corners.map((p) => p[0]), corners.map((p) => p[1])];
+  const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  ctx.lineWidth = Math.max(1, Math.floor(dpr));
+  const px = (v) => Math.round(v * dpr) + (ctx.lineWidth % 2) / 2;
+  // Minor lines, every fifth one, and the two through the origin of the drawing.
+  const paths = [new Path2D(), new Path2D(), new Path2D()];
+  const line = (i, from, to) => {
+    const [[x0, y0], [x1, y1]] = [toScreen(from), toScreen(to)];
+    const path = paths[i === 0 ? 2 : i % 5 === 0 ? 1 : 0];
+    path.moveTo(px(x0), px(y0));
+    path.lineTo(px(x1), px(y1));
+  };
+  for (let i = Math.ceil(minX / step); i <= maxX / step; i++) line(i, [i * step, minY], [i * step, maxY]);
+  for (let i = Math.ceil(minY / step); i <= maxY / step; i++) line(i, [minX, i * step], [maxX, i * step]);
+  const light = document.documentElement.dataset.theme === "light";
+  paths.forEach((path, i) => {
+    ctx.strokeStyle = light ? `rgb(9 9 11 / ${[0.055, 0.11, 0.2][i]})` : `rgb(255 255 255 / ${[0.045, 0.09, 0.16][i]})`;
+    ctx.stroke(path);
+  });
 }
 
 // ── Canvas ──────────────────────────────────────────────────────────────────
@@ -285,7 +352,9 @@ async function refresh(tab) {
   request?.abort();
   const controller = new AbortController();
   request = controller;
-  const next = { ...tab.cam, width: stage.clientWidth, height: stage.clientHeight };
+  // The bitmap stays upright in the world and is turned on the page, so it covers the box around the turned stage.
+  const [width, height] = rotatedWorldSize(stage.clientWidth, stage.clientHeight, tab.cam.rot);
+  const next = { ...tab.cam, width, height };
   const dpr = window.devicePixelRatio;
   const [halfW, halfH] = [next.width / 2 / next.scale, next.height / 2 / next.scale];
   const params = visibilityParams(tab, {
@@ -401,9 +470,9 @@ function paintOverlay() {
   const nodes = [];
   const path = (points) => points.map((p) => toScreen(p).join(",")).join(" ");
   const rect = (box, name) => {
-    const [x, y] = toScreen([box.min_x, box.max_y]);
-    const [width, height] = [(box.max_x - box.min_x) * cam.scale, (box.max_y - box.min_y) * cam.scale];
-    nodes.push(svg("rect", { x: x - 3, y: y - 3, width: width + 6, height: height + 6, class: name }));
+    const pad = 3 / cam.scale;
+    const [x0, y0, x1, y1] = [box.min_x - pad, box.min_y - pad, box.max_x + pad, box.max_y + pad];
+    nodes.push(svg("polygon", { points: path([[x0, y1], [x1, y1], [x1, y0], [x0, y0]]), class: name }));
   };
 
   if (tab.mode === "diff" && tab.cluster >= 0) rect(tab.info.clusters[tab.cluster], "cluster");
@@ -441,17 +510,64 @@ function paintOverlay() {
     const tag = tab.tool === "polygon" ? "polygon" : "polyline";
     nodes.push(svg(tag, { points: path(hover ? [...draft, hover] : draft), class: "draft" }));
   }
-  if (ruler.length) {
-    const [a, b] = [ruler[0], ruler[1] ?? hover ?? ruler[0]];
-    const [[ax, ay], [bx, by]] = [toScreen(a), toScreen(b)];
+  const measured = rulerPath();
+  if (measured.length) {
+    const [x, y] = toScreen(measured.at(-1));
+    const length = lengthLabel(rulerLength(measured));
     nodes.push(
-      svg("polyline", { points: path([a, b]), class: "ruler" }),
-      svg("circle", { cx: ax, cy: ay, r: 3, class: "ruler" }),
-      svg("circle", { cx: bx, cy: by, r: 3, class: "ruler" }),
-      svg("text", { x: (ax + bx) / 2 + 8, y: (ay + by) / 2 - 8, class: "ruler-label" }, lengthLabel(pathLength([a, b]))),
+      svg(ruler.closed ? "polygon" : "polyline", { points: path(measured), class: "ruler" }),
+      ...measured.map((p) => {
+        const [cx, cy] = toScreen(p);
+        return svg("circle", { cx, cy, r: 3, class: "ruler" });
+      }),
+      svg("text", { x: x + 10, y: y - 10, class: "ruler-label" }, ruler.closed ? `${length} · ${areaLabel(polygonArea(measured))}` : length),
+    );
+  }
+  if (snap) {
+    const [x, y] = toScreen(snap.point);
+    // A square on an end and a triangle on a middle, as in AutoCAD.
+    const mark = snap.kind === "end" ? [[-6, -6], [6, -6], [6, 6], [-6, 6]] : [[0, -7], [7, 5], [-7, 5]];
+    nodes.push(
+      svg("polygon", { points: mark.map(([dx, dy]) => `${x + dx},${y + dy}`).join(" "), class: "snap" }),
+      svg("text", { x: x + 10, y: y + 18, class: "snap-label" }, snap.kind.toUpperCase()),
     );
   }
   overlay.replaceChildren(...nodes);
+}
+
+/** The measured chain with the pointer as its next point while it is open. */
+function rulerPath() {
+  return !ruler.points.length || ruler.finished || !hover ? ruler.points : [...ruler.points, hover];
+}
+
+const rulerLength = (points) => pathLength(ruler.closed ? [...points, points[0]] : points);
+
+/** The status bar shows the measurement under way, or else where the pointer is. */
+function showCoords(tab) {
+  const measured = rulerPath();
+  let text = hover ? `${num(hover[0])}, ${num(hover[1])} ${tab.info.unit}` : "";
+  if (measured.length >= 2) {
+    const [[ax, ay], [bx, by]] = measured.slice(-2);
+    const angle = ((Math.atan2(by - ay, bx - ax) * 180) / Math.PI + 360) % 360;
+    text = `L ${lengthLabel(rulerLength(measured))} · `
+      + (ruler.closed ? `A ${areaLabel(polygonArea(measured))}` : `ΔX ${num(bx - ax)} · ΔY ${num(by - ay)} · ∠ ${num(angle, 1)}°`);
+  }
+  $("coords").textContent = text;
+}
+
+function finishRuler() {
+  if (ruler.finished || ruler.points.length < 2) return;
+  ruler.finished = true;
+  showCoords(cur());
+  requestPaint();
+}
+
+/** The world point that a pointer at `screenPt` means: an end or a middle of linework near it while measuring or drawing a defect. */
+function resolvePoint(tab, screenPt, suspendSnap) {
+  const world = toWorld(screenPt);
+  const snaps = !suspendSnap && frame && lastCadv && tab.tool !== "select";
+  const hit = snaps ? snapToSegments(world, lastCadv, SNAP_PX / tab.cam.scale, SNAP_END_BIAS_PX / tab.cam.scale) : null;
+  return hit ?? { point: world, kind: null };
 }
 
 function pathLength(points) {
@@ -483,8 +599,10 @@ function areaLabel(area) {
 // ── Pointer and keyboard ────────────────────────────────────────────────────
 
 const pointers = new Map();
-/** The single-pointer gesture in progress: a pan, or moving a vertex of the selected defect. */
+/** The single-pointer gesture in progress: a pan, a turn of the view, or moving a vertex of the selected defect. */
 let drag = null;
+/** Whether the pointer that just went up was a still left click in the measure tool. The click event after it takes the point. */
+let measureTap = false;
 
 const eventPoint = (e) => {
   const box = stage.getBoundingClientRect();
@@ -501,18 +619,22 @@ stage.addEventListener("pointerdown", (e) => {
     return;
   }
   const { vertex, id } = e.target.dataset;
-  drag = { start: eventPoint(e), moved: false, vertex: tab.tool === "select" && canEditMarkup(tab) ? vertex : undefined, id, button: e.button };
+  // Alt with the left button turns the view, or without a move takes the point as it is, off any snap.
+  const mode = e.altKey && e.button === 0 ? "rotate" : "pan";
+  drag = { start: eventPoint(e), moved: false, mode, vertex: mode === "pan" && tab.tool === "select" && canEditMarkup(tab) ? vertex : undefined, id, button: e.button };
 });
 
 stage.addEventListener("pointermove", (e) => {
   const tab = cur();
   if (!tab) return;
   const at = eventPoint(e);
-  hover = toWorld(at);
-  $("coords").textContent = `${num(hover[0])}, ${num(hover[1])} ${tab.info.unit}`;
+  const resolved = resolvePoint(tab, at, e.altKey);
+  hover = resolved.point;
+  snap = resolved.kind ? resolved : null;
+  showCoords(tab);
   const last = pointers.get(e.pointerId);
   if (!last) {
-    if (draft.length || ruler.length === 1) requestPaint();
+    if (tab.tool !== "select") requestPaint();
     return;
   }
   const other = [...pointers].find(([id]) => id !== e.pointerId)?.[1];
@@ -527,7 +649,10 @@ stage.addEventListener("pointermove", (e) => {
   if (!drag.moved && Math.hypot(at[0] - drag.start[0], at[1] - drag.start[1]) < CLICK_SLOP_PX) return;
   drag.moved = true;
   pointers.set(e.pointerId, at);
-  if (drag.vertex === undefined) {
+  if (drag.mode === "rotate") {
+    const angle = ([x, y]) => Math.atan2(y - stage.clientHeight / 2, x - stage.clientWidth / 2);
+    rotateBy(angle(at) - angle(last));
+  } else if (drag.vertex === undefined) {
     pan(at[0] - last[0], at[1] - last[1]);
   } else {
     if (!canEditMarkup(tab)) return;
@@ -543,12 +668,14 @@ stage.addEventListener("pointermove", (e) => {
 function pan(dx, dy) {
   const { cam } = cur();
   flight += 1;
-  cam.x -= dx / cam.scale;
-  cam.y += dy / cam.scale;
+  const [[fromX, fromY], [toX, toY]] = [toWorld([0, 0]), toWorld([dx, dy])];
+  cam.x -= toX - fromX;
+  cam.y -= toY - fromY;
   cameraChanged();
 }
 
 function endPointer(e) {
+  measureTap = false;
   const tab = cur();
   if (!tab) return;
   pointers.delete(e.pointerId);
@@ -558,7 +685,8 @@ function endPointer(e) {
   if (ended.moved) {
     if (ended.vertex !== undefined) renderInspector();
   } else if (ended.button === 0) {
-    click(tab, toWorld(ended.start), ended.id);
+    if (tab.tool === "measure") measureTap = true;
+    else click(tab, resolvePoint(tab, ended.start, ended.mode === "rotate").point, ended.id);
   } else if (ended.button === 1) {
     const [x, y] = ended.start;
     const [last, at] = [lastMidClick, performance.now()];
@@ -571,6 +699,32 @@ function endPointer(e) {
 }
 stage.addEventListener("pointerup", endPointer);
 stage.addEventListener("pointercancel", endPointer);
+
+// A pointerup cannot tell the second click of a double click, and a click can: it counts them in `detail`.
+stage.addEventListener("click", (e) => {
+  const tab = cur();
+  const tapped = measureTap;
+  measureTap = false;
+  if (!tab || !tapped) return;
+  if (e.detail >= 2) {
+    // The first click of the pair took the point already.
+    finishRuler();
+    return;
+  }
+  const { point } = resolvePoint(tab, eventPoint(e), e.altKey);
+  // A tap moves no pointer, so the open end of the chain starts from here.
+  hover = point;
+  const [first] = ruler.points;
+  if (ruler.finished) {
+    ruler = newRuler([point]);
+  } else if (ruler.points.length >= 3 && Math.hypot(point[0] - first[0], point[1] - first[1]) * tab.cam.scale <= SNAP_PX) {
+    Object.assign(ruler, { closed: true, finished: true });
+  } else {
+    ruler.points.push(point);
+  }
+  showCoords(tab);
+  requestPaint();
+});
 
 stage.addEventListener("wheel", (e) => {
   if (!cur()) return;
@@ -591,8 +745,6 @@ function click(tab, at, defectId) {
   if (tab.tool === "select") {
     if (defectId) selectDefect(defectId);
     else run(() => pickAt(tab, at));
-  } else if (tab.tool === "measure") {
-    ruler = ruler.length === 1 ? [ruler[0], at] : [at];
   } else if (tab.tool !== "pan") {
     if (!canEditMarkup(tab)) return;
     draft.push(at);
@@ -627,7 +779,9 @@ function setTool(next) {
   tab.pickSeq += 1;
   tab.tool = next;
   draft = [];
-  ruler = [];
+  ruler = newRuler();
+  snap = null;
+  showCoords(tab);
   renderTools();
   requestPaint();
 }
@@ -651,7 +805,22 @@ function renderTools() {
     button.disabled = !tab || (DEFECT_TOOLS.includes(button.dataset.tool) && !canEditMarkup(tab));
   }
   $("fit").disabled = !tab;
+  $("tool-hint").hidden = tool !== "measure";
+  $("grid-toggle").setAttribute("aria-pressed", gridOn);
+  $("grid-pill").hidden = !tab || !gridOn;
+  if (!tab) $("rot-pill").hidden = true;
   $("reload").disabled = !tab || Boolean(tab.markupLoading || tab.locked);
+}
+
+function toggleGrid() {
+  gridOn = !gridOn;
+  try {
+    localStorage.setItem("cad-grid", gridOn ? "on" : "off");
+  } catch {
+    // Private browsing or blocked storage.
+  }
+  renderTools();
+  requestPaint();
 }
 
 document.addEventListener("keydown", (e) => {
@@ -666,7 +835,7 @@ document.addEventListener("keydown", (e) => {
     toggleInspector();
     return;
   }
-  if (e.target.closest("input, select, textarea")) return;
+  if (e.target.closest("input, select, textarea") || $("cmd-palette").open) return;
   if (e.key === "[") {
     e.preventDefault();
     toggleSidebar();
@@ -680,10 +849,20 @@ document.addEventListener("keydown", (e) => {
   const tab = cur();
   // Escape with the export menu open only closes that.
   if (!tab || $("export-menu").matches(":popover-open")) return;
-  if (e.key === "Enter" && draft.length && !e.target.closest("button")) finishDraft();
+  if (e.key === "Enter" && !e.target.closest("button")) {
+    if (draft.length) finishDraft();
+    else finishRuler();
+  }
+  // By the place of the key, which a Korean input method leaves alone.
+  const key = e.ctrlKey || e.metaKey || e.altKey || e.repeat ? "" : e.code;
+  if (key === "KeyR") rotateBy(e.shiftKey ? -QUARTER_TURN : QUARTER_TURN);
+  if (key === "KeyG" || key === "F7") {
+    e.preventDefault();
+    toggleGrid();
+  }
   if (e.key === "Delete" && tab.selectedId && canEditMarkup(tab)) deleteSelected();
   if (e.key === "Escape") {
-    if (draft.length || ruler.length) {
+    if (draft.length || ruler.points.length) {
       setTool(tab.tool);
     } else {
       tab.searchHit = null;
@@ -1359,14 +1538,16 @@ function activateTab(id, fitInitial = false) {
   pointers.clear();
   drag = null;
   draft = [];
-  ruler = [];
+  ruler = newRuler();
   hover = null;
+  snap = null;
   frame = null;
   lastCadv = null;
   lastMidClick = null;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  grid.getContext("2d").clearRect(0, 0, grid.width, grid.height);
   overlay.replaceChildren();
   activeTabId = id;
   if (scopeOf(wantedScope) === "tab") {
@@ -1945,6 +2126,9 @@ try {
 const COMMANDS = [
   { alias: "ZE", labelKey: "cmdZE", tab: true, run: () => fitTo(cur(), cur().info.world_bbox) },
   { alias: "DI", labelKey: "cmdDI", tab: true, run: () => setTool("measure") },
+  { alias: "GRID", labelKey: "cmdGRID", tab: true, run: toggleGrid },
+  { alias: "ROTATE", labelKey: "cmdROTATE", tab: true, run: () => rotateBy(QUARTER_TURN) },
+  { alias: "ROT0", labelKey: "cmdROT0", tab: true, run: () => rotateBy(-cur().cam.rot) },
   { alias: "LAYISO", labelKey: "cmdLAYISO", tab: true, run: isolatePicked },
   { alias: "LAYON", labelKey: "cmdLAYON", tab: true, run: () => setAllLayers(true) },
   { alias: "LAYOFF", labelKey: "cmdLAYOFF", tab: true, run: () => setAllLayers(false) },
@@ -2027,6 +2211,9 @@ $("defect-toggle").addEventListener("click", () => {
 $("toggle-sidebar").addEventListener("click", toggleSidebar);
 $("finish").addEventListener("click", finishDraft);
 $("fit").addEventListener("click", () => fitTo(cur(), cur().info.world_bbox));
+$("grid-toggle").addEventListener("click", toggleGrid);
+$("rotate").addEventListener("click", (e) => rotateBy(e.shiftKey ? -QUARTER_TURN : QUARTER_TURN));
+$("rot-pill").addEventListener("click", () => rotateBy(-cur().cam.rot));
 $("save").addEventListener("click", () => run(() => save(cur())));
 $("reload").addEventListener("click", () => run(() => loadMarkup(cur())));
 $("layers-on").addEventListener("click", () => setAllLayers(true));

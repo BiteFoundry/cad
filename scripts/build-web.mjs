@@ -19,7 +19,7 @@ const TYPES = {
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "i18n.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),
@@ -76,7 +76,7 @@ function serve(port) {
     }
     // The glue and the .wasm keep their names from build to build, so they are asked for again each time.
     const cache = name.startsWith("fonts/") ? "public, max-age=31536000, immutable"
-      : name.startsWith("samples/") ? "public, max-age=86400" : "public, max-age=0, must-revalidate";
+      : name.startsWith("samples/") && !name.endsWith(".json") ? "public, max-age=86400" : "public, max-age=0, must-revalidate";
     res.writeHead(200, {
       "content-type": TYPES[extname(file)] ?? "application/octet-stream",
       "content-security-policy": CAD_CSP,

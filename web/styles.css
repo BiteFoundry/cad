@@ -472,11 +472,12 @@ summary:hover { color: var(--text); }
 
 /* ── Canvas Area, Floating Dock & Empty State ─────────────────────────────── */
 
-.canvas-area { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--ground); }
+.canvas-area { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--ground); container-type: inline-size; }
 #stage { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: default; }
 #stage[data-tool="measure"], #stage[data-tool="line"], #stage[data-tool="polygon"], #stage[data-tool="point"] { cursor: crosshair; }
 #canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
-#overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+#grid, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+#grid { pointer-events: none; }
 
 #tools {
   position: absolute;
@@ -502,6 +503,16 @@ summary:hover { color: var(--text); }
   box-shadow: var(--dock-shadow);
 }
 #dock { border-radius: 999px; }
+#tool-hint {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--dock-bg);
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--rule);
+  color: var(--secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
 #defect-bar { border-radius: 10px; padding: 4px 6px; gap: 4px; }
 #defect-bar button { padding: 3px 8px; font-size: 11.5px; color: var(--secondary); border-radius: 6px; }
 #defect-bar button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 500; }
@@ -512,18 +523,26 @@ summary:hover { color: var(--text); }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
+  gap: 5px;
   height: 30px;
-  padding: 0;
+  padding: 0 10px;
   border-radius: 999px;
   color: var(--secondary);
+  font-size: 12px;
 }
 .dock-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .dock-btn[aria-pressed="true"]:not(:disabled) {
   background: var(--accent);
   color: var(--accent-ink);
 }
+/* A switch that is on is quieter than the tool in use. */
+#grid-toggle[aria-pressed="true"]:not(:disabled) { background: var(--accent-tint); color: var(--text); }
 .dock-sep { width: 1px; height: 16px; margin: 0 3px; background: var(--rule); }
+/* The dock keeps its icons alone where the drawing is narrow: a phone, or both panels open. */
+@container (max-width: 660px) {
+  .dock-label { display: none; }
+  .dock-btn { width: 30px; padding: 0; }
+}
 
 #toast {
   position: absolute;
@@ -604,6 +623,8 @@ body.is-blank .empty-corner { display: inline-flex; }
 .search-hit { fill: var(--search-fill); stroke: var(--accent); stroke-width: 1.75; }
 .ruler { fill: none; stroke: var(--ruler); stroke-width: 1.75; }
 .ruler-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 5; paint-order: stroke; font-size: 13px; font-weight: 600; }
+.snap { fill: none; stroke: var(--ruler); stroke-width: 1.5; pointer-events: none; }
+.snap-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 4; paint-order: stroke; font-size: 11px; font-weight: 600; pointer-events: none; }
 
 /* ── Inspector ────────────────────────────────────────────────────────────── */
 
@@ -635,6 +656,12 @@ body.is-blank .empty-corner { display: inline-flex; }
 #coords { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #iso-pill { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--text); }
 #iso-pill b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+#grid-pill { flex: none; }
+#grid-pill b { font-weight: 500; color: var(--text); }
+#rot-pill { flex: none; color: var(--text); }
+@media (max-width: 560px) {
+  #grid-pill { display: none; }
+}
 #folder-badge { overflow: hidden; text-overflow: ellipsis; }
 .status-right { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
 

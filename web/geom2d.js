@@ -1,0 +1,73 @@
+// Camera and object-snap math of the 2D view, shared by the page and node --test.
+//
+// A camera is { x, y, scale, rot }: the world point at the stage center, CSS pixels per drawing
+// unit, and how far the view is turned clockwise on screen, in radians. World Y points up.
+
+const TURN = 2 * Math.PI;
+
+/** `rad` within [0, 2π), where a rounding error away from a whole turn is 0. */
+export function normalizeRot(rad) {
+  const r = ((rad % TURN) + TURN) % TURN;
+  return r < 1e-9 || TURN - r < 1e-9 ? 0 : r;
+}
+
+export function toScreenPoint([x, y], cam, stageW, stageH) {
+  const [dx, dy] = [(x - cam.x) * cam.scale, (cam.y - y) * cam.scale];
+  const [cos, sin] = [Math.cos(cam.rot), Math.sin(cam.rot)];
+  return [stageW / 2 + dx * cos - dy * sin, stageH / 2 + dx * sin + dy * cos];
+}
+
+export function toWorldPoint([sx, sy], cam, stageW, stageH) {
+  const [dx, dy] = [sx - stageW / 2, sy - stageH / 2];
+  const [cos, sin] = [Math.cos(cam.rot), Math.sin(cam.rot)];
+  return [cam.x + (dx * cos + dy * sin) / cam.scale, cam.y - (dy * cos - dx * sin) / cam.scale];
+}
+
+/** Width and height of the upright box around a `stageW` by `stageH` rectangle turned by `rot`. */
+export function rotatedWorldSize(stageW, stageH, rot) {
+  const [cos, sin] = [Math.abs(Math.cos(rot)), Math.abs(Math.sin(rot))];
+  return [stageW * cos + stageH * sin, stageW * sin + stageH * cos];
+}
+
+/** The camera turned by `rot` that shows `box`, a drawing bounding box, with `margin` around it. */
+export function fitCameraBox(box, stageW, stageH, margin, rot) {
+  const { min_x, min_y, max_x, max_y } = box ?? { min_x: 0, min_y: 0, max_x: 1, max_y: 1 };
+  const [width, height] = rotatedWorldSize(max_x - min_x, max_y - min_y, rot);
+  const scale = Math.min(stageW / width, stageH / height) / margin;
+  // A single point has no size to fit.
+  return { x: (min_x + max_x) / 2, y: (min_y + max_y) / 2, scale: Number.isFinite(scale) && scale > 0 ? scale : 1, rot };
+}
+
+/** World distance between grid lines at least 36 px apart: the next of 1, 2 or 5 times a power of ten. */
+export function gridStepForScale(scale) {
+  const raw = 36 / scale;
+  const decade = 10 ** Math.floor(Math.log10(raw));
+  // A rounding error above a step still takes that step.
+  return decade * ([1, 2, 5].find((m) => m * decade >= raw * (1 - 1e-9)) ?? 10);
+}
+
+/**
+ * The end or the middle of a segment of the viewport `cadv` nearest to `worldPt` and within
+ * `tolWorld` of it, as `{ point, kind: "end" | "mid" }`, or null. An end is taken unless a
+ * middle is more than `endPriorityWorld` nearer. Curves count as the segments they were drawn with.
+ */
+export function snapToSegments([x, y], cadv, tolWorld, endPriorityWorld) {
+  const { originX, originY, segF32: seg } = cadv;
+  const [px, py] = [x - originX, y - originY];
+  let [endAt, midAt] = [-1, -1];
+  let [endSq, midSq] = [tolWorld * tolWorld, tolWorld * tolWorld];
+  for (let i = 0; i < seg.length; i += 5) {
+    const [x0, y0, x1, y1] = [seg[i], seg[i + 1], seg[i + 2], seg[i + 3]];
+    const d0 = (x0 - px) ** 2 + (y0 - py) ** 2;
+    const d1 = (x1 - px) ** 2 + (y1 - py) ** 2;
+    const dm = ((x0 + x1) / 2 - px) ** 2 + ((y0 + y1) / 2 - py) ** 2;
+    if (d0 <= endSq) [endSq, endAt] = [d0, i];
+    if (d1 <= endSq) [endSq, endAt] = [d1, i + 2];
+    if (dm <= midSq) [midSq, midAt] = [dm, i];
+  }
+  if (endAt >= 0 && (midAt < 0 || Math.sqrt(endSq) <= Math.sqrt(midSq) + endPriorityWorld)) {
+    return { point: [originX + seg[endAt], originY + seg[endAt + 1]], kind: "end" };
+  }
+  if (midAt < 0) return null;
+  return { point: [originX + (seg[midAt] + seg[midAt + 2]) / 2, originY + (seg[midAt + 1] + seg[midAt + 3]) / 2], kind: "mid" };
+}

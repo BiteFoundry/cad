@@ -126,10 +126,12 @@
   </aside>
   <div class="canvas-area">
     <section id="stage" aria-label="Drawing" data-i18n-aria="drawingAria">
+      <canvas id="grid" aria-hidden="true"></canvas>
       <canvas id="canvas"></canvas>
       <svg id="overlay" aria-hidden="true"></svg>
     </section>
     <div id="tools" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
+      <span id="tool-hint" hidden data-i18n="measureHint">Click points · Snap ON · Enter to finish</span>
       <div id="defect-bar" hidden>
         <button data-tool="line" data-i18n="defectLine">Line</button>
         <button data-tool="polygon" data-i18n="defectPolygon">Area</button>
@@ -141,16 +143,28 @@
       <div id="dock">
         <button class="dock-btn" data-tool="select" aria-pressed="true" aria-label="Select · Pan" title="Select · Pan" data-i18n-aria="toolSelect" data-i18n-title="toolSelect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5 6.8 13l1.9-3.6L12.5 8z"/></svg>
+          <span class="dock-label" data-i18n="dockSelect">Select</span>
         </button>
         <button class="dock-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
+          <span class="dock-label" data-i18n="dockMeasure">Measure</span>
         </button>
         <button class="dock-btn" id="defect-toggle" aria-pressed="false" aria-label="Defect markup" title="Defect markup" data-i18n-aria="toolDefect" data-i18n-title="toolDefect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3z"/></svg>
+          <span class="dock-label" data-i18n="dockMarkup">Markup</span>
         </button>
         <span class="dock-sep" aria-hidden="true"></span>
-        <button class="dock-btn" id="fit" aria-label="Zoom extents (ZE)" title="Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
+        <button class="dock-btn" id="grid-toggle" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h11M2.5 10h11M6 2.5v11M10 2.5v11"/></svg>
+          <span class="dock-label" data-i18n="dockGrid">Grid</span>
+        </button>
+        <button class="dock-btn" id="rotate" aria-label="Rotate view 90° (R, Shift reverses)" title="Rotate view 90° (R, Shift reverses)" data-i18n-aria="toolRotate" data-i18n-title="toolRotate">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3"/></svg>
+          <span class="dock-label" data-i18n="dockRotate">Rotate</span>
+        </button>
+        <button class="dock-btn" id="fit" aria-label="Fit · Zoom extents (ZE)" title="Fit · Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
+          <span class="dock-label" data-i18n="dockFit">Fit</span>
         </button>
       </div>
     </div>
@@ -183,6 +197,8 @@
 </main>
 <footer class="statusbar">
   <output id="coords"></output>
+  <span id="grid-pill" hidden><span data-i18n="dockGrid">Grid</span> <b id="grid-step"></b></span>
+  <button id="rot-pill" class="text-btn" hidden aria-label="Reset rotation" title="Reset rotation" data-i18n-aria="rotReset" data-i18n-title="rotReset"></button>
   <span id="iso-pill" hidden><span data-i18n="isoLabel">Isolated</span> <b id="iso-name"></b><button id="iso-clear" class="text-btn" data-i18n="isoClear">Clear</button></span>
   <span id="folder-badge" hidden></span>
   <span class="status-right">
