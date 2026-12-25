@@ -1190,7 +1190,7 @@ body.is-wasm .http-only { display: none !important; }
 .agent-seg button[aria-pressed="true"] { background: var(--accent-signal); color: var(--menu-bg); font-weight: 600; }
 #agent-connect { display: flex; flex-direction: column; gap: 5px; }
 #agent-connect .agent-row { margin: 0; flex-wrap: nowrap; }
-#agent-connect code { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; user-select: all; }
+#agent-connect code { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; user-select: all; line-height: 1.45; }
 #agent-connect .subtle-btn { flex: none; }
 
 /* Agent View: the agent's own viewport floating on the canvas, the pill of a stage that follows it, and the BYOK drawer. */
