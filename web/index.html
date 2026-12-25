@@ -86,6 +86,10 @@
           <span class="tool-label" data-i18n="dockGrid">Grid</span>
           <kbd>G</kbd>
         </button>
+        <button class="tool-btn" id="plot-preview" aria-pressed="false" aria-label="Plot style preview" title="Plot style preview" data-i18n-aria="toolPlot" data-i18n-title="toolPlot">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6V2.5h7V6M4.5 11h-2V6h11v5h-2M4.5 9h7v4.5h-7z"/></svg>
+          <span class="tool-label" data-i18n="dockPlot">Plot</span>
+        </button>
         <button class="tool-btn" id="rotate" aria-label="Rotate view 90° (R, Shift reverses, Alt+drag free)" title="Rotate view 90° (R, Shift reverses, Alt+drag free)" data-i18n-aria="toolRotate" data-i18n-title="toolRotate">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3"/></svg>
           <span class="tool-label" data-i18n="dockRotate">Rotate</span>
@@ -183,6 +187,7 @@
         </div>
         <div class="pane-body">
           <input id="layer-filter" type="search" placeholder="Filter" aria-label="Filter layers" data-i18n-placeholder="layerFilterPlaceholder" data-i18n-aria="layerFilterAria">
+          <p id="missing-refs" class="ref-note" hidden></p>
           <ul id="layers"></ul>
         </div>
       </div>
@@ -393,6 +398,13 @@
   <button role="menuitem" data-kind="sheets_pdf" data-i18n="expSheetsPdf">Split Sheets PDF</button>
   <button role="menuitem" data-kind="sheets_xlsx" data-i18n="expSheetsXlsx">Sheet Register Excel</button>
   <hr>
+  <label class="menu-field">
+    <span data-i18n="plotStyle">Plot style</span>
+    <select id="plot-style"></select>
+  </label>
+  <button role="menuitem" data-action="upload_ctb" data-i18n="uploadCtb">Upload .ctb plot style…</button>
+  <button role="menuitem" id="upload-shx" data-action="upload_shx" data-i18n="uploadShx">Upload .shx font…</button>
+  <hr>
   <button role="menuitem" data-kind="report_docx" data-i18n="expReportDocx">Inspection Report DOCX</button>
   <button role="menuitem" data-kind="report_pdf" data-i18n="expReportPdf">Inspection Report PDF</button>
   <hr class="wasm-only">
@@ -468,5 +480,7 @@
 <input id="pick-file" type="file" accept=".dwg,.dxf,.stl,.step,.stp,.iges,.igs" multiple hidden>
 <input id="pick-folder" type="file" webkitdirectory hidden>
 <input id="pick-markup" type="file" accept=".json,application/json" hidden>
+<input id="pick-ctb" type="file" accept=".ctb,.stb" hidden>
+<input id="pick-shx" type="file" accept=".shx" hidden>
 </body>
 </html>

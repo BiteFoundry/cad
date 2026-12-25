@@ -30,6 +30,10 @@ const DASHES = [[], [6, 3], [8, 2.5, 1, 2.5], [14, 2.5, 3, 2.5], [3, 1.5], [0.5,
 const MIN_POINTS = { point: 1, line: 2, polygon: 3 };
 const DEFECT_TOOLS = ["line", "polygon", "point"];
 const CAD_FILE = /\.(dwg|dxf)$/i;
+/** What a drawing draws with and is sent beside it: plot style tables, SHX fonts, and the images it places. */
+const SIDECAR_FILE = /\.(ctb|shx|png|jpe?g)$/i;
+/** The paper of a plot style preview, in either theme: see CADV_FLAG_PLOT_STYLE in src/render.rs. */
+const PAPER = "#fbfbf8";
 const MODEL_FILE = /\.(stl|step|stp|iges|igs)$/i;
 /** The colour of a part that has none, as in viewer3d.js. */
 const PART_COLOR = [0.72, 0.74, 0.78];
@@ -58,8 +62,10 @@ const canvas = $("canvas");
 const overlay = $("overlay");
 const grid = $("grid");
 
-/** What the server has open: `{ tabs, folder }` of /api/workspace. */
+/** What the server has open: `{ tabs, folder }` of /api/workspace, with its `plot_styles` and `shx_fonts` when it has any. */
 let workspace = { tabs: [], folder: null };
+/** The plot style the drawings are drawn and exported with: "" for their own colours, `monochrome`, `grayscale`, or a `.ctb` table of the workspace. */
+let plotStyle = "";
 /** State of each tab that was shown, by tab id. See createTabState. */
 const tabsMap = new Map();
 let activeTabId = null;
@@ -421,7 +427,7 @@ async function refresh(tab) {
 /** The query of /api/viewport for `view`: a camera and the size of its upright bitmap, which is drawn with overscan. */
 function viewportParams(tab, view, dpr) {
   const [halfW, halfH] = [view.width / 2 / view.scale, view.height / 2 / view.scale];
-  return visibilityParams(tab, {
+  const params = visibilityParams(tab, {
     min_x: view.x - halfW,
     min_y: view.y - halfH,
     max_x: view.x + halfW,
@@ -429,10 +435,19 @@ function viewportParams(tab, view, dpr) {
     px_w: Math.ceil(view.width * OVERSCAN * dpr),
     px_h: Math.ceil(view.height * OVERSCAN * dpr),
   });
+  if (plotStyle) params.set("plot_style", plotStyle);
+  return params;
 }
 
-/** Draw a viewport upright on `target`: the canvas of the stage, or one that is turned onto another canvas afterwards. */
-function draw(cadv, view, dpr, target = canvas, diffFilter = cur().mode === "diff" ? cur().diffStatuses : null) {
+/**
+ * Draw a viewport of `layout` of `tab` upright on `target`: the canvas of the stage, or one that is
+ * turned onto another canvas afterwards. A plot style is drawn on its paper in either theme; any
+ * other drawing is left clear for the stage to show through, unless `opaque` asks for the ground
+ * of the theme below it.
+ */
+function draw(cadv, view, dpr, target = canvas, {
+  tab = cur(), layout = tab.layout, diffFilter = tab.mode === "diff" ? tab.diffStatuses : null, opaque = false,
+} = {}) {
   const width = Math.ceil(view.width * OVERSCAN * dpr);
   const height = Math.ceil(view.height * OVERSCAN * dpr);
   target.width = width;
@@ -440,15 +455,26 @@ function draw(cadv, view, dpr, target = canvas, diffFilter = cur().mode === "dif
   target.style.width = `${width / dpr}px`;
   target.style.height = `${height / dpr}px`;
   const ctx = target.getContext("2d");
+  const light = document.documentElement.dataset.theme === "light";
+  const { plotStyled } = cadv;
+  const ground = plotStyled ? PAPER : getComputedStyle(document.documentElement).getPropertyValue("--ground").trim();
+  if (plotStyled || opaque) {
+    ctx.fillStyle = ground;
+    ctx.fillRect(0, 0, width, height);
+  }
   // Payload coordinates start at the lower left corner of the view without its overscan.
-  drawCadv(ctx, cadv, {
-    width,
-    height,
+  const place = {
     k: view.scale * dpr,
     left: (view.width * (OVERSCAN - 1) * dpr) / 2,
     bottom: (view.height * (OVERSCAN + 1) * dpr) / 2,
+  };
+  if (layout === "Model") drawUnderlays(ctx, tab, cadv, place);
+  drawCadv(ctx, cadv, {
+    width,
+    height,
+    ...place,
     dpr,
-    colors: cadv.styles.map(cssColor),
+    colors: cadv.styles.map((style) => cssColor(style, { light, plotStyled })),
     dashes: DASHES,
     font: FONT,
     capHeightEm: CAP_HEIGHT_EM,
@@ -456,13 +482,88 @@ function draw(cadv, view, dpr, target = canvas, diffFilter = cur().mode === "dif
     linePitch: LINE_PITCH,
     // The status chips of the diff bar hide changes of what was fetched already.
     diffFilter,
+    // A wipeout hides what is below it with the ground it lies on.
+    maskColor: ground,
   });
 }
 
-/** Lift dark linework on dark obsidian, and darken bright linework on light vellum with its hue kept: see adjustCadColor. */
-function cssColor({ r, g, b, a }) {
-  const [red, green, blue] = adjustCadColor(r, g, b, document.documentElement.dataset.theme === "light");
+/**
+ * Lift dark linework on dark obsidian, and darken bright linework on light vellum with its hue kept:
+ * see adjustCadColor. A plot style has set its own ink, and a TrueColor solid fill keeps its colour
+ * on light vellum.
+ */
+function cssColor(style, { light, plotStyled }) {
+  const { r, g, b, a } = style;
+  const [red, green, blue] = plotStyled || (light && style.literalColor) ? [r, g, b] : adjustCadColor(r, g, b, light);
   return `rgb(${red} ${green} ${blue} / ${a / 255})`;
+}
+
+/** The decoded raster image `id` of `tab`: a promise while it is read, and null when it could not be. Once read, the stage is drawn again with it. */
+function underlay(tab, id) {
+  if (!tab.underlays.has(id)) {
+    tab.underlays.set(id, api(`/api/image/${encodeURIComponent(tab.id)}/${id}`)
+      .then((res) => res.blob())
+      .then((blob) => createImageBitmap(blob))
+      .catch(() => null)
+      .then((bitmap) => {
+        tab.underlays.set(id, bitmap);
+        if (bitmap && cur() === tab && lastCadv && frame) draw(lastCadv, frame, window.devicePixelRatio);
+        return bitmap;
+      }));
+  }
+  return tab.underlays.get(id);
+}
+
+/** Draw the raster images of Model Space that are on shown layers, below the linework: pixel (px, py) of an image h pixels high is at origin + u_vec * px + v_vec * (h - py). */
+function drawUnderlays(ctx, tab, cadv, { k, left, bottom }) {
+  const at = ([x, y]) => [left + (x - cadv.originX) * k, bottom - (y - cadv.originY) * k];
+  for (const { id, layer, origin, u_vec: u, v_vec: v, size_px: [w, h], clip } of tab.info.images ?? []) {
+    if (tab.layers.some((l) => l.name === layer && !l.on)) continue;
+    const bitmap = underlay(tab, id);
+    if (!bitmap || bitmap instanceof Promise) continue;
+    ctx.save();
+    if (clip) {
+      ctx.beginPath();
+      clip.forEach((point, i) => ctx[i ? "lineTo" : "moveTo"](...at(point)));
+      ctx.clip();
+    }
+    ctx.setTransform(u[0] * k, -u[1] * k, -v[0] * k, v[1] * k, ...at([origin[0] + v[0] * h, origin[1] + v[1] * h]));
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    ctx.restore();
+  }
+}
+
+/** Draw and export with the plot style `next`: see plotStyle. */
+function setPlotStyle(next) {
+  plotStyle = next;
+  renderPlotStyles();
+  if (cur()) refresh(cur());
+}
+
+/** The plot styles to choose from, and whether one is on. */
+function renderPlotStyles() {
+  const named = [["", t("plotColor")], ["monochrome", t("plotMono")], ["grayscale", t("plotGray")]];
+  const tables = (workspace.plot_styles ?? []).map((name) => [name, name]);
+  $("plot-style").replaceChildren(...[...named, ...tables].map(([value, textContent]) => el("option", { value, textContent })));
+  $("plot-style").value = plotStyle;
+  $("plot-preview").setAttribute("aria-pressed", plotStyle !== "");
+}
+
+/** The Plot button: back to the colours of the drawing, or on with the table its layouts name when the workspace has it, else its first table, else monochrome. */
+function togglePlotPreview() {
+  const tables = workspace.plot_styles ?? [];
+  const own = cur()?.info.default_ctb?.split(/[\\/]/).at(-1).toLowerCase();
+  setPlotStyle(plotStyle ? "" : tables.find((name) => name.toLowerCase() === own) ?? tables[0] ?? "monochrome");
+}
+
+/** Send a `.ctb` table or an `.shx` font to the engine, and draw the drawing in front with it. */
+async function uploadSidecar(route, file) {
+  const form = new FormData();
+  form.append("file", file);
+  const { name } = await apiJson(route, { method: "POST", body: form });
+  applyWorkspace(await apiJson("/api/workspace"));
+  if (route === "/api/plot-style") setPlotStyle(name);
+  else if (cur()) refresh(cur());
 }
 
 // ── SVG overlay ─────────────────────────────────────────────────────────────
@@ -1503,7 +1604,8 @@ async function exportFile(kind) {
   }
   // The drawing PDF is of the space in front.
   const layout = kind === "drawing_pdf" && tab.layout !== "Model" ? tab.layout : null;
-  const query = `kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}${layout ? `&layout=${encodeURIComponent(layout)}` : ""}`;
+  const plot = plotStyle ? `&plot_style=${encodeURIComponent(plotStyle)}` : "";
+  const query = `kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}${layout ? `&layout=${encodeURIComponent(layout)}` : ""}${plot}`;
   const res = await api(`/api/export?${query}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
   download(await res.blob(), layout ? `${stem}-${layout.replace(/[<>:"/\\|?*]+/g, "_")}.pdf` : `${stem}${EXPORTS[kind]}`);
@@ -1821,6 +1923,11 @@ function renderLayers(tab) {
   $("layer-filter").dataset.i18nAria = filterAria;
   $("layer-filter").setAttribute("aria-label", t(filterAria));
   $("layers-on").disabled = $("layers-off").disabled = $("layer-filter").disabled = !tab && !model;
+  // The XREFs and the images that the drawing names and that were not sent with it.
+  const { unresolved_xrefs: xrefs = [], unresolved_images: images = [] } = (!model && tab?.info) || {};
+  const missing = [...new Set([...xrefs.map((xref) => xref.path || xref.block), ...images])];
+  $("missing-refs").hidden = !missing.length;
+  $("missing-refs").textContent = t("missingRefs", { files: missing.join(", ") });
   const filter = $("layer-filter").value.trim().toLowerCase();
   const shown = (model?.parts ?? tab?.layers ?? []).filter((l) => l.name.toLowerCase().includes(filter));
   $("layers").replaceChildren(...shown.map((layer) => {
@@ -2168,6 +2275,8 @@ function createTabState(id, info) {
     agentFocus: null,
     /** Defect ids recently added/edited by the agent (`id -> expiresAt`) for highlight rings. */
     agentNewDefects: new Map(),
+    /** The decoded raster images of the drawing by their id in `info.images`: see underlay. */
+    underlays: new Map(),
     pickSeq: 0,
   };
 }
@@ -2470,6 +2579,7 @@ function applyWorkspace(next) {
   renderTabs();
   renderSide();
   renderScopes();
+  renderPlotStyles();
 }
 
 /** With the tab in front closed, show the one that took its place at `at` of allTabs(), or none. */
@@ -2547,20 +2657,23 @@ let folderSent = Promise.resolve();
 
 /**
  * Open `items`, files with their paths: one as a tab, two as a Diff tab of the older against the
- * newer, and more, or anything with a folder in it, as the folder of the workspace. Resolves to
- * the tab that was opened, or to null for a folder.
+ * newer, and more, or anything with a folder in it, as the folder of the workspace. Drawings that
+ * come with plot style tables, SHX fonts or images are a folder too, which is where their XREFs
+ * and those files are found. Resolves to the tab that was opened, or to null for a folder.
  */
 async function openFiles(items, asFolder = false, folderName, sampleId = null) {
   const cad = items.filter(({ file }) => CAD_FILE.test(file.name));
+  const sidecars = items.filter(({ file }) => SIDECAR_FILE.test(file.name));
   if (!cad.length) throw new Error(t("noCadFiles"));
+  const sent = [...cad, ...sidecars];
   const { openLimit } = transport;
-  if (openLimit !== null && cad.reduce((sum, { file }) => sum + file.size, 0) > openLimit) throw new Error(t("tooLarge"));
-  const folder = asFolder || cad.length > 2;
+  if (openLimit !== null && sent.reduce((sum, { file }) => sum + file.size, 0) > openLimit) throw new Error(t("tooLarge"));
+  const folder = asFolder || cad.length > 2 || sidecars.length > 0;
   const form = new FormData();
   if (folder) {
     form.append("mode", "folder");
     form.append("folder_name", folderName ?? t("openDrawingsFolder", { n: num(cad.length, 0) }));
-    for (const { file, path } of cad) {
+    for (const { file, path } of sent) {
       form.append("paths", path);
       form.append("files", file);
     }
@@ -2573,8 +2686,8 @@ async function openFiles(items, asFolder = false, folderName, sampleId = null) {
   }
   const send = () => apiJson("/api/open", { method: "POST", body: form });
   // Folders go one at a time, since the server keeps the one that arrives last.
-  const sent = folder ? (folderSent = folderSent.then(send, send)) : send();
-  const { opened_tab: opened, workspace: next } = await sent.catch((e) => {
+  const answered = folder ? (folderSent = folderSent.then(send, send)) : send();
+  const { opened_tab: opened, workspace: next } = await answered.catch((e) => {
     throw e.status === 413 ? new Error(t("tooLarge")) : e;
   });
   track("app", sampleId ? `sample:${sampleId}` : folder ? "open:folder" : cad.length === 2 ? "open:diff" : "open:single");
@@ -2678,14 +2791,14 @@ async function openAny(items) {
   const drawings = items.filter(({ file }) => CAD_FILE.test(file.name));
   const models = items.filter(({ file }) => MODEL_FILE.test(file.name));
   // With neither, openFiles says that there is nothing to open.
-  if (drawings.length || !models.length) await openFiles(drawings);
+  if (drawings.length || !models.length) await openFiles(items);
   await open3dFiles(models);
 }
 
 let pickKind = "file";
 function pickFiles(kind) {
   pickKind = kind;
-  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs";
+  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs,.ctb,.shx,.png,.jpg,.jpeg";
   $(kind === "folder" ? "pick-folder" : "pick-file").click();
 }
 
@@ -3023,6 +3136,7 @@ function toggleLang() {
   track("app", `lang:${getLang()}`);
   syncThemeLabels();
   populateKinds();
+  renderPlotStyles();
   renderActiveTab();
   renderAttrs();
   renderSearch();
@@ -3384,14 +3498,75 @@ async function showAgentEvent(event) {
   }
 }
 
-/** The agent's own view of a drawing on the PiP: fetched upright beside the viewport of the stage, then turned as the agent turned it. */
+/** The camera that shows `bbox` of a space of `tab`, or all of that space, on w by h pixels, turned clockwise by `rotation` degrees. */
+function agentCam(tab, layout, bbox, rotation, w, h) {
+  const world = spaceBbox(tab, layout);
+  return fitCameraBox(agentBox(tab, bbox ?? world, layout, world), w, h, 1.08, normalizeRot((rotation ?? 0) * RAD));
+}
+
+/**
+ * Draw a space of `tab` on `target` as an agent frames it: fetched upright beside the viewport of
+ * the stage, on the ground of the theme or the paper of a plot style, then turned as the agent turned
+ * it, with the defects of Model Space in the colour of their kind. The PiP and the capture of
+ * cad_focus share it, each in a `slot` of its own so that neither takes the request of the other.
+ */
+async function render2dFrame(tab, target, { layout, bbox, rotation, width: w, height: h, dpr, slot, drawFocusBox, tone }) {
+  const cam = agentCam(tab, layout, bbox, rotation, w, h);
+  const [width, height] = rotatedWorldSize(w, h, cam.rot);
+  const view = { ...cam, width, height };
+  const [res] = await Promise.all([
+    api(`/api/viewport?${viewportParams({ ...tab, layout }, view, dpr)}`, { slot }),
+    ...(layout === "Model" ? (tab.info.images ?? []).map(({ id }) => underlay(tab, id)) : []),
+  ]);
+  draw(parseCadv(await res.arrayBuffer()), view, dpr, agentBitmap, {
+    tab, layout, diffFilter: tab.mode === "diff" ? tab.diffStatuses : null, opaque: true,
+  });
+  [target.width, target.height] = [Math.round(w * dpr), Math.round(h * dpr)];
+  const ctx = target.getContext("2d");
+  ctx.translate(target.width / 2, target.height / 2);
+  ctx.rotate(cam.rot);
+  ctx.drawImage(agentBitmap, -agentBitmap.width / 2, -agentBitmap.height / 2);
+  const k = cam.scale * dpr;
+  if (drawFocusBox && bbox) {
+    // Where the agent looked or edited, matching the main stage indicator.
+    ctx.strokeStyle = toneColor(tone, getComputedStyle(target).color);
+    ctx.lineWidth = 2 * dpr;
+    ctx.setLineDash([7 * dpr, 4 * dpr]);
+    ctx.strokeRect((bbox.min_x - cam.x) * k, (cam.y - bbox.max_y) * k, (bbox.max_x - bbox.min_x) * k, (bbox.max_y - bbox.min_y) * k);
+    ctx.setLineDash([]);
+  }
+  if (layout !== "Model" || !tab.markup?.file?.defects?.length) return;
+  // The defects of Model Space, so that an agent's edits show here as on the stage.
+  const css = getComputedStyle(document.documentElement);
+  const nowMs = performance.now();
+  for (const defect of tab.markup.file.defects) {
+    const pts = defect.points.map(([x, y]) => [(x - cam.x) * k, (cam.y - y) * k]);
+    const isNew = (tab.agentNewDefects?.get(defect.id) ?? 0) > nowMs;
+    ctx.strokeStyle = ctx.fillStyle = css.getPropertyValue(`--kind-${defect.kind}`).trim() || css.getPropertyValue("--defect").trim();
+    ctx.lineWidth = (isNew ? 3 : 2) * dpr;
+    ctx.beginPath();
+    if (defect.geometry === "point" && pts[0]) {
+      ctx.arc(pts[0][0], pts[0][1], (isNew ? 7 : 5) * dpr, 0, Math.PI * 2);
+    } else if (pts.length >= 2) {
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
+      if (defect.geometry === "polygon") ctx.closePath();
+    }
+    if (defect.geometry !== "line") {
+      ctx.globalAlpha = isNew ? 0.25 : 0.18;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    ctx.stroke();
+  }
+}
+
+/** The agent's own view of a drawing on the PiP. */
 async function pipAgent2d(event) {
   const tab = await drawingState(await agentTabId(event));
   const layout = event.layout || "Model";
   const world = spaceBbox(tab, layout);
   if (!world) return;
-  const bbox = event.bbox ?? world;
-  const mutated = isMutationEvent(event);
   viewer3d.setAgentView(null);
   const pipBox = $("agent-pip");
   pipBox.hidden = false;
@@ -3399,56 +3574,22 @@ async function pipAgent2d(event) {
   setToneClasses(pipBox, tone);
   const pip = $("agent-pip-canvas");
   const [w, h, dpr] = [pip.clientWidth, pip.clientHeight, window.devicePixelRatio || 1];
-  const rot = normalizeRot((event.rotation ?? 0) * RAD);
-  const cam = fitCameraBox(agentBox(tab, bbox, layout, world), w, h, 1.08, rot);
-  const pipQuad = rot !== 0 && w && h ? [[0, 0], [w, 0], [w, h], [0, h]].map((pt) => toWorldPoint(pt, cam, w, h)) : null;
-  setTabAgentFocus(tab, bbox, layout, event, pipQuad);
-  const [width, height] = rotatedWorldSize(w, h, rot);
-  const view = { ...cam, width, height };
-  const res = await api(`/api/viewport?${viewportParams({ ...tab, layout }, view, dpr)}`, { slot: "agent-pip" });
-  draw(parseCadv(await res.arrayBuffer()), view, dpr, agentBitmap, tab.mode === "diff" ? tab.diffStatuses : null);
-  [pip.width, pip.height] = [Math.round(w * dpr), Math.round(h * dpr)];
-  const ctx = pip.getContext("2d");
-  ctx.translate(pip.width / 2, pip.height / 2);
-  ctx.rotate(rot);
-  ctx.drawImage(agentBitmap, -agentBitmap.width / 2, -agentBitmap.height / 2);
-  const k = cam.scale * dpr;
-  if (event.bbox) {
-    // Where the agent looked or edited, matching the main stage indicator.
-    const b = event.bbox;
-    ctx.strokeStyle = toneColor(tone, getComputedStyle(pip).color);
-    ctx.lineWidth = 2 * dpr;
-    ctx.setLineDash([7 * dpr, 4 * dpr]);
-    ctx.strokeRect((b.min_x - cam.x) * k, (cam.y - b.max_y) * k, (b.max_x - b.min_x) * k, (b.max_y - b.min_y) * k);
-    ctx.setLineDash([]);
-  }
-  // Draw Model Space defects inside the PiP too so agent edits show up in both views immediately.
-  if (layout === "Model" && tab.markup?.file?.defects?.length) {
-    const nowMs = performance.now();
-    for (const defect of tab.markup.file.defects) {
-      const pts = defect.points.map(([x, y]) => [(x - cam.x) * k, (cam.y - y) * k]);
-      const isNew = (tab.agentNewDefects?.get(defect.id) ?? 0) > nowMs;
-      ctx.strokeStyle = isNew ? "#ea580c" : "#dc2626";
-      ctx.fillStyle = isNew ? "rgba(234, 88, 12, 0.25)" : "rgba(220, 38, 38, 0.18)";
-      ctx.lineWidth = (isNew ? 3 : 2) * dpr;
-      if (defect.geometry === "point" && pts[0]) {
-        ctx.beginPath();
-        ctx.arc(pts[0][0], pts[0][1], (isNew ? 7 : 5) * dpr, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else if (pts.length >= 2) {
-        ctx.beginPath();
-        ctx.moveTo(pts[0][0], pts[0][1]);
-        for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
-        if (defect.geometry === "polygon") {
-          ctx.closePath();
-          ctx.fill();
-        }
-        ctx.stroke();
-      }
-    }
-  }
-  $("agent-pip-hud").textContent = `${mutated ? `${t("agentBadgeEdited")} · ` : ""}2D · ${Math.round(rot / RAD)}°`;
+  const cam = agentCam(tab, layout, event.bbox, event.rotation, w, h);
+  const pipQuad = cam.rot !== 0 && w && h ? [[0, 0], [w, 0], [w, h], [0, h]].map((pt) => toWorldPoint(pt, cam, w, h)) : null;
+  setTabAgentFocus(tab, event.bbox ?? world, layout, event, pipQuad);
+  await render2dFrame(tab, pip, {
+    layout, bbox: event.bbox, rotation: event.rotation, width: w, height: h, dpr, slot: "agent-pip", drawFocusBox: true, tone,
+  });
+  $("agent-pip-hud").textContent = `${isMutationEvent(event) ? `${t("agentBadgeEdited")} · ` : ""}2D · ${Math.round(cam.rot / RAD)}°`;
+}
+
+/** The PNG of a space of `tab` as cad_focus frames it, in base64: what the PiP shows of it, without the focus box. */
+async function capture2dPng(tab, { layout, bbox, rotation }) {
+  const target = document.createElement("canvas");
+  await render2dFrame(tab, target, {
+    layout, bbox, rotation, width: 960, height: 720, dpr: 1, slot: "agent-capture", drawFocusBox: false,
+  });
+  return target.toDataURL("image/png").split(",")[1];
 }
 
 /** The agent's own view of a model on the PiP, turning to its camera from where it last was. */
@@ -3755,6 +3896,7 @@ function normalizeByokBbox(bbox) {
 /** cad_focus of the page: the event a server would have sent, heard like one, and its frame when one is asked for. */
 async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, note = "" }) {
   let event;
+  let png = null;
   if (camera_3d) {
     if (layout != null || bbox != null || rotation != null) {
       throw new Error("camera_3d cannot be combined with layout, bbox, or rotation");
@@ -3763,14 +3905,14 @@ async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, not
     const model = agentTab3d(event);
     if (!model) throw new Error(file ? `no open 3D model named ${file}` : "no 3D model is open");
     event.model_file = model.file;
+    if (capture && snapAgent(event)) png = captureCanvas.toDataURL("image/png").split(",")[1];
   } else {
-    if (capture) throw new Error("capture is supported with camera_3d only");
     const box = normalizeByokBbox(bbox);
     const tab = await drawingNamed(file);
     if (!spaceBbox(tab, layout || "Model")) throw new Error(`no layout named ${layout}`);
     event = { tool: "cad_focus", file: tab.info.file, tab_id: tab.id, layout, bbox: box, rotation, summary: note };
+    if (capture) png = await capture2dPng(tab, { layout: layout || "Model", bbox: box, rotation });
   }
-  const png = capture && snapAgent(event) ? captureCanvas.toDataURL("image/png").split(",")[1] : null;
   await heardAgent([event]);
   return { json: { focused: true, file: event.file ?? event.model_file, note }, ...(png && { pngBase64: png }) };
 }
@@ -3929,7 +4071,10 @@ async function byokTool(name, args) {
   if (name === "cad_create_3d") return create3dByok(args);
   const tab = await drawingNamed(args.file);
   // Each of these has a tool of its own, so cad_info leaves them out.
-  const { takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], tables = [], ...info } = tab.info;
+  const {
+    takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], diff_by_layer = [], takeoff_delta = null,
+    diff_summary = null, tables = [], ...info
+  } = tab.info;
   const syncRead = (bbox, summary = "", tone) => heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: tab.layout, bbox, summary, tone }]);
   if (name === "cad_info") {
     await syncRead(undefined, tab.info.file);
@@ -3949,7 +4094,7 @@ async function byokTool(name, args) {
   if (name === "cad_diff") {
     const firstBox = clusters[0] ? { min_x: clusters[0].min_x, min_y: clusters[0].min_y, max_x: clusters[0].max_x, max_y: clusters[0].max_y } : undefined;
     await syncRead(firstBox, `${clusters.length} areas`);
-    return { json: { diff_mode: Boolean(info.diff_mode), clusters, text_changes, diff_layers } };
+    return { json: byok.formatDiffResult(tab.info, args) };
   }
   if (name === "cad_grep") {
     const res = await apiJson(`/api/grep?q=${encodeURIComponent(args.query)}&${scopeQuery("tab", tab)}`);
@@ -4047,7 +4192,10 @@ async function start() {
   renderAgentBtn();
   // The engine of the page starts with nothing open, so only a server is asked.
   if (transport.mode === "http") {
-    applyWorkspace(await apiJson("/api/workspace"));
+    const opened = await apiJson("/api/workspace");
+    // What `cad serve --ctb` starts with.
+    plotStyle = opened.plot_style ?? "";
+    applyWorkspace(opened);
     watchAgent();
   }
   const [first] = workspace.tabs;
@@ -4061,6 +4209,7 @@ async function start() {
 applyI18n();
 syncThemeLabels();
 populateKinds();
+renderPlotStyles();
 // A narrow page starts with all of its height for the drawing: the navigation panel opens from its button.
 if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar();
 $("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
@@ -4264,10 +4413,14 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {
     const { action } = item.dataset;
-    item.disabled = action === "download_generated" ? !activeDoc()?.generatedBlob
+    item.disabled = action.startsWith("upload_") ? transport.crashed
+      : action === "download_generated" ? !activeDoc()?.generatedBlob
       : action === "export_markup_json" ? !(tab && (editable || transport.crashed || Boolean(tab.restoreFailed && tab.markup?.file)))
       : !editable || transport.crashed;
   }
+  const fonts = workspace.shx_fonts ?? [];
+  $("upload-shx").textContent = t("uploadShx") + (fonts.length ? ` (${num(fonts.length, 0)})` : "");
+  $("upload-shx").title = fonts.join(", ");
   // The menu hangs below the button, clear of the toolbar that would clip it.
   const button = $("export").getBoundingClientRect();
   e.target.style.top = `${button.bottom + 4}px`;
@@ -4277,7 +4430,9 @@ $("export-menu").addEventListener("click", (e) => {
   const { kind, action } = e.target.dataset;
   if (!kind && !action) return;
   e.currentTarget.hidePopover();
-  if (action === "import_markup_json") $("pick-markup").click();
+  if (action === "upload_ctb") $("pick-ctb").click();
+  else if (action === "upload_shx") $("pick-shx").click();
+  else if (action === "import_markup_json") $("pick-markup").click();
   else if (action === "export_markup_json") run(() => exportMarkupJson(cur()));
   else if (action === "download_generated") download(activeDoc().generatedBlob, cur()?.info.file ?? cur3d().file);
   else run(() => exportFile(kind));
@@ -4287,6 +4442,15 @@ $("pick-markup").addEventListener("change", (e) => {
   e.target.value = "";
   if (picked) run(() => importMarkupJson(cur(), picked));
 });
+for (const [input, route] of [["pick-ctb", "/api/plot-style"], ["pick-shx", "/api/fonts/shx"]]) {
+  $(input).addEventListener("change", (e) => {
+    const [picked] = e.target.files;
+    e.target.value = "";
+    if (picked) run(() => uploadSidecar(route, picked));
+  });
+}
+$("plot-style").addEventListener("change", (e) => setPlotStyle(e.target.value));
+$("plot-preview").addEventListener("click", togglePlotPreview);
 
 $("agent-menu").addEventListener("beforetoggle", (e) => {
   if (e.newState !== "open") return;

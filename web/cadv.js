@@ -27,11 +27,14 @@ export function parseCadv(buffer) {
   const fillCnt = view.getUint32(32, true);
   const textCnt = view.getUint32(36, true);
   const paperStyleStart = view.getUint32(40, true);
+  const passCount = view.getUint32(44, true);
 
   let at = HEADER_BYTES;
   const styles = [];
   for (let i = 0; i < styleCnt; i++, at += STYLE_BYTES) {
     const rgba = view.getUint32(at, true);
+    // The low four bits are the diff status; see STYLE_LITERAL_COLOR and STYLE_MASK in src/render.rs.
+    const state = view.getUint8(at + 9);
     styles.push({
       r: rgba >>> 24,
       g: (rgba >>> 16) & 255,
@@ -39,7 +42,9 @@ export function parseCadv(buffer) {
       a: rgba & 255,
       widthPx: view.getFloat32(at + 4, true),
       dash: view.getUint8(at + 8),
-      diffState: view.getUint8(at + 9),
+      diffState: state & 0x0f,
+      literalColor: Boolean(state & 0x40),
+      isMask: Boolean(state & 0x80),
       layerId: view.getUint16(at + 10, true),
     });
   }
@@ -83,26 +88,43 @@ export function parseCadv(buffer) {
     texts.push({ x, y, height, rot, styleId, hAlign: align & 15, vAlign: align >> 4, text });
   }
 
+  // Where each pass after the first starts, when a wipeout splits the drawing into passes.
+  let passes = null;
+  if (passCount > 0) {
+    passes = [];
+    let lo = 0;
+    for (let i = 0; i < passCount; i++) {
+      const next = u32();
+      if (next <= lo || next >= styleCnt) continue;
+      passes.push([lo, next]);
+      lo = next;
+    }
+    passes.push([lo, styleCnt]);
+  }
+
   return {
-    version, flags, originX, originY, paperStyleStart, styles, segCnt, segF32, segU32, fills, texts,
+    version, flags, plotStyled: Boolean(flags & 2), originX, originY, paperStyleStart, passes,
+    styles, segCnt, segF32, segU32, fills, texts,
   };
 }
 
 /**
  * Draw a parsed CADV payload onto a 2D canvas context. When `paperStyleStart` splits Model Space
  * viewports/frames from direct Paper Space entities, each pass draws fills → segments → texts so
- * opaque Paper Space hatches sit cleanly on top of Model Space lines and texts.
+ * opaque Paper Space hatches sit cleanly on top of Model Space lines and texts. The `passes` of a
+ * drawing with wipeouts are drawn the same way, so that each mask covers the passes before it:
+ * a mask is filled with `maskColor`, the ground the drawing is on.
  *
  * `diffFilter`, when given, is the Set of the diff statuses to draw: what is unchanged is always drawn.
  */
 export function drawCadv(ctx, cadv, {
   width, height, k, left, bottom, dpr, colors, dashes, font, capHeightEm, descender, linePitch,
-  createPath = () => new Path2D(), diffFilter = null,
+  createPath = () => new Path2D(), diffFilter = null, maskColor,
 }) {
   const split = cadv.paperStyleStart > 0 && cadv.paperStyleStart < cadv.styles.length
     ? cadv.paperStyleStart
     : 0;
-  const passes = split ? [[0, split], [split, cadv.styles.length]] : [[0, cadv.styles.length]];
+  const passes = cadv.passes ?? (split ? [[0, split], [split, cadv.styles.length]] : [[0, cadv.styles.length]]);
   const { segF32: xy, segU32: ids } = cadv;
   let segAt = 0;
   const hidden = cadv.styles.map(({ diffState }) =>
@@ -117,7 +139,7 @@ export function drawCadv(ctx, cadv, {
         for (let i = 2; i < loop.length; i += 2) path.lineTo(left + loop[i] * k, bottom - loop[i + 1] * k);
         path.closePath();
       }
-      ctx.fillStyle = colors[styleId];
+      ctx.fillStyle = cadv.styles[styleId].isMask && maskColor ? maskColor : colors[styleId];
       ctx.fill(path, "evenodd");
     }
 

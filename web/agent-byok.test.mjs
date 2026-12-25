@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   BYOK_PROVIDERS,
   BYOK_TOOLS,
+  formatDiffResult,
   loadByokKey,
   parseInlineMarkdown,
   parseMarkdownBlocks,
@@ -106,7 +107,17 @@ test("the providers and the eleven tool schemas are the frozen contract", () => 
       ["cad_info", fileOnly],
       ["cad_takeoff", fileOnly],
       ["cad_lint", fileOnly],
-      ["cad_diff", fileOnly],
+      [
+        "cad_diff",
+        {
+          type: "object",
+          properties: {
+            file,
+            section: { type: "string", enum: ["by_layer", "takeoff_layers", "takeoff_blocks", "clusters", "text_changes"] },
+            offset: { type: "integer" },
+          },
+        },
+      ],
       [
         "cad_tables",
         {
@@ -153,7 +164,7 @@ test("the providers and the eleven tool schemas are the frozen contract", () => 
           required: ["kind", "geometry", "points"],
           properties: {
             file,
-            kind: { type: "string", enum: ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE"] },
+            kind: { type: "string", enum: ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE", "RFI", "RV", "LN"] },
             geometry: { type: "string", enum: ["point", "line", "polygon"] },
             points: {
               type: "array",
@@ -464,6 +475,11 @@ test("Gemini: every schema node of the eleven declarations holds only the keywor
   assert.deepEqual(declarations.map(({ name }) => name), BYOK_TOOLS.map(({ name }) => name));
   assert.equal(declarations.length, 11);
   for (const { name, parameters } of declarations) if (parameters) walk(parameters, name);
+  // cad_diff pages by a flat schema: its section and offset are declared, and nothing is closed off.
+  const diff = declarations.find(({ name }) => name === "cad_diff").parameters;
+  assert.deepEqual(Object.keys(diff.properties), ["file", "section", "offset"]);
+  assert.equal(diff.properties.section.enum.length, 5);
+  assert.doesNotMatch(JSON.stringify(BYOK_TOOLS.find(({ name }) => name === "cad_diff")), /additionalProperties|limit|has_more|next_offset/);
   // cad_create_3d alone has 40 nodes: the walk went below the first level.
   assert.ok(nodes > 100, String(nodes));
   assert.throws(() => walk({ type: "object", properties: { type: { type: "string", const: "box" } } }, "probe"), /probe\.properties\.type\.const/);
@@ -628,6 +644,153 @@ test("maxTurns ends a model that keeps calling tools, and onEvent is optional", 
 
   const quiet = await run("openai", [again(), openaiText("ok")], { onEvent: undefined });
   assert.deepEqual(quiet.result, { text: "ok", turns: 2 });
+});
+
+test("the default maxTurns lets a long review make 24 requests", async () => {
+  const again = () => openaiCalls(["a", "cad_viewer_state", {}]);
+  const { result, calls, events } = await run("openai", Array.from({ length: 24 }, again));
+  assert.deepEqual(result, { text: "", turns: 24 });
+  assert.equal(calls.length, 24);
+  assert.deepEqual(events.at(-1), { type: "error", message: "stopped after 24 turns without a final answer" });
+});
+
+test("OpenAI: an answer cut at the token limit keeps its text, says so, and runs none of its cut tool calls", async () => {
+  const cut = {
+    body: {
+      choices: [
+        {
+          finish_reason: "length",
+          message: {
+            role: "assistant",
+            content: "Review so far: 12 layers changed.",
+            tool_calls: [{ id: "a", type: "function", function: { name: "cad_diff", arguments: '{"section": "text_ch' } }],
+          },
+        },
+      ],
+    },
+  };
+  const { result, calls, events, toolCalls } = await run("openai", [cut]);
+  assert.deepEqual(result, { text: "Review so far: 12 layers changed.", turns: 1 });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(toolCalls, []);
+  assert.deepEqual(events, [
+    { type: "text", text: "Review so far: 12 layers changed." },
+    { type: "error", message: "Model stopped at the output token limit before finishing (finish_reason: length)" },
+  ]);
+  // No request carries max_tokens: gpt-5.2 rejects it.
+  assert.equal("max_tokens" in calls[0].body, false);
+});
+
+/** The /api/info of a Diff tab as src/workspace.rs writes it: 602 text changes, 12 layers of which 9 changed, and quantity deltas. */
+function diffInfo() {
+  const counts = (i) => ({ unchanged: 100 + i, added: i % 4, removed: i % 3, modified: i === 7 ? 40 : 0, layer_changed: 0 });
+  return {
+    file: "plan-rev-b.dxf",
+    old_file: "plan-rev-a.dxf",
+    diff_mode: true,
+    unit: "mm",
+    layers: [{ name: "A-WALL", color: "#ffffff", visible: true }],
+    diff_layers: Array.from({ length: 12 }, (_, i) => ({ name: `L-${i}`, color: "#999999", visible: true })),
+    diff_summary: { unchanged: 1266, added: 18, removed: 12, modified: 40, layer_changed: 0 },
+    diff_by_layer: Array.from({ length: 12 }, (_, i) => ({ ...counts(i), layer: `L-${i}` })),
+    takeoff_delta: {
+      old_file: "plan-rev-a.dxf",
+      new_file: "plan-rev-b.dxf",
+      out_unit: "m",
+      delta_block_instances: -3,
+      delta_length: 12.5,
+      delta_area: -4.25,
+      blocks: [
+        { block_name: "DOOR", layer: "A-DOOR", old_count: 8, new_count: 8, delta: 0 },
+        { block_name: "VALVE", layer: "M-PIPE", old_count: 4, new_count: 2, delta: -2 },
+        { block_name: "LAMP", layer: "E-LITE", old_count: 9, new_count: 14, delta: 5 },
+        { block_name: "SINK", layer: "P-FIXT", old_count: 6, new_count: 0, delta: -6 },
+      ],
+      layers: [
+        { layer: "A-WALL", old_length: 100, new_length: 100, delta_length: 0, old_area: 50, new_area: 50, delta_area: 0 },
+        { layer: "M-PIPE", old_length: 40, new_length: 30.5, delta_length: -9.5, old_area: 0, new_area: 0, delta_area: 0 },
+        { layer: "A-FLOR", old_length: 0, new_length: 0, delta_length: 0, old_area: 20, new_area: 15.75, delta_area: -4.25 },
+        { layer: "E-CABL", old_length: 10, new_length: 32, delta_length: 22, old_area: 0, new_area: 0, delta_area: 0 },
+        { layer: "A-SLAB", old_length: 0, new_length: 0, delta_length: 0, old_area: 9, new_area: 9.5, delta_area: 0.5 },
+      ],
+    },
+    clusters: Array.from({ length: 31 }, (_, i) => ({ id: i, min_x: i * 100, min_y: 0, max_x: i * 100 + 80, max_y: 60, count: 31 - i })),
+    text_changes: Array.from({ length: 602 }, (_, i) => ({
+      kind: i % 2 ? "DIM" : "MTEXT",
+      cluster_id: i % 31,
+      layer: `A-ANNO-${i % 12}`,
+      old_text: `기존 치수 ${1000 + i} — beam schedule note`,
+      new_text: `변경 치수 ${1250 + i} — beam schedule note`,
+      x: 1234.5 + i,
+      y: 987.25,
+      bbox: { min_x: 1200 + i, min_y: 980, max_x: 1300 + i, max_y: 995 },
+    })),
+  };
+}
+
+test("formatDiffResult: the overview of a large diff fits a tool result, with the largest changes first and totals beside them", () => {
+  const info = diffInfo();
+  // What the page answered before paging does not fit.
+  assert.ok(JSON.stringify(info.text_changes).length > 24_000);
+  const overview = formatDiffResult(info);
+  assert.ok(JSON.stringify(overview).length < 24_000, String(JSON.stringify(overview).length));
+  assert.deepEqual(Object.keys(overview), [
+    "diff_mode", "old_file", "new_file", "unit", "summary", "takeoff",
+    "by_layer_total", "by_layer", "takeoff_layers_total", "takeoff_layers", "takeoff_blocks_total", "takeoff_blocks",
+    "clusters_total", "clusters", "text_changes_total", "text_changes",
+  ]);
+  assert.deepEqual(
+    [overview.diff_mode, overview.old_file, overview.new_file, overview.unit, overview.summary],
+    [true, "plan-rev-a.dxf", "plan-rev-b.dxf", "mm", info.diff_summary],
+  );
+  assert.deepEqual(overview.takeoff, {
+    out_unit: "m", delta_block_instances: -3, delta_length: 12.5, delta_area: -4.25, changed_layer_rows: 4, changed_block_rows: 3,
+  });
+  // L-0 neither gained nor lost anything; L-7 changed most.
+  assert.equal(overview.by_layer_total, 11);
+  assert.equal(overview.by_layer.length, 11);
+  assert.deepEqual(overview.by_layer[0], { unchanged: 107, added: 3, removed: 1, modified: 40, layer_changed: 0, layer: "L-7" });
+  const changed = overview.by_layer.map((row) => row.added + row.removed + row.modified + row.layer_changed);
+  assert.deepEqual(changed, [...changed].sort((a, b) => b - a));
+  assert.ok(changed.every((n) => n > 0));
+  // By length first, then by area, whichever way they went.
+  assert.deepEqual(overview.takeoff_layers.map((row) => row.layer), ["E-CABL", "M-PIPE", "A-FLOR", "A-SLAB"]);
+  assert.deepEqual(overview.takeoff_blocks.map((row) => [row.block_name, row.delta]), [["SINK", -6], ["LAMP", 5], ["VALVE", -2]]);
+  assert.deepEqual([overview.clusters_total, overview.clusters.length], [31, 20]);
+  assert.deepEqual([overview.text_changes_total, overview.text_changes.length], [602, 20]);
+  assert.deepEqual(overview.text_changes, info.text_changes.slice(0, 20));
+  // The layer list of the page is not part of the answer.
+  assert.equal("diff_layers" in overview, false);
+  // The drawing that was read is left as it was.
+  assert.deepEqual(info.diff_by_layer.map((row) => row.layer), Array.from({ length: 12 }, (_, i) => `L-${i}`));
+});
+
+test("formatDiffResult: a section is paged 20 rows at a time from its offset", () => {
+  const info = diffInfo();
+  const page = formatDiffResult(info, { section: "text_changes", offset: 20 });
+  assert.deepEqual(Object.keys(page), ["diff_mode", "section", "offset", "total", "rows"]);
+  assert.deepEqual([page.diff_mode, page.section, page.offset, page.total], [true, "text_changes", 20, 602]);
+  assert.deepEqual(page.rows, info.text_changes.slice(20, 40));
+  assert.ok(JSON.stringify(page).length < 24_000);
+  assert.equal(formatDiffResult(info, { section: "text_changes", offset: 600 }).rows.length, 2);
+  assert.deepEqual(formatDiffResult(info, { section: "text_changes", offset: 620 }).rows, []);
+  // Without an offset a section starts at its first row, sorted and filtered as in the overview.
+  const layers = formatDiffResult(info, { section: "by_layer" });
+  assert.deepEqual([layers.offset, layers.total, layers.rows[0].layer], [0, 11, "L-7"]);
+  assert.deepEqual(formatDiffResult(info, { section: "clusters", offset: 20 }).rows.map((row) => row.id), [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
+  assert.deepEqual(formatDiffResult(info, { section: "takeoff_blocks" }).rows.map((row) => row.block_name), ["SINK", "LAMP", "VALVE"]);
+  assert.throws(() => formatDiffResult(info, { section: "layers" }), /unknown section: layers/);
+});
+
+test("formatDiffResult: a drawing that is not compared answers with empty sections", () => {
+  const overview = formatDiffResult({ file: "plan.dxf", diff_mode: false, unit: "mm" });
+  assert.deepEqual(
+    [overview.diff_mode, overview.old_file, overview.summary, overview.takeoff],
+    [false, null, null, null],
+  );
+  for (const section of ["by_layer", "takeoff_layers", "takeoff_blocks", "clusters", "text_changes"]) {
+    assert.deepEqual([overview[`${section}_total`], overview[section]], [0, []]);
+  }
 });
 
 test("keys are kept per provider in the storage given, trimmed, and an empty key forgets", () => {

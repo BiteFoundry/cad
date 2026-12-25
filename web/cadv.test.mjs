@@ -24,7 +24,7 @@ function writer() {
 }
 
 function header(w, {
-  version = 1, flags = 0, origin = [0, 0], counts = [0, 0, 0, 0], paperStyleStart = 0,
+  version = 1, flags = 0, origin = [0, 0], counts = [0, 0, 0, 0], paperStyleStart = 0, passCount = 0,
 } = {}) {
   w.raw(new TextEncoder().encode("CADV"));
   w.u16(version);
@@ -32,7 +32,7 @@ function header(w, {
   origin.forEach(w.f64);
   counts.forEach(w.u32);
   w.u32(paperStyleStart);
-  w.u32(0);
+  w.u32(passCount);
 }
 
 test("parses styles, segments, a hatch hole, and unaligned Korean texts", () => {
@@ -87,9 +87,11 @@ test("parses styles, segments, a hatch hole, and unaligned Korean texts", () => 
   assert.deepEqual([cadv.version, cadv.flags], [1, 1]);
   assert.deepEqual([cadv.originX, cadv.originY], [200000.125, -450000.5]);
   assert.deepEqual(cadv.styles, [
-    { r: 0xdc, g: 0x26, b: 0x26, a: 255, widthPx: 1.5, dash: 0, diffState: 2, layerId: 7 },
-    { r: 0x25, g: 0x63, b: 0xeb, a: 0x40, widthPx: 2.25, dash: 3, diffState: 1, layerId: 0xffff },
+    { r: 0xdc, g: 0x26, b: 0x26, a: 255, widthPx: 1.5, dash: 0, diffState: 2, literalColor: false, isMask: false, layerId: 7 },
+    { r: 0x25, g: 0x63, b: 0xeb, a: 0x40, widthPx: 2.25, dash: 3, diffState: 1, literalColor: false, isMask: false, layerId: 0xffff },
   ]);
+  // Bit 0 of the flags is the Diff, and no pass count leaves the Paper Space split as it was.
+  assert.deepEqual([cadv.plotStyled, cadv.passes], [false, null]);
 
   assert.equal(cadv.segCnt, 3);
   assert.equal(cadv.segF32.buffer, buffer, "segments are read in place");
@@ -211,11 +213,16 @@ test("drawCadv draws Paper Space fills, segments, and texts strictly after Model
   assert.deepEqual(ops[firstRedFillIdx - 1], ["xform", 1, 0, 0, 1, 0, 0]);
 });
 
-/** A viewport of six styles, each with a hatch, a text and as many segments as its index plus one. */
-function diffViewport(states, paperStyleStart = 0) {
+/**
+ * A viewport of one style for each of `states`, the byte 9 of a style, each with a hatch, a text and
+ * as many segments as its index plus one. `passes` are the style indices written after the texts.
+ */
+function diffViewport(states, paperStyleStart = 0, { flags = 0, passes = [] } = {}) {
   const w = writer();
   const segments = states.flatMap((_, style) => Array.from({ length: style + 1 }, (_, n) => [style * 10 + n, style, style * 10 + n + 0.5, style, style]));
-  header(w, { counts: [states.length, segments.length, states.length, states.length], paperStyleStart });
+  header(w, {
+    flags, counts: [states.length, segments.length, states.length, states.length], paperStyleStart, passCount: passes.length,
+  });
   for (const state of states) {
     w.u32(0x0000_00ff);
     w.f32(1.0);
@@ -240,12 +247,17 @@ function diffViewport(states, paperStyleStart = 0) {
     w.u32(1);
     w.raw(new TextEncoder().encode(String(style)));
   });
+  // Each text is one byte long, so the passes start off a 4-byte boundary.
+  passes.forEach(w.u32);
   return parseCadv(w.buffer());
 }
 
-/** What drawCadv draws of `cadv` by style name: hatches, texts, and of each stroke the x where every segment starts. */
-function drawnBy(cadv, diffFilter) {
-  const drawn = { fills: [], strokes: [], texts: [] };
+/**
+ * What drawCadv draws of `cadv` by style name: hatches, texts, and of each stroke the x where every
+ * segment starts, and in `order` each of them as it was drawn. `more` are further options of drawCadv.
+ */
+function drawnBy(cadv, diffFilter, more = {}) {
+  const drawn = { fills: [], strokes: [], texts: [], order: [] };
   let starts = [];
   const ctx = {
     setLineDash() {},
@@ -253,16 +265,16 @@ function drawnBy(cadv, diffFilter) {
     beginPath() { starts = []; },
     moveTo(x) { starts.push(x); },
     lineTo() {},
-    fill() { drawn.fills.push(this.fillStyle); },
-    stroke() { drawn.strokes.push([this.strokeStyle, starts]); },
-    fillText() { drawn.texts.push(this.fillStyle); },
+    fill() { drawn.fills.push(this.fillStyle); drawn.order.push(`fill ${this.fillStyle}`); },
+    stroke() { drawn.strokes.push([this.strokeStyle, starts]); drawn.order.push(`stroke ${this.strokeStyle}`); },
+    fillText() { drawn.texts.push(this.fillStyle); drawn.order.push(`text ${this.fillStyle}`); },
   };
   const options = {
     width: 100, height: 100, k: 1, left: 0, bottom: 100, dpr: 1, colors: cadv.styles.map((_, i) => `s${i}`), dashes: [[]],
     font: "sans-serif", capHeightEm: 0.72, descender: 0.35, linePitch: 5 / 3,
     createPath: () => ({ moveTo() {}, lineTo() {}, closePath() {} }),
   };
-  drawCadv(ctx, cadv, diffFilter === undefined ? options : { ...options, diffFilter });
+  drawCadv(ctx, cadv, diffFilter === undefined ? { ...options, ...more } : { ...options, ...more, diffFilter });
   return drawn;
 }
 /** The stroke of style `i` of diffViewport: i + 1 segments that start at 10i, 10i + 1, … */
@@ -307,4 +319,53 @@ test("drawCadv ends cleanly on a hidden last style and filters each side of the 
   const split = drawnBy(diffViewport([0, 1, 2, 2, 1, 0], 3), new Set(["added"]));
   assert.deepEqual(split.strokes, [run(0), run(1), run(4), run(5)]);
   assert.deepEqual([split.fills, split.texts], [["s0", "s1", "s4", "s5"], ["s0", "s1", "s4", "s5"]]);
+});
+
+test("parseCadv reads the plot style flag, and the literal colour and mask bits beside the diff status", () => {
+  // Removed with a literal colour, a mask, every bit set, and plainly modified.
+  const cadv = diffViewport([0x42, 0x80, 0xcf, 0x03], 0, { flags: 2 });
+  assert.equal(cadv.plotStyled, true);
+  assert.deepEqual(
+    cadv.styles.map(({ diffState, literalColor, isMask }) => [diffState, literalColor, isMask]),
+    [[2, true, false], [0, false, true], [15, true, true], [3, false, false]],
+  );
+  // Bit 0 alone is a Diff that no plot style drew, and both bits are read apart.
+  assert.equal(diffViewport([0], 0, { flags: 1 }).plotStyled, false);
+  assert.deepEqual([diffViewport([0], 0, { flags: 3 }).flags, diffViewport([0], 0, { flags: 3 }).plotStyled], [3, true]);
+
+  // The filter of the diff bar goes by the low four bits: the literal colour bit hides nothing and shows nothing.
+  const drawn = drawnBy(diffViewport([0x42, 0x41, 0x40]), new Set(["added"]));
+  assert.deepEqual([drawn.fills, drawn.texts], [["s1", "s2"], ["s1", "s2"]]);
+  assert.deepEqual(drawn.strokes, [run(1), run(2)]);
+});
+
+test("drawCadv draws the passes of a wipeout in order, each mask in the ground colour over the passes before it", () => {
+  // Linework below, the mask of a wipeout with its frame, and linework above. A boundary that is
+  // not inside the styles, or that does not go up, starts no pass.
+  const cadv = diffViewport([0, 0x80, 0], 0, { passes: [0, 1, 1, 2, 3, 7] });
+  assert.deepEqual(cadv.passes, [[0, 1], [1, 2], [2, 3]]);
+  assert.deepEqual(drawnBy(cadv, undefined, { maskColor: "ground" }).order, [
+    "fill s0", "stroke s0", "text s0",
+    "fill ground", "stroke s1", "text s1",
+    "fill s2", "stroke s2", "text s2",
+  ]);
+  assert.deepEqual(drawnBy(cadv, undefined, { maskColor: "ground" }).strokes, [run(0), run(1), run(2)]);
+  // Without a ground colour a mask is filled as its style says.
+  assert.deepEqual(drawnBy(cadv).fills, ["s0", "s1", "s2"]);
+
+  // The passes take the place of the Paper Space split, which is one of them.
+  const paper = diffViewport([0, 0x80, 0, 0], 3, { passes: [1, 3] });
+  assert.deepEqual(paper.passes, [[0, 1], [1, 3], [3, 4]]);
+  assert.deepEqual(drawnBy(paper, undefined, { maskColor: "ground" }).order, [
+    "fill s0", "stroke s0", "text s0",
+    "fill ground", "fill s2", "stroke s1", "stroke s2", "text s1", "text s2",
+    "fill s3", "stroke s3", "text s3",
+  ]);
+
+  // Without a pass count nothing is read after the texts, and the split is drawn as before.
+  const split = diffViewport([0, 0x80], 1);
+  assert.equal(split.passes, null);
+  assert.deepEqual(drawnBy(split, undefined, { maskColor: "ground" }).order, [
+    "fill s0", "stroke s0", "text s0", "fill ground", "stroke s1", "text s1",
+  ]);
 });

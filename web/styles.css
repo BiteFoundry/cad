@@ -83,6 +83,7 @@
   --defect: #d13438;
   --kind-MC: #c2410c; --kind-SC: #854d0e; --kind-SP: #7e22ce; --kind-DL: #be185d;
   --kind-L: #1d4ed8; --kind-EF: #0e7490; --kind-RE: #15803d;
+  --kind-RFI: #4338ca; --kind-RV: #475569; --kind-LN: #4d7c0f;
   --ruler: #1b293b;
   --pick-fill: rgb(59 92 204 / 0.08);
   --search-fill: rgb(104 66 216 / 0.10);
@@ -159,6 +160,7 @@
   --defect: #f87171;
   --kind-MC: #fb923c; --kind-SC: #eab308; --kind-SP: #c084fc; --kind-DL: #f472b6;
   --kind-L: #60a5fa; --kind-EF: #22d3ee; --kind-RE: #4ade80;
+  --kind-RFI: #818cf8; --kind-RV: #94a3b8; --kind-LN: #a3e635;
   --ruler: #facc15;
   --pick-fill: rgb(91 156 246 / 0.12);
   --search-fill: rgb(240 178 72 / 0.14);
@@ -529,6 +531,7 @@ input[type="checkbox"] { accent-color: var(--accent-signal); width: 13px; height
 }
 .tool-btn[aria-pressed="true"]:not(:disabled) kbd { color: inherit; opacity: 0.78; }
 #grid-toggle[aria-pressed="true"]:not(:disabled),
+#plot-preview[aria-pressed="true"]:not(:disabled),
 #grid-toggle-3d[aria-pressed="true"]:not(:disabled),
 #edges-toggle[aria-pressed="true"]:not(:disabled) {
   background: var(--accent-tint);
@@ -711,6 +714,16 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 #search-form { display: flex; gap: 6px; }
 #search-q { flex: 1; min-width: 0; }
 
+.ref-note {
+  margin: 8px 0 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 #layers { list-style: none; margin: 0; padding: 0; }
 #layers label {
   display: flex;
@@ -1001,6 +1014,9 @@ summary:hover { color: var(--text); }
 #overlay [data-kind="L"] { --kind: var(--kind-L); }
 #overlay [data-kind="EF"] { --kind: var(--kind-EF); }
 #overlay [data-kind="RE"] { --kind: var(--kind-RE); }
+#overlay [data-kind="RFI"] { --kind: var(--kind-RFI); }
+#overlay [data-kind="RV"] { --kind: var(--kind-RV); }
+#overlay [data-kind="LN"] { --kind: var(--kind-LN); }
 .defect { fill: none; stroke: var(--kind); stroke-width: 3; cursor: pointer; }
 .defect.polygon { fill: var(--kind); fill-opacity: 0.2; }
 .defect.point { fill: var(--kind); stroke: #fff; stroke-width: 2.5; }
@@ -1192,6 +1208,16 @@ summary:hover { color: var(--text); }
   color: var(--text);
 }
 #export-menu hr { width: 100%; height: 1px; margin: 4px 0; border: 0; background: var(--rule); }
+#export-menu .menu-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 10px;
+  font-size: 12px;
+  color: var(--text);
+}
+#export-menu .menu-field select { flex: 0 1 132px; min-width: 0; height: 26px; padding: 0 7px; font-size: 11.5px; }
 
 /* Agent watch: only `cad serve` has an MCP client to watch. */
 body.is-wasm .http-only { display: none !important; }

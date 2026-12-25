@@ -35,8 +35,15 @@ export const BYOK_TOOLS = [
   },
   {
     name: "cad_diff",
-    description: "What changed between a drawing and the revision it is compared with in the viewer: change counts, changed regions, and quantity deltas.",
-    parameters: fileOnly(),
+    description: "What changed between a drawing and the revision it is compared with in the viewer. Without section: the change counts, the quantity deltas, and the first 20 rows of each section with its total. With section (by_layer, takeoff_layers, takeoff_blocks, clusters, text_changes): 20 rows of that section from offset, for paging past the first 20.",
+    parameters: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        section: { type: "string", enum: ["by_layer", "takeoff_layers", "takeoff_blocks", "clusters", "text_changes"] },
+        offset: { type: "integer" },
+      },
+    },
   },
   {
     name: "cad_tables",
@@ -62,7 +69,7 @@ export const BYOK_TOOLS = [
   },
   {
     name: "cad_focus",
-    description: "Point the viewer's Agent View at what you are inspecting. 2D: layout, bbox [min_x, min_y, max_x, max_y] in drawing units, and a clockwise rotation in degrees. 3D: camera_3d with a preset or azimuth and elevation in degrees, distance_factor relative to the fit distance, target [x, y, z], edges, and part_id; with capture: true the result carries a PNG of that view. camera_3d does not combine with layout, bbox or rotation, and capture needs camera_3d.",
+    description: "Point the viewer's Agent View at what you are inspecting. 2D: layout, bbox [min_x, min_y, max_x, max_y] in drawing units, and a clockwise rotation in degrees. 3D: camera_3d with a preset or azimuth and elevation in degrees, distance_factor relative to the fit distance, target [x, y, z], edges, and part_id. With capture: true the result carries a PNG of that view, 2D or 3D. camera_3d does not combine with layout, bbox or rotation.",
     parameters: {
       type: "object",
       properties: {
@@ -89,13 +96,13 @@ export const BYOK_TOOLS = [
   },
   {
     name: "cad_markup_add",
-    description: "Add a visible defect or inspection annotation directly onto a 2D drawing in Model Space. kind is one of C (Crack), MC (Map Crack), SC (Scaling), SP (Spalling), DL (Delamination), L (Leakage), EF (Efflorescence), RE (Rebar Exposure). geometry is point (1 point), line (2+ points), or polygon (3+ points), with points as [[x, y], ...] in drawing coordinates.",
+    description: "Add a visible defect, inspection or design-review annotation directly onto a 2D drawing in Model Space. kind is one of C (Crack), MC (Map Crack), SC (Scaling), SP (Spalling), DL (Delamination), L (Leakage), EF (Efflorescence), RE (Rebar Exposure) for field defects, or RFI (Request for Information), RV (Design Review), LN (Drawing Lint) for review comments on architectural and MEP drawings. geometry is point (1 point), line (2+ points), or polygon (3+ points), with points as [[x, y], ...] in drawing coordinates.",
     parameters: {
       type: "object",
       required: ["kind", "geometry", "points"],
       properties: {
         file: { type: "string" },
-        kind: { type: "string", enum: ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE"] },
+        kind: { type: "string", enum: ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE", "RFI", "RV", "LN"] },
         geometry: { type: "string", enum: ["point", "line", "polygon"] },
         points: {
           type: "array",
@@ -205,15 +212,68 @@ const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer
 
 - Call cad_viewer_state first whenever you are unsure what is open. Every other tool takes an optional "file", the file name of an open tab, and works on the active tab without it.
 - 2D drawings: cad_info for an overview, cad_takeoff for quantities, cad_lint for quality findings, cad_diff for revision changes, cad_tables for schedules (list them, then page one table), cad_grep to find text.
-- cad_focus shows the user what you are looking at: on a 2D drawing pass a bbox, and optionally a layout and a clockwise rotation.
-- cad_markup_add places a visible defect/inspection annotation (point, line, or polygon) directly onto a 2D drawing when the user asks you to mark, annotate, or record an issue.
+- cad_diff answers with the change counts, the quantity deltas, and the 20 largest changed rows of each section beside its total. When a total is over 20, page that section with section and offset (20, 40, ...).
+- cad_focus shows the user what you are looking at: on a 2D drawing pass a bbox, and optionally a layout and a clockwise rotation. Add capture: true to receive a PNG of that 2D view and read the linework, hatches and markups yourself.
+- cad_markup_add places a visible annotation (point, line, or polygon) directly onto a 2D drawing when the user asks you to mark, annotate, or record an issue: a defect kind (C, MC, SC, SP, DL, L, EF, RE) for field inspection, or RFI, RV or LN for a design question, a review comment or a drafting finding on an architectural or MEP drawing.
 - 3D models: you cannot see a model until you capture it. Call cad_focus with camera_3d and capture: true to receive a PNG of that view. To look all the way around, orbit 360 degrees by repeating it at several azimuths (for example 0, 90, 180 and 270 at elevation 25), then the top and bottom presets when they matter.
 - Zero-base creation: call cad_create_2d (2D DXF) or cad_create_3d (colored multi-part 3D assembly) even when no tabs are open. For intricate designs, build incrementally in 2–4 visible stages using append: true (foundation/frame → main structure → cables/details using cylinder from/to where helpful) so the user watches it construct live.
 - Self-check: verify generated 2D with cad_lint/cad_info and generated 3D with cad_focus (camera_3d, capture: true), refining with the file name returned by the tool if needed.
-- A tool result of {"truncated": true, "preview": ...} was cut short: narrow the request with a file, a table index, offset and limit, or a query.
+- A tool result of {"truncated": true, "preview": ...} was cut short: narrow the request with a file, a table index, offset and limit, a cad_diff section and offset, or a query.
 - Answer from what the tools returned, with their numbers and units. When a tool fails, say what failed. Reply briefly, in the user's language.`;
 
 const TOOL_JSON_CAP = 24_000;
+/** Rows of one page of cad_diff, as DIFF_ROWS in src/mcp.rs. */
+const DIFF_ROWS = 20;
+
+/**
+ * What cad_diff answers from `info`, the /api/info of a Diff tab: without `args.section` the counts,
+ * the quantity deltas and the first 20 rows of each section beside its total, and with it the 20 rows
+ * of that section from `args.offset`. Layers and blocks that did not change are left out, and the
+ * rest are sorted by how much they changed.
+ */
+export function formatDiffResult(info, args = {}) {
+  const changes = (row) => row.added + row.removed + row.modified + row.layer_changed;
+  const delta = info.takeoff_delta ?? {};
+  const sections = {
+    by_layer: (info.diff_by_layer ?? []).filter((row) => changes(row) > 0).sort((a, b) => changes(b) - changes(a)),
+    takeoff_layers: (delta.layers ?? [])
+      .filter((row) => row.delta_length !== 0 || row.delta_area !== 0)
+      .sort((a, b) => Math.abs(b.delta_length) - Math.abs(a.delta_length) || Math.abs(b.delta_area) - Math.abs(a.delta_area)),
+    takeoff_blocks: (delta.blocks ?? []).filter((row) => row.delta !== 0).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)),
+    clusters: info.clusters ?? [],
+    text_changes: info.text_changes ?? [],
+  };
+  const diff_mode = Boolean(info.diff_mode);
+  if (args.section != null) {
+    if (!Object.hasOwn(sections, args.section)) throw new Error(`unknown section: ${args.section}`);
+    const rows = sections[args.section];
+    const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
+    return { diff_mode, section: args.section, offset, total: rows.length, rows: rows.slice(offset, offset + DIFF_ROWS) };
+  }
+  const overview = {
+    diff_mode,
+    old_file: info.old_file ?? null,
+    new_file: info.file,
+    unit: info.unit,
+    summary: info.diff_summary ?? null,
+    takeoff: info.takeoff_delta
+      ? {
+          out_unit: delta.out_unit,
+          delta_block_instances: delta.delta_block_instances,
+          delta_length: delta.delta_length,
+          delta_area: delta.delta_area,
+          changed_layer_rows: sections.takeoff_layers.length,
+          changed_block_rows: sections.takeoff_blocks.length,
+        }
+      : null,
+  };
+  for (const [name, rows] of Object.entries(sections)) {
+    overview[`${name}_total`] = rows.length;
+    overview[name] = rows.slice(0, DIFF_ROWS);
+  }
+  return overview;
+}
+
 const STOPPED = {
   refusal: "Anthropic declined to answer this request (stop_reason: refusal)",
   max_tokens: "Anthropic stopped at the output limit before finishing (stop_reason: max_tokens)",
@@ -271,15 +331,19 @@ const ADAPTERS = {
         })),
       },
     }),
+    // An answer cut at the token limit ends the turn with its text: its tool calls are cut JSON.
     read(data) {
-      const message = data?.choices?.[0]?.message ?? {};
+      const choice = data?.choices?.[0];
+      const message = choice?.message ?? {};
+      const cut = choice?.finish_reason === "length";
       return {
         text: message.content ?? message.refusal ?? "",
-        calls: (message.tool_calls ?? []).map((call) => ({
+        calls: (cut ? [] : message.tool_calls ?? []).map((call) => ({
           id: call.id,
           name: call.function.name,
           args: call.function.arguments,
         })),
+        error: cut ? "Model stopped at the output token limit before finishing (finish_reason: length)" : undefined,
       };
     },
     // The tool role takes no image, and every tool message has to follow the assistant turn directly,
@@ -467,7 +531,7 @@ export async function runByokAgent({
   executeTool,
   signal,
   fetchImpl = globalThis.fetch,
-  maxTurns = 12,
+  maxTurns = 24,
   onEvent,
 }) {
   const adapter = ADAPTERS[provider];
