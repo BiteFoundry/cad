@@ -26,5 +26,11 @@
     "files": [
       "Ground.dwg"
     ]
+  },
+  "step": {
+    "kind": "3d",
+    "files": [
+      "demo-bracket.step"
+    ]
   }
 }

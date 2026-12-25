@@ -1,12 +1,14 @@
 // Build the page without a server into dist/web/: the same web/ that `cad serve` embeds, with the
-// engine as WebAssembly and the sample drawings beside it. With --serve [port], show what was built
-// at http://127.0.0.1:<port>/cad/ under the headers of bitefoundry.dev/cad/.
+// engine as WebAssembly, and the sample drawings and the STEP / IGES reader of vendor/ beside it.
+// With --serve [port], show what was built at http://127.0.0.1:<port>/cad/ under the headers of
+// bitefoundry.dev/cad/.
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gzipSync } from "node:zlib";
+import { OCCT_VENDOR_DIR, OCCT_VERSION, stageOcctVendor } from "./patch-occt-csp.mjs";
 
 /** Must match the `wasm-bindgen` of crates/cad-wasm/Cargo.toml, whose glue the CLI writes. */
 const WASM_BINDGEN = "0.2.131";
@@ -16,10 +18,11 @@ const CAD_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".json": "application/json", ".wasm": "application/wasm", ".ttf": "font/ttf", ".txt": "text/plain; charset=utf-8",
+  ".step": "model/step", ".stp": "model/step", ".stl": "model/stl",
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),
@@ -53,6 +56,7 @@ function build() {
   const size = (label, count) => `${label} ${count.toLocaleString("en-US")} B (${(count / 1024 / 1024).toFixed(2)} MiB)`;
   console.log(["cad_wasm_bg.wasm:", size("raw", bytes.length), size("gzip", gzipSync(bytes).length), size("brotli", brotliCompressSync(bytes).length)].join(" "));
   for (const [from, to] of COPIES) cpSync(join(root, from), join(dist, to), { recursive: true });
+  stageOcctVendor({ cacheDir: join(target, "vendor", `occt-${OCCT_VERSION}`), outDir: join(dist, "vendor", OCCT_VENDOR_DIR) });
   console.log(`built ${dist}`);
 }
 
@@ -75,7 +79,8 @@ function serve(port) {
       return;
     }
     // The glue and the .wasm keep their names from build to build, so they are asked for again each time.
-    const cache = name.startsWith("fonts/") ? "public, max-age=31536000, immutable"
+    // What is below vendor/ has its version in its path.
+    const cache = name.startsWith("fonts/") || name.startsWith("vendor/") ? "public, max-age=31536000, immutable"
       : name.startsWith("samples/") && !name.endsWith(".json") ? "public, max-age=86400" : "public, max-age=0, must-revalidate";
     res.writeHead(200, {
       "content-type": TYPES[extname(file)] ?? "application/octet-stream",

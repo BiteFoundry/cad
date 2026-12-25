@@ -478,6 +478,10 @@ summary:hover { color: var(--text); }
 #canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
 #grid, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
 #grid { pointer-events: none; }
+/* The 3D viewport lies over the stage of drawings, which is empty while a model is in front. */
+#stage3d { position: absolute; inset: 0; user-select: none; }
+#canvas3d, #overlay3d { position: absolute; inset: 0; width: 100%; height: 100%; }
+#overlay3d { pointer-events: none; }
 
 #tools {
   position: absolute;
@@ -491,7 +495,7 @@ summary:hover { color: var(--text); }
   gap: 6px;
   pointer-events: none;
 }
-#dock, #defect-bar {
+.dock, #defect-bar {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
@@ -502,7 +506,7 @@ summary:hover { color: var(--text); }
   border: 1px solid var(--rule-strong);
   box-shadow: var(--dock-shadow);
 }
-#dock { border-radius: 999px; }
+.dock { border-radius: 999px; }
 #tool-hint {
   padding: 3px 10px;
   border-radius: 999px;
@@ -536,7 +540,21 @@ summary:hover { color: var(--text); }
   color: var(--accent-ink);
 }
 /* A switch that is on is quieter than the tool in use. */
-#grid-toggle[aria-pressed="true"]:not(:disabled) { background: var(--accent-tint); color: var(--text); }
+#grid-toggle[aria-pressed="true"]:not(:disabled),
+#grid-toggle-3d[aria-pressed="true"]:not(:disabled),
+#edges-toggle[aria-pressed="true"]:not(:disabled) { background: var(--accent-tint); color: var(--text); }
+#view-3d {
+  height: 30px;
+  padding: 0 6px;
+  border-color: transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+#view-3d:hover { background: var(--hover); color: var(--text); }
+#view-3d option { background: var(--menu-bg); color: var(--text); }
 .dock-sep { width: 1px; height: 16px; margin: 0 3px; background: var(--rule); }
 /* The dock keeps its icons alone where the drawing is narrow: a phone, or both panels open. */
 @container (max-width: 660px) {
@@ -625,6 +643,10 @@ body.is-blank .empty-corner { display: inline-flex; }
 .ruler-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 5; paint-order: stroke; font-size: 13px; font-weight: 600; }
 .snap { fill: none; stroke: var(--ruler); stroke-width: 1.5; pointer-events: none; }
 .snap-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 4; paint-order: stroke; font-size: 11px; font-weight: 600; pointer-events: none; }
+/* The measurement of viewer3d.js, in the colours of the ruler of a drawing. */
+.measure3d-line { stroke: var(--ruler); stroke-width: 1.75; stroke-linecap: round; }
+.measure3d-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 5; paint-order: stroke; font-size: 13px; font-weight: 600; }
+.measure3d-point { fill: var(--ruler); stroke: var(--ground); stroke-width: 1.5; }
 
 /* ── Inspector ────────────────────────────────────────────────────────────── */
 

@@ -188,6 +188,8 @@ fn page_carries_the_session_token_and_is_closed_to_other_sites() {
     for (path, content_type) in [
         ("/cadv.js", "text/javascript"),
         ("/geom2d.js", "text/javascript"),
+        ("/stl.js", "text/javascript"),
+        ("/viewer3d.js", "text/javascript"),
         ("/app.js", "text/javascript"),
         ("/i18n.js", "text/javascript"),
         ("/transport.js", "text/javascript"),

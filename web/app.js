@@ -3,7 +3,9 @@ import {
   fitCameraBox, gridStepForScale, normalizeRot, rotatedWorldSize, snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, locale, setLang, t } from "./i18n.js";
+import { parseStl } from "./stl.js";
 import { createTransport } from "./transport.js";
+import { createViewer3d } from "./viewer3d.js";
 
 /** Must match OVERSCAN in src/serve.rs. */
 const OVERSCAN = 1.3;
@@ -25,16 +27,21 @@ const DASHES = [[], [6, 3], [8, 2.5, 1, 2.5], [14, 2.5, 3, 2.5], [3, 1.5], [0.5,
 const MIN_POINTS = { point: 1, line: 2, polygon: 3 };
 const DEFECT_TOOLS = ["line", "polygon", "point"];
 const CAD_FILE = /\.(dwg|dxf)$/i;
+const MODEL_FILE = /\.(stl|step|stp|iges|igs)$/i;
+/** The colour of a part that has none, as in viewer3d.js. */
+const PART_COLOR = [0.72, 0.74, 0.78];
+/** Where the notices of the STEP and IGES reader are served: see scripts/patch-occt-csp.mjs. */
+const OCCT_NOTICE = "./vendor/occt-0.0.23-csp1/NOTICE.txt";
 /** The `unit` of a `.cad-markup.json` by the unit of a drawing, as `info.unit` names it. */
 const UNITS = { mm: "millimeters", cm: "centimeters", m: "meters", in: "inches", ft: "feet" };
 /** The drawings that come with the page without a server, as `?sample=` names them. */
-const SAMPLES = ["diff", "bridge", "folder", "dwg"];
+const SAMPLES = ["diff", "bridge", "folder", "dwg", "step"];
 /** Two middle clicks this close in time and place fit the drawing, as in AutoCAD. */
 const MID_DOUBLE_MS = 350;
 const MID_DOUBLE_PX = 6;
 /** Rows of an attribute table or a search shown at once. */
 const MAX_ROWS = 500;
-const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG & DXF Viewer, Diff & Takeoff";
+const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff & Takeoff";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -48,6 +55,14 @@ let workspace = { tabs: [], folder: null };
 const tabsMap = new Map();
 let activeTabId = null;
 const cur = () => tabsMap.get(activeTabId) ?? null;
+/** The 3D models open in the page, by tab id. The server never hears of them: see open3dFiles. */
+const tabs3d = new Map();
+const cur3d = () => tabs3d.get(activeTabId) ?? null;
+const activeDoc = () => cur() ?? cur3d();
+const allTabs = () => [
+  ...workspace.tabs.map((tab) => ({ ...tab, kind: "2d" })),
+  ...[...tabs3d.values()].map(({ id, file, format }) => ({ id, file, kind: "3d", format })),
+];
 /** Camera and stage size the canvas was drawn for, and the last decoded viewport for instant theme redraw. */
 let frame = null;
 let lastCadv = null;
@@ -66,6 +81,19 @@ try {
 }
 /** Where and when the middle button last clicked. */
 let lastMidClick = null;
+
+const viewer3d = createViewer3d({
+  canvas: $("canvas3d"),
+  overlay: $("overlay3d"),
+  onSelectPart: () => renderInspector(),
+  onMeasureChange: (measured) => {
+    cur3d().measured = measured;
+    show3dCoords(null);
+  },
+  onHoverInfo: (under) => show3dCoords(under),
+  onContextError: () => toast(t("noWebgl")),
+});
+viewer3d.setGrid(gridOn);
 
 // ── Server ──────────────────────────────────────────────────────────────────
 
@@ -138,12 +166,12 @@ function toast(message) {
 }
 
 /** Shown for as long as a request waits for the engine of the page to start. */
-function showWarmup(busy) {
+function showWarmup(busy, key = "warming") {
   if (busy) {
     clearTimeout(toastTimer);
-    $("toast").textContent = t("warming");
+    $("toast").textContent = t(key);
     $("toast").hidden = false;
-    warmupShown = true;
+    warmupShown = key;
   } else if (warmupShown) {
     $("toast").hidden = true;
     warmupShown = false;
@@ -555,6 +583,14 @@ function showCoords(tab) {
   $("coords").textContent = text;
 }
 
+/** The status bar of a 3D model: the distance measured, or else what the pointer is on. */
+function show3dCoords(under) {
+  const { measured: m, unit } = cur3d();
+  $("coords").textContent = m
+    ? `L ${num(m.length)} ${unit} · ΔX ${num(m.dx)} · ΔY ${num(m.dy)} · ΔZ ${num(m.dz)}`
+    : under ? `${under.part.name} · ${under.point.map((v) => num(v)).join(", ")} ${unit}` : "";
+}
+
 function finishRuler() {
   if (ruler.finished || ruler.points.length < 2) return;
   ruler.finished = true;
@@ -773,6 +809,11 @@ function chevronIcon() {
 }
 
 function setTool(next) {
+  if (cur3d()) {
+    viewer3d.setTool(next);
+    renderTools();
+    return;
+  }
   const tab = cur();
   if (!tab) return;
   if (DEFECT_TOOLS.includes(next) && !canEditMarkup(tab)) return;
@@ -789,10 +830,15 @@ function setTool(next) {
 /** Show the tool of the tab in front. Defects are not drawn before those on disk are read. */
 function renderTools() {
   const tab = cur();
-  const tool = tab?.tool ?? "select";
+  const model = cur3d();
+  const tool = (tab ?? model)?.tool ?? "select";
   const inDefect = DEFECT_TOOLS.includes(tool);
   stage.dataset.tool = tool;
-  $("tools").hidden = !tab;
+  $("tools").hidden = !tab && !model;
+  $("dock-2d").hidden = Boolean(model);
+  $("dock-3d").hidden = !model;
+  $("grid-toggle-3d").setAttribute("aria-pressed", gridOn);
+  $("edges-toggle").setAttribute("aria-pressed", Boolean(model?.edges));
   $("defect-bar").hidden = !tab || !inDefect;
   $("defect-toggle").setAttribute("aria-pressed", inDefect);
   $("defect-toggle").disabled = !canEditMarkup(tab);
@@ -802,10 +848,10 @@ function renderTools() {
   if (tab) $("kind").value = tab.defectKind;
   for (const button of $("tools").querySelectorAll("[data-tool]")) {
     button.setAttribute("aria-pressed", button.dataset.tool === tool);
-    button.disabled = !tab || (DEFECT_TOOLS.includes(button.dataset.tool) && !canEditMarkup(tab));
+    button.disabled = (!tab && !model) || (DEFECT_TOOLS.includes(button.dataset.tool) && !canEditMarkup(tab));
   }
   $("fit").disabled = !tab;
-  $("tool-hint").hidden = tool !== "measure";
+  $("tool-hint").hidden = !tab || tool !== "measure";
   $("grid-toggle").setAttribute("aria-pressed", gridOn);
   $("grid-pill").hidden = !tab || !gridOn;
   if (!tab) $("rot-pill").hidden = true;
@@ -821,6 +867,18 @@ function toggleGrid() {
   }
   renderTools();
   requestPaint();
+  viewer3d.setGrid(gridOn);
+}
+
+function toggleEdges() {
+  viewer3d.setEdges(!cur3d().edges);
+  renderTools();
+}
+
+/** Zoom to all of the drawing or the model in front. */
+function fitView() {
+  if (cur3d()) viewer3d.fit();
+  else fitTo(cur(), cur().info.world_bbox);
 }
 
 document.addEventListener("keydown", (e) => {
@@ -847,19 +905,35 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const tab = cur();
+  const model = cur3d();
   // Escape with the export menu open only closes that.
-  if (!tab || $("export-menu").matches(":popover-open")) return;
-  if (e.key === "Enter" && !e.target.closest("button")) {
-    if (draft.length) finishDraft();
-    else finishRuler();
-  }
+  if ((!tab && !model) || $("export-menu").matches(":popover-open")) return;
   // By the place of the key, which a Korean input method leaves alone.
   const key = e.ctrlKey || e.metaKey || e.altKey || e.repeat ? "" : e.code;
-  if (key === "KeyR") rotateBy(e.shiftKey ? -QUARTER_TURN : QUARTER_TURN);
   if (key === "KeyG" || key === "F7") {
     e.preventDefault();
     toggleGrid();
   }
+  if (model) {
+    const view = { Digit0: "iso", Digit1: "top", Digit2: "front", Digit3: "right" }[key];
+    if (view) viewer3d.setViewPreset(view);
+    if (key === "KeyE") toggleEdges();
+    if (e.key === "Escape") {
+      if (model.measurePts.length) {
+        viewer3d.clearMeasure();
+      } else {
+        model.selectedPartId = null;
+        viewer3d.redraw();
+        renderInspector();
+      }
+    }
+    return;
+  }
+  if (e.key === "Enter" && !e.target.closest("button")) {
+    if (draft.length) finishDraft();
+    else finishRuler();
+  }
+  if (key === "KeyR") rotateBy(e.shiftKey ? -QUARTER_TURN : QUARTER_TURN);
   if (e.key === "Delete" && tab.selectedId && canEditMarkup(tab)) deleteSelected();
   if (e.key === "Escape") {
     if (draft.length || ruler.points.length) {
@@ -1202,6 +1276,11 @@ async function importMarkupJson(tab, picked) {
 function renderInspector() {
   const tab = cur();
   const hint = (textContent) => el("p", { className: "hint", textContent });
+  if (cur3d()) {
+    $("inspector").replaceChildren(...modelDetails(cur3d()));
+    syncInspectorVisibility();
+    return;
+  }
   if (!tab) {
     $("inspector").replaceChildren(el("h2", { textContent: t("inspectorAria") }), hint(t("inspectorEmpty")));
     syncInspectorVisibility();
@@ -1214,6 +1293,35 @@ function renderInspector() {
   }
   $("inspector").replaceChildren(...content);
   syncInspectorVisibility();
+}
+
+/** What the inspector says of a 3D model, and of the part picked in it. */
+function modelDetails(model) {
+  const { stats, unit } = model;
+  const size = (b) => `${num(b.max_x - b.min_x)} × ${num(b.max_y - b.min_y)} × ${num(b.max_z - b.min_z)} ${unit}`;
+  const content = [el("h2", { textContent: t("modelHeading") }), rows([
+    [t("propFormat"), model.format.toUpperCase()],
+    [t("propUnit"), `${unit}${model.unitAssumed ? t("unitAssumed") : ""}`],
+    [t("propSize"), size(model.bbox)],
+    [t("propSurface"), `${num(stats.area)} ${unit}²`],
+    [t("propVolume"), stats.volume === null ? "–" : `${num(stats.volume)} ${unit}³`],
+    [t("propParts"), num(stats.parts, 0)],
+    [t("propTriangles"), num(stats.triangles, 0)],
+  ])];
+  const part = model.parts.find((p) => p.id === model.selectedPartId);
+  if (part) {
+    content.push(el("h2", { textContent: t("partHeading") }), rows([
+      [t("propPart"), part.name],
+      [t("propTriangles"), num(part.triangles, 0)],
+      [t("propDimensions"), size(part.bbox)],
+    ]));
+  }
+  // STEP and IGES are read by an LGPL library, whose notices come with it.
+  if (model.format !== "stl") {
+    content.push(el("p", { className: "hint" },
+      el("a", { className: "quiet-link", href: OCCT_NOTICE, target: "_blank", rel: "noopener", textContent: t("thirdPartyLicenses") })));
+  }
+  return content;
 }
 
 function defectList(tab) {
@@ -1322,25 +1430,45 @@ function visibilityChanged(tab) {
   refresh(tab);
 }
 
+/** The layers of the drawing in front or, for a 3D model, its parts in their place. */
 function renderLayers(tab) {
-  $("layers-on").disabled = $("layers-off").disabled = $("layer-filter").disabled = !tab;
+  const model = cur3d();
+  const [title, filterAria] = model ? ["parts", "partFilterAria"] : ["layers", "layerFilterAria"];
+  $("layers-title").dataset.i18n = title;
+  $("layers-title").textContent = t(title);
+  $("layer-filter").dataset.i18nAria = filterAria;
+  $("layer-filter").setAttribute("aria-label", t(filterAria));
+  $("takeoff").parentElement.hidden = Boolean(model);
+  $("layers-on").disabled = $("layers-off").disabled = $("layer-filter").disabled = !tab && !model;
   const filter = $("layer-filter").value.trim().toLowerCase();
-  const shown = (tab?.layers ?? []).filter((l) => l.name.toLowerCase().includes(filter));
+  const shown = (model?.parts ?? tab?.layers ?? []).filter((l) => l.name.toLowerCase().includes(filter));
   $("layers").replaceChildren(...shown.map((layer) => {
-    const box = el("input", { type: "checkbox", checked: layer.on });
+    const box = el("input", { type: "checkbox", checked: model ? layer.visible !== false : layer.on });
     box.addEventListener("change", () => {
+      if (model) {
+        layer.visible = box.checked;
+        viewer3d.redraw();
+        return;
+      }
       layer.on = box.checked;
       setIsolated(tab, null);
       visibilityChanged(tab);
     });
     const dot = el("span", { className: "dot" });
-    dot.style.background = layer.color;
+    dot.style.background = model ? `rgb(${(layer.color ?? PART_COLOR).map((v) => Math.round(v * 255)).join(" ")})` : layer.color;
     return el("li", {}, el("label", { title: layer.name }, box, dot,
       el("span", { className: "name", textContent: layer.name })));
   }));
 }
 
 function setAllLayers(on) {
+  const model = cur3d();
+  if (model) {
+    for (const part of model.parts) part.visible = on;
+    renderLayers(null);
+    viewer3d.redraw();
+    return;
+  }
   const tab = cur();
   if (!tab) return;
   for (const layer of tab.layers) layer.on = on;
@@ -1509,6 +1637,10 @@ const closingTabs = new Set();
 
 /** Bring a tab of the workspace to the front, reading its drawing the first time. */
 async function openTab(id) {
+  if (tabs3d.has(id)) {
+    if (id !== activeTabId) activateTab(id);
+    return;
+  }
   if (closingTabs.has(id)) return;
   let fresh = false;
   if (!tabsMap.has(id)) {
@@ -1529,6 +1661,7 @@ async function openTab(id) {
 
 /** Put the tab `id`, or no tab, in front. What the last one left on the stage goes first. */
 function activateTab(id, fitInitial = false) {
+  viewer3d.unmount();
   request?.abort();
   clearTimeout(settleTimer);
   flight += 1;
@@ -1550,6 +1683,9 @@ function activateTab(id, fitInitial = false) {
   grid.getContext("2d").clearRect(0, 0, grid.width, grid.height);
   overlay.replaceChildren();
   activeTabId = id;
+  const model = cur3d();
+  document.body.classList.toggle("is-3d", Boolean(model));
+  $("stage3d").hidden = !model;
   if (scopeOf(wantedScope) === "tab") {
     attrsSeq += 1;
     grepSeq += 1;
@@ -1566,6 +1702,11 @@ function activateTab(id, fitInitial = false) {
     $("search-note").textContent = "";
   }
   renderActiveTab();
+  if (model) {
+    // Without WebGL2 the model cannot be shown, as onContextError has said, so its tab goes.
+    if (!viewer3d.mount(model)) run(() => closeTab(model.id));
+    return;
+  }
   const tab = cur();
   if (!tab) return;
   if (fitInitial) {
@@ -1579,18 +1720,22 @@ function activateTab(id, fitInitial = false) {
 /** Show the tab in front, or none, in every part of the page. */
 function renderActiveTab() {
   const tab = cur();
+  const model = cur3d();
   const info = tab?.info;
-  const blank = !tab && !workspace.folder;
+  const blank = !tab && !model && !workspace.folder;
   document.body.classList.toggle("is-blank", blank);
-  document.title = info?.file ?? DEFAULT_TITLE;
-  $("file-meta").textContent = info ? `${info.unit}${info.unit_assumed ? t("unitAssumed") : ""}` : "";
-  $("empty-state").hidden = Boolean(tab);
+  document.title = info?.file ?? model?.file ?? DEFAULT_TITLE;
+  const [unit, assumed] = info ? [info.unit, info.unit_assumed] : [model?.unit ?? "", model?.unitAssumed];
+  $("file-meta").textContent = `${unit}${assumed ? t("unitAssumed") : ""}`;
+  $("empty-state").hidden = Boolean(tab ?? model);
   $("conflict").hidden = !(tab?.conflict ?? false);
   const dirty = Boolean(tab && unsaved(tab));
   $("save").hidden = !dirty;
   $("save").disabled = !canEditMarkup(tab) || !dirty;
-  $("coords").textContent = "";
+  if (model) show3dCoords(null);
+  else $("coords").textContent = "";
   renderTabs();
+  renderSide();
   renderTools();
   renderDiffBar(tab);
   renderLayers(tab);
@@ -1602,7 +1747,8 @@ function renderActiveTab() {
 }
 
 function renderTabs() {
-  $("tabs").replaceChildren(...workspace.tabs.map(({ id, file, old_file, diff_mode }) => {
+  $("tabs").replaceChildren(...allTabs().map(({ id, file, old_file, diff_mode, kind }) => {
+    const tag = kind === "3d" ? "3D" : diff_mode ? t("tabDiffTag") : null;
     const state = tabsMap.get(id);
     const busy = closingTabs.has(id) || Boolean(state?.locked);
     const classes = ["tab", id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
@@ -1610,7 +1756,7 @@ function renderTabs() {
       el("button", { className: "tab-open", disabled: busy, title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
         el("span", { className: "dirty", title: t("tabDirtyTitle") }),
         el("span", { className: "name", textContent: file }),
-        ...(diff_mode ? [el("span", { className: "tag", textContent: t("tabDiffTag") })] : [])),
+        ...(tag ? [el("span", { className: "tag", textContent: tag })] : [])),
       el("button", { className: "tab-close", disabled: busy, ariaLabel: t("tabCloseAria", { file }), textContent: "×", onclick: () => run(() => closeTab(id)) }));
   }));
 }
@@ -1621,12 +1767,29 @@ function applyWorkspace(next) {
   for (const id of tabsMap.keys()) {
     if (!next.tabs.some((tab) => tab.id === id)) tabsMap.delete(id);
   }
-  document.body.classList.toggle("is-blank", !cur() && !workspace.folder);
+  document.body.classList.toggle("is-blank", !activeDoc() && !workspace.folder);
   renderTabs();
   renderScopes();
 }
 
+/** With the tab in front closed, show the one that took its place at `at` of allTabs(), or none. */
+async function showNeighbor(at) {
+  activateTab(null);
+  const all = allTabs();
+  const next = all[Math.min(at, all.length - 1)];
+  if (next) await openTab(next.id);
+}
+
 async function closeTab(id) {
+  if (tabs3d.has(id)) {
+    const at = allTabs().findIndex((t) => t.id === id);
+    viewer3d.disposeTab(id);
+    tabs3d.delete(id);
+    renderTabs();
+    renderScopes();
+    if (id === activeTabId) await showNeighbor(at);
+    return;
+  }
   const tab = tabsMap.get(id);
   if (closingTabs.has(id) || tab?.locked) return;
   if (tab && unsettled(tab) && !confirm(t("unsaved"))) return;
@@ -1637,7 +1800,7 @@ async function closeTab(id) {
   } else {
     renderTabs();
   }
-  const at = workspace.tabs.findIndex((t) => t.id === id);
+  const at = allTabs().findIndex((t) => t.id === id);
   let closed;
   try {
     closed = await apiJson(`/api/tabs/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -1653,10 +1816,7 @@ async function closeTab(id) {
   }
   closingTabs.delete(id);
   applyWorkspace(closed.workspace);
-  if (id !== activeTabId) return;
-  activateTab(null);
-  const next = workspace.tabs[Math.min(at, workspace.tabs.length - 1)];
-  if (next) await openTab(next.id);
+  if (id === activeTabId) await showNeighbor(at);
 }
 
 /** Compare the two drawings of a Diff tab the other way round. The server gives that a new tab. */
@@ -1732,9 +1892,70 @@ async function openFiles(items, asFolder = false, folderName, sampleId = null) {
   return null;
 }
 
+let stepWorker = null;
+let stepSeq = 0;
+
+/** Read a STEP or IGES file into a model in the Worker of step-worker.js. */
+function readStep(format, bytes, fileName) {
+  const id = ++stepSeq;
+  return new Promise((resolve, reject) => {
+    const answered = ({ data }) => {
+      if (data.id !== id) return;
+      stepWorker.removeEventListener("message", answered);
+      if (data.ok) resolve(data.model);
+      else reject(new Error(data.error));
+    };
+    stepWorker.addEventListener("message", answered);
+    stepWorker.postMessage({ id, format, bytes, fileName }, [bytes.buffer]);
+  });
+}
+
+let modelSeq = 0;
+
+/**
+ * Open the 3D models `items`, each as a tab of the page. STL is read here. STEP and IGES are read by a
+ * Worker that the first of them starts, and only in the page without a server, which alone has their reader.
+ */
+async function open3dFiles(items, sampleId = null) {
+  const formatOf = ({ file }) => ({ stl: "stl", iges: "iges", igs: "iges" }[file.name.split(".").at(-1).toLowerCase()] ?? "step");
+  let models = items;
+  if (transport.mode === "http") {
+    models = items.filter((item) => formatOf(item) === "stl");
+    if (models.length < items.length) toast(t("stepNeedsWeb"));
+  }
+  for (const item of models) {
+    const format = formatOf(item);
+    const bytes = new Uint8Array(await item.file.arrayBuffer());
+    let model;
+    if (format === "stl") {
+      model = parseStl(bytes, item.file.name);
+    } else {
+      const first = !stepWorker;
+      stepWorker ??= new Worker("./step-worker.js");
+      if (first) showWarmup(true, "stepWarming");
+      model = await readStep(format, bytes, item.file.name).finally(() => first && showWarmup(false));
+    }
+    const id = `m${++modelSeq}`;
+    // The outline of a mesh takes long to find when it is large, so only solids start with theirs.
+    tabs3d.set(id, { id, kind: "3d", file: item.file.name, ...model, tool: "orbit", edges: format !== "stl", measurePts: [], selectedPartId: null });
+    track("app", sampleId ? `sample:${sampleId}` : `open:${format}`);
+    await openTab(id);
+  }
+}
+
+/** Open what was picked or dropped: drawings as before, and 3D models beside them. */
+async function openAny(items) {
+  const drawings = items.filter(({ file }) => CAD_FILE.test(file.name));
+  const models = items.filter(({ file }) => MODEL_FILE.test(file.name));
+  // With neither, openFiles says that there is nothing to open.
+  if (drawings.length || !models.length) await openFiles(drawings);
+  await open3dFiles(models);
+}
+
 let pickKind = "file";
 function pickFiles(kind) {
   pickKind = kind;
+  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs";
   $(kind === "folder" ? "pick-folder" : "pick-file").click();
 }
 
@@ -1773,12 +1994,16 @@ async function loadSample(id) {
       if (!res?.ok) throw new Error(t("sampleFetchError", { name }));
       return res;
     };
-    const { files, folder, markup } = (await (await fetched("manifest.json", { cache: "no-cache" })).json())[id];
+    const { files, folder, markup, kind } = (await (await fetched("manifest.json", { cache: "no-cache" })).json())[id];
     // A comparison is of the first drawing against the second, whatever their names.
     const items = await Promise.all(files.map(async (name, i) => {
       const path = name.split("/").at(-1);
       return { file: new File([await (await fetched(name)).blob()], path, { lastModified: i + 1 }), path };
     }));
+    if (kind === "3d") {
+      await open3dFiles(items, id);
+      return;
+    }
     const markupFile = typeof markup === "string" ? markup : markup?.[getLang()] ?? markup?.en;
     const defects = markupFile ? await (await fetched(markupFile)).json() : null;
     const tab = await openFiles(items, Boolean(folder), folder, id);
@@ -1825,11 +2050,18 @@ let query = "";
 
 function showSide(name) {
   sideTab = name;
-  for (const button of $("side-tabs").children) {
-    button.setAttribute("aria-pressed", button.dataset.side === name);
-    $(`side-${button.dataset.side}`).hidden = button.dataset.side !== name;
-  }
+  renderSide();
   refreshSide();
+}
+
+/** Show the chosen side pane. A 3D model has its parts where the layers are, and nothing for the other panes. */
+function renderSide() {
+  const shown = cur3d() ? "layers" : sideTab;
+  $("side-tabs").hidden = Boolean(cur3d());
+  for (const button of $("side-tabs").children) {
+    button.setAttribute("aria-pressed", button.dataset.side === shown);
+    $(`side-${button.dataset.side}`).hidden = button.dataset.side !== shown;
+  }
 }
 
 function refreshSide() {
@@ -1839,7 +2071,7 @@ function refreshSide() {
 
 function renderScopes() {
   const { folder } = workspace;
-  $("export").disabled = !cur() && !folder;
+  $("export").disabled = Boolean(cur3d()) || (!cur() && !folder);
   $("folder-badge").hidden = !folder;
   $("folder-badge").textContent = folder ? t("folderBadge", { n: num(folder.files.length, 0) }) : "";
   $("folder-badge").title = folder?.label ?? "";
@@ -1989,15 +2221,15 @@ let inspectorMode = "auto";
 
 function syncInspectorVisibility() {
   const tab = cur();
-  const hasContent = Boolean(tab && (tab.picked || tab.selectedId || tab.markupBlocked));
-  const show = Boolean(tab) && (inspectorMode === "open" || (inspectorMode === "auto" && hasContent));
+  const hasContent = Boolean(tab ? tab.picked || tab.selectedId || tab.markupBlocked : cur3d()?.selectedPartId);
+  const show = Boolean(activeDoc()) && (inspectorMode === "open" || (inspectorMode === "auto" && hasContent));
   document.body.classList.toggle("inspector-hidden", !show);
   $("toggle-inspector").setAttribute("aria-pressed", show);
-  $("toggle-inspector").disabled = !tab;
+  $("toggle-inspector").disabled = !activeDoc();
 }
 
 function toggleInspector() {
-  if (!cur()) return;
+  if (!activeDoc()) return;
   const hidden = document.body.classList.contains("inspector-hidden");
   inspectorMode = hidden ? "open" : "closed";
   syncInspectorVisibility();
@@ -2024,6 +2256,7 @@ function setTheme(next) {
     // Private browsing or blocked storage.
   }
   syncThemeLabels();
+  if (cur3d()) viewer3d.setTheme();
   if (lastCadv && frame && cur()) {
     draw(lastCadv, frame, window.devicePixelRatio);
     requestPaint();
@@ -2050,7 +2283,7 @@ function toggleLang() {
   renderAttrs();
   renderSearch();
   if ($("cmd-palette").open) renderPalette();
-  if (warmupShown) $("toast").textContent = t("warming");
+  if (warmupShown) $("toast").textContent = t(warmupShown);
 }
 
 function showFeedbackError(message) {
@@ -2080,7 +2313,7 @@ async function submitFeedback(e) {
   }
   const category = $("feedback-category").value;
   const tab = cur();
-  const context = !tab ? "empty" : tab.info.diff_mode ? "diff" : "normal";
+  const context = !activeDoc() ? "empty" : tab?.info.diff_mode ? "diff" : "normal";
   const submitBtn = $("feedback-submit");
   submitBtn.disabled = true;
   submitBtn.textContent = t("sending");
@@ -2122,27 +2355,36 @@ try {
   // Default dark.
 }
 
-/** AutoCAD aliases. `tab` marks those that need a drawing in front. */
+/**
+ * AutoCAD aliases. `mode` names what a command needs in front: a drawing (`2d`), a 3D model (`3d`), either
+ * (`doc`) or nothing (`any`). `anyData` is for the export, of a drawing or a folder and never of a 3D model.
+ */
 const COMMANDS = [
-  { alias: "ZE", labelKey: "cmdZE", tab: true, run: () => fitTo(cur(), cur().info.world_bbox) },
-  { alias: "DI", labelKey: "cmdDI", tab: true, run: () => setTool("measure") },
-  { alias: "GRID", labelKey: "cmdGRID", tab: true, run: toggleGrid },
-  { alias: "ROTATE", labelKey: "cmdROTATE", tab: true, run: () => rotateBy(QUARTER_TURN) },
-  { alias: "ROT0", labelKey: "cmdROT0", tab: true, run: () => rotateBy(-cur().cam.rot) },
-  { alias: "LAYISO", labelKey: "cmdLAYISO", tab: true, run: isolatePicked },
-  { alias: "LAYON", labelKey: "cmdLAYON", tab: true, run: () => setAllLayers(true) },
-  { alias: "LAYOFF", labelKey: "cmdLAYOFF", tab: true, run: () => setAllLayers(false) },
-  { alias: "FIND", labelKey: "cmdFIND", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
-  { alias: "ATTRS", labelKey: "cmdATTRS", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
-  { alias: "COMPARE", labelKey: "cmdCOMPARE", run: () => pickFiles("compare") },
-  { alias: "OPEN", labelKey: "cmdOPEN", run: () => pickFiles("file") },
-  { alias: "FOLDER", labelKey: "cmdFOLDER", run: () => pickFiles("folder") },
-  { alias: "INSPECTOR", labelKey: "cmdINSPECTOR", tab: true, run: toggleInspector },
-  { alias: "THEME", labelKey: "cmdTHEME", run: toggleTheme },
-  { alias: "LANG", labelKey: "cmdLANG", run: toggleLang },
-  { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", wasmOnly: true, run: openFeedback },
-  { alias: "EXPORT", labelKey: "cmdEXPORT", anyData: true, run: () => $("export-menu").showPopover() },
+  { alias: "ZE", labelKey: "cmdZE", mode: "doc", run: fitView },
+  { alias: "DI", labelKey: "cmdDI", mode: "doc", run: () => setTool("measure") },
+  { alias: "GRID", labelKey: "cmdGRID", mode: "doc", run: toggleGrid },
+  { alias: "EDGES", labelKey: "cmdEDGES", mode: "3d", run: toggleEdges },
+  { alias: "ISO", labelKey: "cmdISO", mode: "3d", run: () => viewer3d.setViewPreset("iso") },
+  { alias: "TOP", labelKey: "cmdTOP", mode: "3d", run: () => viewer3d.setViewPreset("top") },
+  { alias: "FRONT", labelKey: "cmdFRONT", mode: "3d", run: () => viewer3d.setViewPreset("front") },
+  { alias: "RIGHT", labelKey: "cmdRIGHT", mode: "3d", run: () => viewer3d.setViewPreset("right") },
+  { alias: "ROTATE", labelKey: "cmdROTATE", mode: "2d", run: () => rotateBy(QUARTER_TURN) },
+  { alias: "ROT0", labelKey: "cmdROT0", mode: "2d", run: () => rotateBy(-cur().cam.rot) },
+  { alias: "LAYISO", labelKey: "cmdLAYISO", mode: "2d", run: isolatePicked },
+  { alias: "LAYON", labelKey: "cmdLAYON", mode: "doc", run: () => setAllLayers(true) },
+  { alias: "LAYOFF", labelKey: "cmdLAYOFF", mode: "doc", run: () => setAllLayers(false) },
+  { alias: "FIND", labelKey: "cmdFIND", mode: "any", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("search"); $("search-q").focus(); } },
+  { alias: "ATTRS", labelKey: "cmdATTRS", mode: "any", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
+  { alias: "COMPARE", labelKey: "cmdCOMPARE", mode: "any", run: () => pickFiles("compare") },
+  { alias: "OPEN", labelKey: "cmdOPEN", mode: "any", run: () => pickFiles("file") },
+  { alias: "FOLDER", labelKey: "cmdFOLDER", mode: "any", run: () => pickFiles("folder") },
+  { alias: "INSPECTOR", labelKey: "cmdINSPECTOR", mode: "doc", run: toggleInspector },
+  { alias: "THEME", labelKey: "cmdTHEME", mode: "any", run: toggleTheme },
+  { alias: "LANG", labelKey: "cmdLANG", mode: "any", run: toggleLang },
+  { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", mode: "any", wasmOnly: true, run: openFeedback },
+  { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
 ];
+const COMMAND_READY = { any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc };
 let chosen = 0;
 
 function isolatePicked() {
@@ -2154,9 +2396,10 @@ function isolatePicked() {
 /** List the commands that match what is typed, and return the chosen one. */
 function renderPalette() {
   const typed = $("cmd-input").value.trim().toLowerCase();
-  const visible = COMMANDS.filter((c) => !c.wasmOnly || transport.mode === "wasm");
+  // The commands of a 3D model are listed only with one in front.
+  const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
   const matches = visible.filter((c) => `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed));
-  const ready = matches.filter((c) => (!c.tab || cur()) && (!c.anyData || cur() || workspace.folder));
+  const ready = matches.filter((c) => COMMAND_READY[c.mode]() && (!c.anyData || (!cur3d() && (cur() || workspace.folder))));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
     className: c === ready[chosen] ? "is-chosen" : "", disabled: !ready.includes(c), onclick: () => runCommand(c),
@@ -2210,8 +2453,17 @@ $("defect-toggle").addEventListener("click", () => {
 });
 $("toggle-sidebar").addEventListener("click", toggleSidebar);
 $("finish").addEventListener("click", finishDraft);
-$("fit").addEventListener("click", () => fitTo(cur(), cur().info.world_bbox));
+$("fit").addEventListener("click", fitView);
+$("fit-3d").addEventListener("click", fitView);
 $("grid-toggle").addEventListener("click", toggleGrid);
+$("grid-toggle-3d").addEventListener("click", toggleGrid);
+$("edges-toggle").addEventListener("click", toggleEdges);
+$("view-3d").addEventListener("change", (e) => {
+  viewer3d.setViewPreset(e.target.value);
+  // Back to its title, so that the same view can be asked for again, and off the keys of the viewport.
+  e.target.value = "";
+  e.target.blur();
+});
 $("rotate").addEventListener("click", (e) => rotateBy(e.shiftKey ? -QUARTER_TURN : QUARTER_TURN));
 $("rot-pill").addEventListener("click", () => rotateBy(-cur().cam.rot));
 $("save").addEventListener("click", () => run(() => save(cur())));
@@ -2340,11 +2592,11 @@ document.addEventListener("click", (e) => {
 $("pick-file").addEventListener("change", (e) => {
   const files = [...e.target.files];
   e.target.value = "";
-  if (pickKind === "compare" && files.length !== 2) {
+  if (pickKind === "compare" && (files.length !== 2 || !files.every((file) => CAD_FILE.test(file.name)))) {
     toast(t("pickTwoCompare"));
     return;
   }
-  run(() => openFiles(files.map((file) => ({ file, path: file.name }))));
+  run(() => openAny(files.map((file) => ({ file, path: file.name }))));
 });
 $("pick-folder").addEventListener("change", (e) => {
   const files = [...e.target.files];
@@ -2380,10 +2632,13 @@ window.addEventListener("drop", (e) => {
   const entries = [...e.dataTransfer.items].map((item) => item.webkitGetAsEntry()).filter(Boolean);
   run(() => (entries.some((entry) => entry.isDirectory)
     ? openDropped(entries)
-    : openFiles(files.map((file) => ({ file, path: file.name })))));
+    : openAny(files.map((file) => ({ file, path: file.name })))));
 });
 
-new ResizeObserver(cameraChanged).observe(stage);
+new ResizeObserver(() => {
+  if (cur()) cameraChanged();
+  else if (cur3d()) viewer3d.resize();
+}).observe(stage.parentElement);
 window.addEventListener("beforeunload", (e) => {
   if ([...tabsMap.values()].some(unsettled)) e.preventDefault();
 });

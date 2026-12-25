@@ -4,18 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="cad-token" content="__CAD_TOKEN__">
-<meta name="description" content="Open DWG and DXF drawings locally in your browser with pure Rust WebAssembly: revision diff, quantity takeoff, block attributes, defect markup, and PDF/DOCX/Excel export. Zero server upload.">
+<meta name="description" content="Open DWG and DXF drawings and STL, STEP and IGES 3D models locally in your browser with WebAssembly: revision diff, quantity takeoff, block attributes, defect markup, 3D orbit and measure, and PDF/DOCX/Excel export. Zero server upload.">
 <link rel="canonical" href="https://bitefoundry.dev/cad/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="BiteFoundry">
-<meta property="og:title" content="BiteFoundry CAD — Browser DWG &amp; DXF Viewer, Diff &amp; Takeoff">
-<meta property="og:description" content="100% local browser-side DWG &amp; DXF viewer, revision diff, quantity takeoff, block attributes, and inspection reports. No server upload.">
+<meta property="og:title" content="BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff &amp; Takeoff">
+<meta property="og:description" content="100% local browser-side DWG · DXF · STL · STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit &amp; measure. No server upload.">
 <meta property="og:url" content="https://bitefoundry.dev/cad/">
 <meta property="og:image" content="https://bitefoundry.dev/assets/og-bitefoundry.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG &amp; DXF Viewer, Diff &amp; Takeoff">
-<meta name="twitter:description" content="100% local browser-side DWG &amp; DXF viewer, revision diff, quantity takeoff, block attributes, and inspection reports. No server upload.">
-<title>BiteFoundry CAD — Browser DWG &amp; DXF Viewer, Diff &amp; Takeoff</title>
+<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff &amp; Takeoff">
+<meta name="twitter:description" content="100% local browser-side DWG · DXF · STL · STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit &amp; measure. No server upload.">
+<title>BiteFoundry CAD — Browser DWG · DXF · STL · STEP Viewer, Diff &amp; Takeoff</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="./styles.css">
 <script type="module" src="./app.js"></script>
@@ -92,7 +92,7 @@
     </div>
     <div id="side-layers">
       <section>
-        <h2><span data-i18n="layers">Layers</span> <span class="actions"><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span></h2>
+        <h2><span id="layers-title" data-i18n="layers">Layers</span> <span class="actions"><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span></h2>
         <input id="layer-filter" type="search" placeholder="Filter" aria-label="Filter layers" data-i18n-placeholder="layerFilterPlaceholder" data-i18n-aria="layerFilterAria">
         <ul id="layers"></ul>
       </section>
@@ -130,6 +130,7 @@
       <canvas id="canvas"></canvas>
       <svg id="overlay" aria-hidden="true"></svg>
     </section>
+    <section id="stage3d" aria-label="3D model" data-i18n-aria="modelAria" hidden><canvas id="canvas3d"></canvas><svg id="overlay3d" aria-hidden="true"></svg></section>
     <div id="tools" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
       <span id="tool-hint" hidden data-i18n="measureHint">Click points · Snap ON · Enter to finish</span>
       <div id="defect-bar" hidden>
@@ -140,7 +141,7 @@
         <select id="kind" aria-label="Defect type" data-i18n-aria="defectKindAria"></select>
         <button id="finish" class="primary" hidden data-i18n="finish">Done</button>
       </div>
-      <div id="dock">
+      <div id="dock-2d" class="dock">
         <button class="dock-btn" data-tool="select" aria-pressed="true" aria-label="Select · Pan" title="Select · Pan" data-i18n-aria="toolSelect" data-i18n-title="toolSelect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5 6.8 13l1.9-3.6L12.5 8z"/></svg>
           <span class="dock-label" data-i18n="dockSelect">Select</span>
@@ -167,6 +168,36 @@
           <span class="dock-label" data-i18n="dockFit">Fit</span>
         </button>
       </div>
+      <div id="dock-3d" class="dock" hidden>
+        <button class="dock-btn" data-tool="orbit" aria-pressed="true" aria-label="Orbit · Shift+drag pans" title="Orbit · Shift+drag pans" data-i18n-aria="toolOrbit" data-i18n-title="toolOrbit">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><ellipse cx="8" cy="8" rx="5.5" ry="2.2"/><path d="M8 2.5v11"/></svg>
+          <span class="dock-label" data-i18n="dockOrbit">Orbit</span>
+        </button>
+        <button class="dock-btn" data-tool="measure" aria-label="Measure (DI)" title="Measure (DI)" data-i18n-aria="toolMeasure" data-i18n-title="toolMeasure">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
+          <span class="dock-label" data-i18n="dockMeasure">Measure</span>
+        </button>
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button class="dock-btn" id="grid-toggle-3d" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h11M2.5 10h11M6 2.5v11M10 2.5v11"/></svg>
+          <span class="dock-label" data-i18n="dockGrid">Grid</span>
+        </button>
+        <button class="dock-btn" id="edges-toggle" aria-pressed="false" aria-label="Edges (E)" title="Edges (E)" data-i18n-aria="toolEdges" data-i18n-title="toolEdges">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2 13.5 5v6L8 14 2.5 11V5zM2.5 5 8 8l5.5-3M8 8v6"/></svg>
+          <span class="dock-label" data-i18n="dockEdges">Edges</span>
+        </button>
+        <select id="view-3d" aria-label="View (0 Iso · 1 Top · 2 Front · 3 Right)" title="View (0 Iso · 1 Top · 2 Front · 3 Right)" data-i18n-aria="toolView" data-i18n-title="toolView">
+          <option value="" disabled hidden data-i18n="dockView">View</option>
+          <option value="iso" data-i18n="viewIso">Iso</option>
+          <option value="top" data-i18n="viewTop">Top</option>
+          <option value="front" data-i18n="viewFront">Front</option>
+          <option value="right" data-i18n="viewRight">Right</option>
+        </select>
+        <button class="dock-btn" id="fit-3d" aria-label="Fit · Zoom extents (ZE)" title="Fit · Zoom extents (ZE)" data-i18n-aria="toolFit" data-i18n-title="toolFit">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>
+          <span class="dock-label" data-i18n="dockFit">Fit</span>
+        </button>
+      </div>
     </div>
     <div id="empty-state">
       <div class="empty-corner">
@@ -176,8 +207,8 @@
           <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
         </button>
       </div>
-      <h1 data-i18n="emptyTitle">Drop DWG · DXF drawings</h1>
-      <p data-i18n="emptySubtitle">1 file to view · 2 to compare · folders for attributes &amp; search</p>
+      <h1 data-i18n="emptyTitle">Drop DWG · DXF · STL · STEP files</h1>
+      <p data-i18n="emptySubtitle">1 file to view · 2 drawings to compare · folders for attributes &amp; search · 3D models to orbit &amp; measure</p>
       <div class="empty-actions">
         <button class="primary" data-open="file" data-i18n="emptyOpen">Open drawing</button>
         <button class="ghost" data-open="compare" data-i18n="emptyCompare">Compare</button>
@@ -188,6 +219,7 @@
         <button data-sample="bridge" data-i18n="sampleBridge">Bridge inspection</button>
         <button data-sample="folder" data-i18n="sampleFolder">3-sheet folder</button>
         <button data-sample="dwg" data-i18n="sampleDwg">Real DWG</button>
+        <button data-sample="step" data-i18n="sampleStep">3D STEP</button>
       </div>
       <p class="empty-note wasm-only"><span data-i18n="emptyNote">All drawings stay in your browser · No server upload · </span><a class="quiet-link" href="/" data-nav-home>BiteFoundry</a> · <button type="button" class="quiet-link inline-btn" data-open-feedback data-i18n="feedbackBtn">Feedback</button></p>
     </div>
@@ -258,7 +290,7 @@
   </form>
 </dialog>
 <div id="drop-overlay" hidden data-i18n="dropOverlay">Drop to open</div>
-<input id="pick-file" type="file" accept=".dwg,.dxf" multiple hidden>
+<input id="pick-file" type="file" accept=".dwg,.dxf,.stl,.step,.stp,.iges,.igs" multiple hidden>
 <input id="pick-folder" type="file" webkitdirectory hidden>
 <input id="pick-markup" type="file" accept=".json,application/json" hidden>
 </body>
