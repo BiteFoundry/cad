@@ -171,6 +171,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   let hover = null; // { part, point } under the pointer, point in model coordinates
   let hoverEvent = null; // the last pointer move not yet looked at
   let drag = null;
+  let agentView = null; // { modelId, cam, label, mutated } shown live on #overlay3d
   let lastMiddle = -Infinity;
   const gpu = new Map(); // tab id -> its vertex arrays
   const pointers = new Map();
@@ -363,6 +364,82 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
     }
     for (const at of measuring && tab.measurePts.length === 2 ? [...px, project(hover.point, cam)] : px) {
       if (at) shapes.push(node("circle", { class: "measure3d-point", cx: at[0], cy: at[1], r: 4, fill: "#facc15", stroke: "#09090b", "stroke-width": 1.5 }));
+    }
+    if (agentView && agentView.modelId === tab.id && canvas.clientWidth && canvas.clientHeight) {
+      const aCam = agentView.cam;
+      const part = aCam.partId ? tab.parts.find((p) => p.id === aCam.partId) : null;
+      const [ox, oy, oz] = tab.origin;
+      const modelBox = [
+        tab.bbox.min_x - ox, tab.bbox.min_y - oy, tab.bbox.min_z - oz,
+        tab.bbox.max_x - ox, tab.bbox.max_y - oy, tab.bbox.max_z - oz,
+      ];
+      let x0, y0, z0, x1, y1, z1;
+      if (part) {
+        [x0, y0, z0, x1, y1, z1] = [
+          part.bbox.min_x - ox, part.bbox.min_y - oy, part.bbox.min_z - oz,
+          part.bbox.max_x - ox, part.bbox.max_y - oy, part.bbox.max_z - oz,
+        ];
+      } else {
+        const half = Math.min(radius(tab) * 1.05, aCam.distance * Math.tan(FOV / 2) * 0.85);
+        const [tx, ty, tz] = aCam.target;
+        const pad = radius(tab) * 0.06;
+        x0 = Math.max(modelBox[0] - pad, tx - half);
+        y0 = Math.max(modelBox[1] - pad, ty - half);
+        z0 = Math.max(modelBox[2] - pad, tz - half);
+        x1 = Math.min(modelBox[3] + pad, tx + half);
+        y1 = Math.min(modelBox[4] + pad, ty + half);
+        z1 = Math.min(modelBox[5] + pad, tz + half);
+      }
+      const corners = [
+        [x0, y0, z0], [x1, y0, z0], [x0, y1, z0], [x1, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x0, y1, z1], [x1, y1, z1],
+      ].map((pt) => project(pt, cam)).filter(Boolean);
+      const cls = agentView.mutated ? " is-mutated" : "";
+      if (corners.length >= 2) {
+        const xs = corners.map((p) => p[0]);
+        const ys = corners.map((p) => p[1]);
+        const minX = Math.max(6, Math.min(...xs) - 6);
+        const minY = Math.max(6, Math.min(...ys) - 6);
+        const maxX = Math.min(canvas.clientWidth - 6, Math.max(...xs) + 6);
+        const maxY = Math.min(canvas.clientHeight - 6, Math.max(...ys) + 6);
+        const w = Math.max(24, maxX - minX);
+        const h = Math.max(24, maxY - minY);
+        const tick = Math.min(12, w * 0.25, h * 0.25);
+        shapes.push(
+          node("rect", { class: `agent-box3d${cls}`, x: minX, y: minY, width: w, height: h, rx: 4 }),
+          node("path", {
+            class: `agent-corners${cls}`,
+            d: `M${minX},${minY + tick}V${minY}H${minX + tick} M${minX + w - tick},${minY}H${minX + w}V${minY + tick} M${minX},${minY + h - tick}V${minY + h}H${minX + tick} M${minX + w - tick},${minY + h}H${minX + w}V${minY + h - tick}`,
+          }),
+        );
+        if (agentView.label) {
+          const labelY = minY > 26 ? minY - 6 : minY + 16;
+          const estW = agentView.label.length * 6.5 + 14;
+          const lx = Math.min(Math.max(6, minX), Math.max(6, canvas.clientWidth - estW - 6));
+          shapes.push(
+            node("rect", { class: `agent-badge-bg${cls}`, x: lx, y: labelY - 13, width: estW, height: 18, rx: 4 }),
+            node("text", { class: `agent-badge-text${cls}`, x: lx + 7, y: labelY }, agentView.label),
+          );
+        }
+      }
+      // Show where the agent's 3D camera sits relative to the model, pointing into its target.
+      const az = aCam.azimuth * Math.PI / 180;
+      const el = aCam.elevation * Math.PI / 180;
+      const reach = Math.min(aCam.distance, radius(tab) * 1.55);
+      const eyePt = [
+        aCam.target[0] + reach * Math.cos(el) * Math.cos(az),
+        aCam.target[1] + reach * Math.cos(el) * Math.sin(az),
+        aCam.target[2] + reach * Math.sin(el),
+      ];
+      const pTarget = project(aCam.target, cam);
+      const pEye = project(eyePt, cam);
+      if (pTarget && pEye) {
+        shapes.push(
+          node("line", { class: `agent-ray3d${cls}`, x1: pEye[0], y1: pEye[1], x2: pTarget[0], y2: pTarget[1] }),
+          node("circle", { class: `agent-eye3d${cls}`, cx: pEye[0], cy: pEye[1], r: 5 }),
+          node("circle", { class: `agent-target3d${cls}`, cx: pTarget[0], cy: pTarget[1], r: 3 }),
+        );
+      }
     }
     overlay.replaceChildren(...shapes);
   }
@@ -634,6 +711,10 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
   return {
     mount, unmount, disposeTab, resize, redraw, fit, setViewPreset, setTool, clearMeasure, renderSnapshot,
     setTheme: redraw,
+    setAgentView(next) {
+      agentView = next;
+      if (tab && programs && canvas.clientWidth && canvas.clientHeight) drawOverlay();
+    },
     setGrid(on) {
       grid = on;
       redraw();

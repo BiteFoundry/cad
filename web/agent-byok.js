@@ -87,6 +87,26 @@ export const BYOK_TOOLS = [
       },
     },
   },
+  {
+    name: "cad_markup_add",
+    description: "Add a visible defect or inspection annotation directly onto a 2D drawing in Model Space. kind is one of C (Crack), MC (Map Crack), SC (Scaling), SP (Spalling), DL (Delamination), L (Leakage), EF (Efflorescence), RE (Rebar Exposure). geometry is point (1 point), line (2+ points), or polygon (3+ points), with points as [[x, y], ...] in drawing coordinates.",
+    parameters: {
+      type: "object",
+      required: ["kind", "geometry", "points"],
+      properties: {
+        file: { type: "string" },
+        kind: { type: "string", enum: ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE"] },
+        geometry: { type: "string", enum: ["point", "line", "polygon"] },
+        points: {
+          type: "array",
+          minItems: 1,
+          items: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
+        },
+        member: { type: "string" },
+        note: { type: "string" },
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer. The user has 2D drawings (DWG, DXF) and 3D models (STEP, IGES, STL) open as tabs, and you inspect them only through the tools.
@@ -94,6 +114,7 @@ const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer
 - Call cad_viewer_state first whenever you are unsure what is open. Every other tool takes an optional "file", the file name of an open tab, and works on the active tab without it.
 - 2D drawings: cad_info for an overview, cad_takeoff for quantities, cad_lint for quality findings, cad_diff for revision changes, cad_tables for schedules (list them, then page one table), cad_grep to find text.
 - cad_focus shows the user what you are looking at: on a 2D drawing pass a bbox, and optionally a layout and a clockwise rotation.
+- cad_markup_add places a visible defect/inspection annotation (point, line, or polygon) directly onto a 2D drawing when the user asks you to mark, annotate, or record an issue.
 - 3D models: you cannot see a model until you capture it. Call cad_focus with camera_3d and capture: true to receive a PNG of that view. To look all the way around, orbit 360 degrees by repeating it at several azimuths (for example 0, 90, 180 and 270 at elevation 25), then the top and bottom presets when they matter.
 - A tool result of {"truncated": true, "preview": ...} was cut short: narrow the request with a file, a table index, offset and limit, or a query.
 - Answer from what the tools returned, with their numbers and units. When a tool fails, say what failed. Reply briefly, in the user's language.`;
@@ -417,4 +438,121 @@ export function saveByokKey(provider, key, storage = sessionStore()) {
   } catch {
     // Without session storage the key lives in the input only.
   }
+}
+
+/** Parse inline markdown (`code`, **bold**, *italic*) into safe `{ type, text }` tokens. */
+export function parseInlineMarkdown(text) {
+  const tokens = [];
+  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+  let last = 0;
+  for (const m of String(text ?? "").matchAll(re)) {
+    if (m.index > last) tokens.push({ type: "text", text: text.slice(last, m.index) });
+    if (m[1] !== undefined) tokens.push({ type: "code", text: m[1] });
+    else if (m[2] !== undefined) tokens.push({ type: "strong", text: m[2] });
+    else tokens.push({ type: "em", text: m[3] });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) tokens.push({ type: "text", text: text.slice(last) });
+  return tokens;
+}
+
+/** Parse block markdown (fenced code, headings, ul/ol lists, paragraphs) into structured blocks. */
+export function parseMarkdownBlocks(text) {
+  const blocks = [];
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    if (line.trimStart().startsWith("```")) {
+      const code = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) code.push(lines[i++]);
+      if (i < lines.length) i += 1;
+      blocks.push({ type: "codeblock", text: code.join("\n") });
+      continue;
+    }
+    const heading = line.match(/^\s*#{1,6}\s+(.+)$/);
+    if (heading) {
+      blocks.push({ type: "heading", text: heading[1].trim() });
+      i += 1;
+      continue;
+    }
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        items.push(lines[i++].replace(/^\s*[-*•]\s+/, ""));
+      }
+      blocks.push({ type: "ul", items });
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i++].replace(/^\s*\d+\.\s+/, ""));
+      }
+      blocks.push({ type: "ol", items });
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trimStart().startsWith("```") &&
+      !/^\s*(?:#{1,6}|[-*•]|\d+\.)\s+/.test(lines[i])
+    ) {
+      para.push(lines[i++]);
+    }
+    blocks.push({ type: "p", text: para.join("\n") });
+  }
+  return blocks;
+}
+
+/** Render markdown into a DOM DocumentFragment without ever touching innerHTML. */
+export function renderMarkdown(text, doc = document) {
+  const frag = doc.createDocumentFragment();
+  const appendInline = (parent, raw) => {
+    const parts = raw.split("\n");
+    parts.forEach((part, idx) => {
+      if (idx > 0) parent.appendChild(doc.createElement("br"));
+      for (const tok of parseInlineMarkdown(part)) {
+        if (tok.type === "text") parent.appendChild(doc.createTextNode(tok.text));
+        else {
+          const node = doc.createElement(tok.type);
+          node.textContent = tok.text;
+          parent.appendChild(node);
+        }
+      }
+    });
+  };
+  for (const block of parseMarkdownBlocks(text)) {
+    if (block.type === "codeblock") {
+      const pre = doc.createElement("pre");
+      const code = doc.createElement("code");
+      code.textContent = block.text;
+      pre.appendChild(code);
+      frag.appendChild(pre);
+    } else if (block.type === "heading") {
+      const p = doc.createElement("p");
+      p.className = "md-h";
+      appendInline(p, block.text);
+      frag.appendChild(p);
+    } else if (block.type === "ul" || block.type === "ol") {
+      const list = doc.createElement(block.type);
+      for (const item of block.items) {
+        const li = doc.createElement("li");
+        appendInline(li, item);
+        list.appendChild(li);
+      }
+      frag.appendChild(list);
+    } else {
+      const p = doc.createElement("p");
+      appendInline(p, block.text);
+      frag.appendChild(p);
+    }
+  }
+  return frag;
 }

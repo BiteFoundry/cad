@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BYOK_PROVIDERS, BYOK_TOOLS, loadByokKey, runByokAgent, saveByokKey } from "./agent-byok.js";
+import {
+  BYOK_PROVIDERS,
+  BYOK_TOOLS,
+  loadByokKey,
+  parseInlineMarkdown,
+  parseMarkdownBlocks,
+  runByokAgent,
+  saveByokKey,
+} from "./agent-byok.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
 const ASK = [{ role: "user", text: "What is open?" }];
@@ -131,6 +139,25 @@ test("the providers and the eight tool schemas are the frozen contract", () => {
               },
             },
             capture: { type: "boolean" },
+            note: { type: "string" },
+          },
+        },
+      ],
+      [
+        "cad_markup_add",
+        {
+          type: "object",
+          required: ["kind", "geometry", "points"],
+          properties: {
+            file,
+            kind: { type: "string", enum: ["C", "MC", "SC", "SP", "DL", "L", "EF", "RE"] },
+            geometry: { type: "string", enum: ["point", "line", "polygon"] },
+            points: {
+              type: "array",
+              minItems: 1,
+              items: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
+            },
+            member: { type: "string" },
             note: { type: "string" },
           },
         },
@@ -559,4 +586,21 @@ test("storage that is missing or throws reads as no key and saves nothing", (t) 
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, get: refuse });
   assert.equal(loadByokKey("openai"), "");
   assert.doesNotThrow(() => saveByokKey("openai", "sk"));
+});
+
+test("markdown parser splits headings, lists, fenced code, paragraphs, and inline styles safely", () => {
+  const blocks = parseMarkdownBlocks("## Shape\n\n- **L-bracket** with `demo-bracket.step`\n- *Two* holes\n\n1. First\n2. Second\n\n```txt\n<script>alert(1)</script>\n```");
+  assert.deepEqual(blocks, [
+    { type: "heading", text: "Shape" },
+    { type: "ul", items: ["**L-bracket** with `demo-bracket.step`", "*Two* holes"] },
+    { type: "ol", items: ["First", "Second"] },
+    { type: "codeblock", text: "<script>alert(1)</script>" },
+  ]);
+  assert.deepEqual(parseInlineMarkdown("**bold** and `**code**` and *em*"), [
+    { type: "strong", text: "bold" },
+    { type: "text", text: " and " },
+    { type: "code", text: "**code**" },
+    { type: "text", text: " and " },
+    { type: "em", text: "em" },
+  ]);
 });

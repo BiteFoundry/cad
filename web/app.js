@@ -506,18 +506,66 @@ function paintOverlay() {
     });
   }
   if (tab.picked) rect(tab.picked.bbox, "pick");
-  // Where the agent just looked: kept on the tab, so that the frames of a flight draw it again.
+  // Live synchronized Agent View box on the main 2D stage (PiP & POV), gliding smoothly to each target.
   const { agentFocus } = tab;
-  if (agentFocus?.layout === tab.layout && performance.now() < agentFocus.expiresAt) rect(agentFocus.box, "agent-focus");
+  if (agentViewMode !== "off" && agentFocus?.layout === tab.layout) {
+    let drawBox = agentFocus.box;
+    if (agentFocus.fromBox && agentFocus.animStart) {
+      const p = Math.min(1, (performance.now() - agentFocus.animStart) / AGENT_GLIDE_MS);
+      const e = 1 - (1 - p) ** 3;
+      const lerp = (a, b) => a + (b - a) * e;
+      drawBox = {
+        min_x: lerp(agentFocus.fromBox.min_x, agentFocus.box.min_x),
+        min_y: lerp(agentFocus.fromBox.min_y, agentFocus.box.min_y),
+        max_x: lerp(agentFocus.fromBox.max_x, agentFocus.box.max_x),
+        max_y: lerp(agentFocus.fromBox.max_y, agentFocus.box.max_y),
+      };
+      if (p < 1) requestAnimationFrame(() => cur() === tab && paintOverlay());
+      else agentFocus.fromBox = null;
+    }
+    const padMin = (drawBox.max_x - drawBox.min_x) * cam.scale < 24 || (drawBox.max_y - drawBox.min_y) * cam.scale < 24 ? 14 / cam.scale : 3 / cam.scale;
+    const boxPts = [
+      [drawBox.min_x - padMin, drawBox.max_y + padMin],
+      [drawBox.max_x + padMin, drawBox.max_y + padMin],
+      [drawBox.max_x + padMin, drawBox.min_y - padMin],
+      [drawBox.min_x - padMin, drawBox.min_y - padMin],
+    ];
+    const screenPts = boxPts.map(toScreen);
+    const mutCls = agentFocus.mutated ? " is-mutated" : "";
+    if (agentFocus.pipQuad) {
+      nodes.push(svg("polygon", { points: path(agentFocus.pipQuad), class: `agent-focus-frame${mutCls}` }));
+    }
+    if (agentFocus.mutated) {
+      nodes.push(svg("polygon", { points: screenPts.map((p) => p.join(",")).join(" "), class: "agent-focus-halo" }));
+    }
+    nodes.push(svg("polygon", { points: screenPts.map((p) => p.join(",")).join(" "), class: `agent-focus${mutCls}` }));
+    // Floating live label anchored above the box so the user sees both what the agent inspects and when it edits.
+    const topX = Math.min(...screenPts.map((p) => p[0]));
+    const topY = Math.min(...screenPts.map((p) => p[1]));
+    if (agentFocus.label) {
+      const estW = agentFocus.label.length * 6.8 + 16;
+      const lx = Math.min(Math.max(8, topX), Math.max(8, stage.clientWidth - estW - 8));
+      const ly = topY > 28 ? topY - 6 : topY + 18;
+      nodes.push(
+        svg("rect", { x: lx, y: ly - 13, width: estW, height: 18, rx: 4, class: `agent-badge-bg${mutCls}` }),
+        svg("text", { x: lx + 8, y: ly, class: `agent-badge-text${mutCls}` }, agentFocus.label),
+      );
+    }
+  }
   if (tab.searchHit) {
     const [x, y] = toScreen(tab.searchHit);
     nodes.push(svg("rect", { x: x - 14, y: y - 14, width: 28, height: 28, class: "search-hit" }));
   }
 
+  const nowMs = performance.now();
   for (const defect of inModel ? tab.markup.file.defects : []) {
     const isSelected = defect.id === tab.selectedId;
-    const group = svg("g", { class: isSelected ? "is-selected" : "", "data-kind": defect.kind });
+    const isAgentNew = (tab.agentNewDefects?.get(defect.id) ?? 0) > nowMs;
+    const group = svg("g", { class: `${isSelected ? "is-selected" : ""}${isAgentNew ? " is-agent-new" : ""}`.trim(), "data-kind": defect.kind });
     const [x, y] = toScreen(defect.points[0]);
+    if (isAgentNew) {
+      group.append(svg("circle", { cx: x, cy: y, r: 16, class: "defect-agent-ring" }));
+    }
     if (defect.geometry === "point") {
       group.append(svg("circle", { cx: x, cy: y, r: 8, class: "defect point", "data-id": defect.id }));
     } else {
@@ -2042,8 +2090,10 @@ function createTabState(id, info) {
     picked: null,
     /** World point of the attribute or text last jumped to. */
     searchHit: null,
-    /** `{ box, layout, expiresAt }` of the agent event last shown here: see showAgentEvent. */
+    /** Live `{ box, layout, rotation, label, mutated, fromBox, animStart }` of the agent's current 2D viewport. */
     agentFocus: null,
+    /** Defect ids recently added/edited by the agent (`id -> expiresAt`) for highlight rings. */
+    agentNewDefects: new Map(),
     pickSeq: 0,
   };
 }
@@ -3077,11 +3127,22 @@ function renderAgentBtn() {
   $("agent-mode").textContent = t(agentReadOnly ? "agentReadOnly" : "agentReadWrite");
 }
 
+const AGENT_GLIDE_MS = 280;
+const AGENT_QUEUE_MAX = 8;
+const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize"]);
+const isMutationEvent = (event) => Boolean(event?.mutated || event?.reload_markup || AGENT_MUTATE_TOOLS.has(event?.tool));
+
+function agentBadgeLabel(event, extra = "") {
+  const prefix = t(isMutationEvent(event) ? "agentBadgeEdited" : "agentBadgeInspect");
+  return [prefix, extra || event.tool].filter(Boolean).join(" · ");
+}
+
 function renderAgentLog() {
   $("agent-empty").hidden = agentLog.length > 0;
   $("agent-log").replaceChildren(...agentLog.toReversed().map((event) => {
     const file = event.file ?? event.model_file;
     const li = jumpItem([[event.tool, file].filter(Boolean).join(" · ")], event.summary, () => run(() => showAgentEvent(event)));
+    if (isMutationEvent(event)) li.classList.add("is-mutated");
     // What the agent did to a whole folder has no place to go to.
     li.firstChild.disabled = !file && !event.camera_3d;
     return li;
@@ -3094,11 +3155,32 @@ let agentViewMode = "pip";
 let agentEvent = null;
 let agentOrbit = null;
 let stopAgentOrbit = () => {};
-/** Views are shown one after another, and of those that wait only the newest. */
-let agentShowing = Promise.resolve();
+/** Queued focus/mutation views play sequentially so multi-angle inspections are visibly tracked. */
+let agentQueue = [];
+let agentDraining = false;
+let agentEpoch = 0;
 /** The frame an MCP client is sent, and the agent's 2D viewport before it is turned onto the PiP. */
 const captureCanvas = Object.assign(document.createElement("canvas"), { width: 1024, height: 640 });
 const agentBitmap = document.createElement("canvas");
+
+/** Record the live 2D focus box on `tab` so the main drawing highlights where the agent is looking or editing. */
+function setTabAgentFocus(tab, box, layout, event, pipQuad = null) {
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const prev = tab.agentFocus?.layout === layout ? tab.agentFocus.box : null;
+  const rotDeg = event.rotation != null ? Math.round(((event.rotation % 360) + 360) % 360) : 0;
+  const extra = isMutationEvent(event) ? event.tool : (rotDeg ? `${rotDeg}°` : event.tool);
+  tab.agentFocus = {
+    box,
+    layout,
+    rotation: event.rotation ?? 0,
+    pipQuad,
+    mutated: isMutationEvent(event),
+    label: agentBadgeLabel(event, extra),
+    fromBox: !reduced && prev ? prev : null,
+    animStart: !reduced && prev ? performance.now() : 0,
+  };
+  if (cur() === tab) paintOverlay();
+}
 
 /** The 3D tab an agent event speaks of: the one of the file it names, and without a name the one in front, else the last opened. */
 function agentTab3d(event) {
@@ -3135,15 +3217,38 @@ function agentBox(tab, bbox, layout, world) {
     : nearBox(world, tab.info.unit_to_m, bbox.min_x, bbox.min_y, layout !== "Model");
 }
 
-/** Turn the agent's camera on `model` from `from` to `to`, giving `show` each camera on the way. */
-function orbitAgent(model, from, to, show) {
+/** Turn the agent's camera on `model` from `from` to `to`, giving `show` each camera on the way and resolving when done. */
+function orbitAgent(model, from, to, event, show) {
   stopAgentOrbit();
-  stopAgentOrbit = animateCamera3d(from, to, AGENT_ORBIT_MS, (cam) => {
-    // Its tab may have been closed on the way.
-    if (!tabs3d.has(model.id)) return;
-    agentOrbit = { model, cam };
-    $("agent-pip-hud").textContent = `3D · Az ${((Math.round(cam.azimuth) % 360) + 360) % 360}° El ${Math.round(cam.elevation)}°`;
-    show(cam);
+  const mutated = isMutationEvent(event);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const duration = reduced || !from ? 0 : AGENT_ORBIT_MS;
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const cancel = animateCamera3d(from, to, duration, (cam) => {
+      // Its tab may have been closed on the way.
+      if (!tabs3d.has(model.id)) {
+        done();
+        return;
+      }
+      agentOrbit = { model, cam };
+      const az = ((Math.round(cam.azimuth) % 360) + 360) % 360;
+      const el = Math.round(cam.elevation);
+      $("agent-pip-hud").textContent = `3D · Az ${az}° El ${el}°`;
+      viewer3d.setAgentView(agentViewMode === "pip" ? { modelId: model.id, cam, label: agentBadgeLabel(event, `Az ${az}° El ${el}°`), mutated } : null);
+      show(cam);
+    });
+    const timer = setTimeout(done, duration + 25);
+    stopAgentOrbit = () => {
+      clearTimeout(timer);
+      cancel();
+      done();
+    };
   });
 }
 
@@ -3155,7 +3260,7 @@ async function showAgentEvent(event) {
     await openTab(model.id);
     if (cur3d() !== model) return;
     const { clientWidth, clientHeight } = $("stage3d");
-    orbitAgent(model, { ...model.cam3d }, resolveCamera3d(model, event.camera_3d, clientWidth / clientHeight || 1), ({ target, distance, azimuth, elevation }) => {
+    await orbitAgent(model, { ...model.cam3d }, resolveCamera3d(model, event.camera_3d, clientWidth / clientHeight || 1), event, ({ target, distance, azimuth, elevation }) => {
       Object.assign(model.cam3d, { target, distance, azimuth, elevation });
       viewer3d.redraw();
     });
@@ -3172,7 +3277,7 @@ async function showAgentEvent(event) {
   if (!world) return;
   const bbox = event.bbox ?? world;
   const box = agentBox(tab, bbox, layout, world);
-  tab.agentFocus = { box: bbox, layout, expiresAt: performance.now() + AGENT_FOCUS_MS };
+  setTabAgentFocus(tab, bbox, layout, event);
   const jumped = layout !== tab.layout;
   if (jumped) setLayout(tab, layout, box);
   // The agent turns the view clockwise in degrees. Without a turn of its own the view stays as it is turned.
@@ -3181,8 +3286,6 @@ async function showAgentEvent(event) {
     tab.cam.rot = rot;
     flyTo(tab, box);
   }
-  // The paint after its time takes the mark away.
-  setTimeout(requestPaint, AGENT_FOCUS_MS + 50);
 }
 
 /** The agent's own view of a drawing on the PiP: fetched upright beside the viewport of the stage, then turned as the agent turned it. */
@@ -3191,11 +3294,18 @@ async function pipAgent2d(event) {
   const layout = event.layout || "Model";
   const world = spaceBbox(tab, layout);
   if (!world) return;
-  $("agent-pip").hidden = false;
+  const bbox = event.bbox ?? world;
+  const mutated = isMutationEvent(event);
+  viewer3d.setAgentView(null);
+  const pipBox = $("agent-pip");
+  pipBox.hidden = false;
+  pipBox.classList.toggle("is-mutated", mutated);
   const pip = $("agent-pip-canvas");
   const [w, h, dpr] = [pip.clientWidth, pip.clientHeight, window.devicePixelRatio || 1];
   const rot = normalizeRot((event.rotation ?? 0) * RAD);
-  const cam = fitCameraBox(agentBox(tab, event.bbox ?? world, layout, world), w, h, 1.08, rot);
+  const cam = fitCameraBox(agentBox(tab, bbox, layout, world), w, h, 1.08, rot);
+  const pipQuad = rot !== 0 && w && h ? [[0, 0], [w, 0], [w, h], [0, h]].map((pt) => toWorldPoint(pt, cam, w, h)) : null;
+  setTabAgentFocus(tab, bbox, layout, event, pipQuad);
   const [width, height] = rotatedWorldSize(w, h, rot);
   const view = { ...cam, width, height };
   const res = await api(`/api/viewport?${viewportParams({ ...tab, layout }, view, dpr)}`, { slot: "agent-pip" });
@@ -3205,50 +3315,114 @@ async function pipAgent2d(event) {
   ctx.translate(pip.width / 2, pip.height / 2);
   ctx.rotate(rot);
   ctx.drawImage(agentBitmap, -agentBitmap.width / 2, -agentBitmap.height / 2);
+  const k = cam.scale * dpr;
   if (event.bbox) {
-    // Where the agent looked, as the stage marks it: see .agent-focus.
-    const [k, b] = [cam.scale * dpr, event.bbox];
-    ctx.strokeStyle = getComputedStyle(pip).color;
+    // Where the agent looked or edited, matching the main stage indicator.
+    const b = event.bbox;
+    ctx.strokeStyle = mutated ? "#ea580c" : getComputedStyle(pip).color;
     ctx.lineWidth = 2 * dpr;
     ctx.setLineDash([7 * dpr, 4 * dpr]);
     ctx.strokeRect((b.min_x - cam.x) * k, (cam.y - b.max_y) * k, (b.max_x - b.min_x) * k, (b.max_y - b.min_y) * k);
+    ctx.setLineDash([]);
   }
-  $("agent-pip-hud").textContent = `2D · ${Math.round(rot / RAD)}°`;
+  // Draw Model Space defects inside the PiP too so agent edits show up in both views immediately.
+  if (layout === "Model" && tab.markup?.file?.defects?.length) {
+    const nowMs = performance.now();
+    for (const defect of tab.markup.file.defects) {
+      const pts = defect.points.map(([x, y]) => [(x - cam.x) * k, (cam.y - y) * k]);
+      const isNew = (tab.agentNewDefects?.get(defect.id) ?? 0) > nowMs;
+      ctx.strokeStyle = isNew ? "#ea580c" : "#dc2626";
+      ctx.fillStyle = isNew ? "rgba(234, 88, 12, 0.25)" : "rgba(220, 38, 38, 0.18)";
+      ctx.lineWidth = (isNew ? 3 : 2) * dpr;
+      if (defect.geometry === "point" && pts[0]) {
+        ctx.beginPath();
+        ctx.arc(pts[0][0], pts[0][1], (isNew ? 7 : 5) * dpr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else if (pts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i][0], pts[i][1]);
+        if (defect.geometry === "polygon") {
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.stroke();
+      }
+    }
+  }
+  $("agent-pip-hud").textContent = `${mutated ? `${t("agentBadgeEdited")} · ` : ""}2D · ${Math.round(rot / RAD)}°`;
 }
 
 /** The agent's own view of a model on the PiP, turning to its camera from where it last was. */
-function pipAgent3d(event) {
+async function pipAgent3d(event) {
   const model = agentTab3d(event);
   if (!model) return;
-  $("agent-pip").hidden = false;
+  const pipBox = $("agent-pip");
+  pipBox.hidden = false;
+  pipBox.classList.toggle("is-mutated", isMutationEvent(event));
   const pip = $("agent-pip-canvas");
   const dpr = window.devicePixelRatio || 1;
   [pip.width, pip.height] = [Math.round(pip.clientWidth * dpr), Math.round(pip.clientHeight * dpr)];
   const from = agentOrbit?.model === model ? agentOrbit.cam : null;
-  orbitAgent(model, from, resolveCamera3d(model, event.camera_3d, pip.width / pip.height), (cam) => viewer3d.renderSnapshot(model, cam, pip));
+  await orbitAgent(model, from, resolveCamera3d(model, event.camera_3d, pip.width / pip.height), event, (cam) => viewer3d.renderSnapshot(model, cam, pip));
+}
+
+async function drainAgentQueue(epoch) {
+  if (agentDraining) return;
+  agentDraining = true;
+  try {
+    while (agentQueue.length && epoch === agentEpoch) {
+      const event = agentQueue.shift();
+      if (agentViewMode === "off" || !(event.file || event.camera_3d)) continue;
+      stopAgentOrbit();
+      $("agent-pip-caption").textContent = [event.tool, event.summary].filter(Boolean).join(" · ");
+      if (agentViewMode === "pov") await showAgentEvent(event);
+      else if (event.camera_3d) await pipAgent3d(event);
+      else await pipAgent2d(event);
+      // Brief pause between queued steps so the human eye can follow each inspection angle.
+      if (agentQueue.length && epoch === agentEpoch) await new Promise((ok) => setTimeout(ok, 180));
+    }
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    agentDraining = false;
+    if (agentQueue.length && epoch === agentEpoch) drainAgentQueue(epoch);
+  }
 }
 
 /** Show where an agent event points as the Agent View is set: on the PiP, in POV on the stage itself, or not at all. */
 function showAgentView(event) {
   agentEvent = event;
-  agentShowing = agentShowing.then(async () => {
-    // What the agent did to a whole folder has no place to show.
-    if (event !== agentEvent || agentViewMode === "off" || !(event.file || event.camera_3d)) return;
-    stopAgentOrbit();
-    $("agent-pip-caption").textContent = [event.tool, event.summary].filter(Boolean).join(" · ");
-    if (agentViewMode === "pov") await showAgentEvent(event);
-    else if (event.camera_3d) pipAgent3d(event);
-    else await pipAgent2d(event);
-  }).catch((e) => toast(e.message));
+  if (agentViewMode === "off" || !(event.file || event.camera_3d)) return;
+  const keepStep = Boolean(event.camera_3d || event.bbox || isMutationEvent(event));
+  if (keepStep) {
+    agentQueue.push(event);
+    if (agentQueue.length > AGENT_QUEUE_MAX) agentQueue = agentQueue.slice(-AGENT_QUEUE_MAX);
+  } else {
+    // Non-focus read events coalesce if nothing explicit is queued ahead.
+    if (!agentQueue.some((e) => e.camera_3d || e.bbox || isMutationEvent(e))) agentQueue = [event];
+    else agentQueue.push(event);
+  }
+  drainAgentQueue(agentEpoch);
 }
 
 function setAgentViewMode(mode) {
   agentViewMode = mode;
+  agentEpoch += 1;
+  agentQueue = [];
   for (const button of $("agent-view-mode").children) button.setAttribute("aria-pressed", String(button.dataset.agentView === mode));
   $("agent-pov").hidden = mode !== "pov";
   // The PiP comes back with the first view shown on it.
   $("agent-pip").hidden = true;
+  $("agent-pip").classList.remove("is-mutated");
   stopAgentOrbit();
+  if (mode === "off") {
+    viewer3d.setAgentView(null);
+    for (const tab of tabsMap.values()) tab.agentFocus = null;
+    if (cur()) paintOverlay();
+    return;
+  }
   if (agentEvent) showAgentView(agentEvent);
 }
 
@@ -3298,17 +3472,27 @@ async function heardAgent(events) {
   for (const id of new Set(events.filter((event) => event.reload_markup).map((event) => event.tab_id))) {
     const tab = tabsMap.get(id);
     if (!tab) continue;
+    const prevIds = new Set((tab.markup?.file?.defects ?? []).map((d) => d.id));
     if (unsaved(tab)) {
       // Edits not yet saved stay: the banner offers the reload that drops them.
       tab.conflict = true;
       if (tab.id === activeTabId && !showingStart) $("conflict").hidden = false;
     } else {
       await loadMarkup(tab).catch((e) => toast(e.message));
+      const until = performance.now() + 8000;
+      for (const defect of tab.markup?.file?.defects ?? []) {
+        if (!prevIds.has(defect.id)) tab.agentNewDefects.set(defect.id, until);
+      }
+      if (cur() === tab) paintOverlay();
     }
   }
+  const latest = events.at(-1);
+  if (isMutationEvent(latest) && latest.summary) toast(t("agentAppliedChange", { summary: latest.summary }));
   // A shape or a measurement under way is not taken from the hand. The view is not waited for: the next frame may be asked for meanwhile.
   const drawing = draft.length > 0 || (ruler.points.length > 0 && !ruler.finished);
-  if (!drawing) showAgentView(events.at(-1));
+  if (!drawing) {
+    for (const event of events) showAgentView(event);
+  }
 }
 
 /** Hear the agent for as long as the server answers. Each answer waits there for the next event: see `since`. */
@@ -3354,7 +3538,9 @@ const byokMessages = [];
 let byokStop = null;
 
 function byokSay(kind, text) {
-  const line = el("li", { className: `is-${kind}`, textContent: text });
+  const line = el("li", { className: `is-${kind}` });
+  if (kind === "assistant" && byok?.renderMarkdown) line.append(byok.renderMarkdown(text));
+  else line.textContent = text;
   $("byok-log").append(line);
   line.scrollIntoView({ block: "nearest" });
 }
@@ -3423,23 +3609,93 @@ async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, not
   return { json: { focused: true, file: event.file ?? event.model_file, note }, ...(png && { pngBase64: png }) };
 }
 
+/** Place a visible defect/annotation markup directly on an open 2D drawing from BYOK `cad_markup_add`. */
+async function addMarkupByok({ file, kind, geometry, points, member = "", note = "" }) {
+  if (!KIND_CODES.includes(kind)) throw new Error(`invalid kind: ${kind}`);
+  if (!MIN_POINTS[geometry]) throw new Error(`invalid geometry: ${geometry}`);
+  if (!Array.isArray(points) || points.length < MIN_POINTS[geometry] || !points.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) {
+    throw new Error(`${geometry} requires at least ${MIN_POINTS[geometry]} [x, y] coordinate pairs`);
+  }
+  const tab = await drawingNamed(file);
+  if (!tab.markupReady) await loadMarkup(tab);
+  if (!tab.markup?.file) throw new Error("markup is not editable on this drawing");
+  const { defects } = tab.markup.file;
+  const numbers = defects.filter((d) => d.code.startsWith(`${kind}-`)).map((d) => Number(d.code.match(/(\d+)$/)?.[1] ?? 0));
+  const defect = {
+    id: `def_${crypto.randomUUID().slice(0, 8)}`,
+    code: `${kind}-${String(Math.max(0, ...numbers) + 1).padStart(2, "0")}`,
+    kind,
+    geometry,
+    points: points.map(([x, y]) => [x, y]),
+    width_mm: null,
+    length_m: null,
+    area_m2: null,
+    count_ea: geometry === "point" ? 1 : null,
+    member: String(member ?? ""),
+    memo: String(note ?? ""),
+    photo_path: null,
+    inspector: defects.at(-1)?.inspector ?? "AI Agent",
+    updated_at: "",
+  };
+  measure(tab, defect);
+  pushUndo(tab);
+  defects.push(defect);
+  tab.agentNewDefects.set(defect.id, performance.now() + 8000);
+  setTimeout(() => cur() === tab && paintOverlay(), 8100);
+  edited(tab, defect);
+  if (cur() === tab) selectDefect(defect.id);
+  const xs = defect.points.map((p) => p[0]);
+  const ys = defect.points.map((p) => p[1]);
+  const bbox = { min_x: Math.min(...xs), min_y: Math.min(...ys), max_x: Math.max(...xs), max_y: Math.max(...ys) };
+  const summary = [defect.code, note].filter(Boolean).join(" · ");
+  await heardAgent([{ tool: "cad_markup_add", file: tab.info.file, tab_id: tab.id, layout: "Model", bbox, summary, mutated: true }]);
+  return { json: { added: true, id: defect.id, code: defect.code, kind, geometry, file: tab.info.file, length_m: defect.length_m, area_m2: defect.area_m2 } };
+}
+
 /** What a tool of agent-byok.js answers here, from the drawings and models open in this page: see BYOK_TOOLS. */
 async function byokTool(name, args) {
   if (name === "cad_viewer_state") return { json: viewerState() };
   if (name === "cad_focus") return focusByok(args);
+  if (name === "cad_markup_add") return addMarkupByok(args);
   const tab = await drawingNamed(args.file);
   // Each of these has a tool of its own, so cad_info leaves them out.
   const { takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], tables = [], ...info } = tab.info;
-  if (name === "cad_info") return { json: { ...info, tables: tables.length } };
-  if (name === "cad_takeoff") return { json: takeoff };
-  if (name === "cad_lint") return { json: lint };
-  if (name === "cad_diff") return { json: { diff_mode: Boolean(info.diff_mode), clusters, text_changes, diff_layers } };
-  if (name === "cad_grep") return { json: await apiJson(`/api/grep?q=${encodeURIComponent(args.query)}&${scopeQuery("tab", tab)}`) };
+  const syncRead = (bbox, summary = "") => heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: tab.layout, bbox, summary }]);
+  if (name === "cad_info") {
+    await syncRead(undefined, tab.info.file);
+    return { json: { ...info, tables: tables.length } };
+  }
+  if (name === "cad_takeoff") {
+    await syncRead(undefined, "takeoff");
+    return { json: takeoff };
+  }
+  if (name === "cad_lint") {
+    const firstBox = lint?.findings?.find((f) => f.bbox)?.bbox;
+    await syncRead(firstBox, `${lint?.findings?.length ?? 0} findings`);
+    return { json: lint };
+  }
+  if (name === "cad_diff") {
+    const firstBox = clusters[0] ? { min_x: clusters[0].min_x, min_y: clusters[0].min_y, max_x: clusters[0].max_x, max_y: clusters[0].max_y } : undefined;
+    await syncRead(firstBox, `${clusters.length} areas`);
+    return { json: { diff_mode: Boolean(info.diff_mode), clusters, text_changes, diff_layers } };
+  }
+  if (name === "cad_grep") {
+    const res = await apiJson(`/api/grep?q=${encodeURIComponent(args.query)}&${scopeQuery("tab", tab)}`);
+    const hit = res?.matches?.[0];
+    const hitBox = hit?.bbox ?? (Number.isFinite(hit?.x) && Number.isFinite(hit?.y) ? { min_x: hit.x, min_y: hit.y, max_x: hit.x, max_y: hit.y } : undefined);
+    await syncRead(hitBox, args.query);
+    return { json: res };
+  }
   if (name === "cad_tables") {
-    if (args.table == null) return { json: { tables } };
+    if (args.table == null) {
+      await syncRead(tables[0]?.bbox, `${tables.length} tables`);
+      return { json: { tables } };
+    }
     const page = new URLSearchParams({ tab: tab.id, table: args.table });
     for (const key of ["offset", "limit"]) if (args[key] != null) page.set(key, args[key]);
-    return { json: await apiJson(`/api/table?${page}`) };
+    const res = await apiJson(`/api/table?${page}`);
+    await syncRead(res?.bbox ?? tables[args.table]?.bbox, `table ${args.table}`);
+    return { json: res };
   }
   throw new Error(`unknown tool: ${name}`);
 }
