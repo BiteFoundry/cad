@@ -245,7 +245,7 @@ test("Anthropic: browser headers, no sampling or forced tool, thinking kept, cap
     assert.equal("temperature" in call.body, false);
     assert.equal("tool_choice" in call.body, false);
     assert.equal(call.body.model, "claude-opus-5-6");
-    assert.equal(call.body.max_tokens, 4096);
+    assert.equal(call.body.max_tokens, 16000);
     assert.match(call.body.system, /cad_viewer_state/);
     assert.deepEqual(
       call.body.tools,

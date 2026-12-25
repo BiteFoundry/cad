@@ -442,7 +442,7 @@ export function createViewer3d({ canvas, overlay, onSelectPart, onMeasureChange,
    * and with the stage hidden. False when nothing could be drawn. What the stage showed is drawn again before returning.
    */
   function renderSnapshot(tab3d, cam3d, dst) {
-    if (!ready()) return false;
+    if (!dst.width || !dst.height || !ready()) return false;
     const [w, h] = [dst.width, dst.height];
     const [oldW, oldH] = [canvas.width, canvas.height];
     // Setting a size clears the canvas, so it grows only when it has to.

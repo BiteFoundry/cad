@@ -3384,19 +3384,39 @@ async function drawingNamed(file) {
   return drawingState(id);
 }
 
+/** Normalize a BYOK cad_focus bbox ([min_x, min_y, max_x, max_y] array or {min_x..max_y} object) for the 2D viewer. */
+function normalizeByokBbox(bbox) {
+  if (bbox == null) return undefined;
+  if (Array.isArray(bbox)) {
+    if (bbox.length !== 4 || !bbox.every((n) => typeof n === "number" && Number.isFinite(n))) {
+      throw new Error("bbox must be [min_x, min_y, max_x, max_y]");
+    }
+    const [x1, y1, x2, y2] = bbox;
+    return { min_x: Math.min(x1, x2), min_y: Math.min(y1, y2), max_x: Math.max(x1, x2), max_y: Math.max(y1, y2) };
+  }
+  if (typeof bbox === "object" && ["min_x", "min_y", "max_x", "max_y"].every((k) => typeof bbox[k] === "number" && Number.isFinite(bbox[k]))) {
+    return bbox;
+  }
+  throw new Error("bbox must be [min_x, min_y, max_x, max_y]");
+}
+
 /** cad_focus of the page: the event a server would have sent, heard like one, and its frame when one is asked for. */
 async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, note = "" }) {
   let event;
   if (camera_3d) {
+    if (layout != null || bbox != null || rotation != null) {
+      throw new Error("camera_3d cannot be combined with layout, bbox, or rotation");
+    }
     event = { tool: "cad_focus", model_file: file, camera_3d, summary: note };
     const model = agentTab3d(event);
     if (!model) throw new Error(file ? `no open 3D model named ${file}` : "no 3D model is open");
     event.model_file = model.file;
   } else {
     if (capture) throw new Error("capture is supported with camera_3d only");
+    const box = normalizeByokBbox(bbox);
     const tab = await drawingNamed(file);
     if (!spaceBbox(tab, layout || "Model")) throw new Error(`no layout named ${layout}`);
-    event = { tool: "cad_focus", file: tab.info.file, tab_id: tab.id, layout, bbox, rotation, summary: note };
+    event = { tool: "cad_focus", file: tab.info.file, tab_id: tab.id, layout, bbox: box, rotation, summary: note };
   }
   const png = capture && snapAgent(event) ? captureCanvas.toDataURL("image/png").split(",")[1] : null;
   await heardAgent([event]);
@@ -3436,22 +3456,26 @@ async function sendByok() {
   $("byok-send").hidden = true;
   $("byok-stop").hidden = false;
   let said = "";
+  let errored = false;
   try {
     const answer = await byok.runByokAgent({
       provider, apiKey, messages: byokMessages, signal: byokStop.signal,
       model: $("byok-model").value.trim() || undefined,
-      // What a tool cannot do is told to the model, which may ask again.
-      executeTool: (name, args) => byokTool(name, args ?? {}).catch((e) => ({ json: { error: e.message } })),
+      // Let agent-byok.js catch tool errors so it logs them and marks Anthropic tool_result is_error.
+      executeTool: (name, args) => byokTool(name, args ?? {}),
       onEvent: (ev) => {
         if (ev.type === "tool_end") byokSay("tool", `${ev.name} · ${ev.summary}`);
         else if (ev.type === "text") byokSay("assistant", (said = ev.text));
-        else if (ev.type === "error") byokSay("error", ev.message);
+        else if (ev.type === "error") {
+          errored = true;
+          byokSay("error", ev.message);
+        }
       },
     });
     if (answer.text) byokMessages.push({ role: "assistant", text: answer.text });
     if (answer.text && answer.text !== said) byokSay("assistant", answer.text);
   } catch (e) {
-    if (e.name !== "AbortError") byokSay("error", e.message);
+    if (!errored && e.name !== "AbortError") byokSay("error", e.message);
   } finally {
     byokStop = null;
     $("byok-send").hidden = false;

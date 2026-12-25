@@ -198,7 +198,7 @@ const ADAPTERS = {
       },
       body: {
         model,
-        max_tokens: 4096,
+        max_tokens: 16000,
         system: SYSTEM_PROMPT,
         tools: BYOK_TOOLS.map(({ name, description, parameters }) => ({
           name,
