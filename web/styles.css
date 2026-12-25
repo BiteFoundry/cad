@@ -1008,6 +1008,7 @@ summary:hover { color: var(--text); }
 .diff-pin.is-active text { fill: #ffffff; }
 :root[data-theme="dark"] .diff-pin.is-active text { fill: #141c28; }
 .search-hit { fill: var(--search-fill); stroke: var(--modified); stroke-width: 1.75; }
+.agent-focus { fill: var(--accent-tint); stroke: var(--accent-signal); stroke-width: 2; stroke-dasharray: 7 4; pointer-events: none; }
 .ruler { fill: none; stroke: var(--ruler); stroke-width: 1.75; }
 .ruler-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 5; paint-order: stroke; font-size: 13px; font-weight: 600; }
 .snap { fill: none; stroke: var(--ruler); stroke-width: 1.5; pointer-events: none; }
@@ -1146,6 +1147,45 @@ summary:hover { color: var(--text); }
   color: var(--text);
 }
 #export-menu hr { width: 100%; height: 1px; margin: 4px 0; border: 0; background: var(--rule); }
+
+/* Agent watch: only `cad serve` has an MCP client to watch. */
+body.is-wasm .http-only { display: none !important; }
+#agent-btn { display: inline-flex; align-items: center; gap: 5px; }
+#agent-label { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; }
+.agent-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.5; }
+#agent-btn.is-live .agent-dot { background: var(--accent-signal); animation: agent-pulse 1.6s ease-in-out infinite; }
+#agent-btn.is-offline { color: var(--modified); }
+@keyframes agent-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #agent-btn.is-live .agent-dot { animation: none; opacity: 1; }
+}
+#agent-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(350px, calc(100vw - 16px));
+  max-height: min(520px, 72vh);
+  padding: 12px;
+  overflow-y: auto;
+  background: var(--menu-bg);
+  border: 1px solid var(--rule-strong);
+  border-radius: 9px;
+  box-shadow: var(--menu-shadow);
+  color: var(--text);
+  font-size: 12px;
+}
+#agent-menu:popover-open { display: flex; flex-direction: column; gap: 9px; }
+.agent-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.agent-row label { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; cursor: pointer; }
+.agent-row code { flex: 1 0 100%; font: 500 11.5px/1.2 var(--mono); color: var(--secondary); }
+.agent-row .subtle-btn { flex: 1 1 auto; }
+#agent-menu h2 { margin: 3px 0 0; font-size: 12px; font-weight: 600; }
+#agent-log { padding: 0; }
+#agent-log button:disabled { opacity: 1; }
+#agent-log button:disabled .chevron { visibility: hidden; }
 
 #cmd-palette {
   width: min(460px, 92vw);

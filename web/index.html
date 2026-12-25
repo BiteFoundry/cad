@@ -342,6 +342,9 @@
     <span class="status-right">
       <span class="local-pill wasm-only" data-i18n="localWasm">Local WASM</span>
       <button id="open-feedback" class="text-btn wasm-only" data-open-feedback data-i18n="feedbackBtn">Feedback</button>
+      <button id="agent-btn" class="text-btn http-only" popovertarget="agent-menu" hidden title="Agent activity and MCP connection" data-i18n-title="agentMenuTitle">
+        <span class="agent-dot"></span><span id="agent-label">Agent</span>
+      </button>
       <button id="open-palette" class="text-btn">Ctrl+K</button>
     </span>
   </footer>
@@ -361,6 +364,21 @@
   <hr class="wasm-only">
   <button role="menuitem" class="wasm-only" data-action="export_markup_json" data-i18n="expMarkupJson">Save Defect JSON</button>
   <button role="menuitem" class="wasm-only" data-action="import_markup_json" data-i18n="impMarkupJson">Load Defect JSON</button>
+</div>
+<div id="agent-menu" class="http-only" popover aria-label="Agent activity and MCP connection" data-i18n-aria="agentMenuTitle">
+  <div class="agent-row">
+    <label><input id="agent-follow" type="checkbox" checked><span data-i18n="agentFollow">Follow agent</span></label>
+    <span id="agent-mode" class="lint-chip" hidden></span>
+  </div>
+  <div class="agent-row">
+    <code>Bearer ••••••••</code>
+    <button id="agent-copy-claude" class="subtle-btn" data-i18n="agentCopyClaude">Copy Claude Code command</button>
+    <button id="agent-copy-json" class="subtle-btn" data-i18n="agentCopyJson">Copy HTTP MCP JSON</button>
+  </div>
+  <p class="hint" data-i18n="agentTokenNote">The port and token change each time cad serve starts.</p>
+  <h2 data-i18n="agentRecent">Recent activity</h2>
+  <p id="agent-empty" class="hint" data-i18n="agentEmpty">No agent activity yet.</p>
+  <ul id="agent-log" class="jump-list"></ul>
 </div>
 <dialog id="cmd-palette" aria-label="Commands" data-i18n-aria="paletteAria">
   <input id="cmd-input" placeholder="Command or alias (ZE, DI, FIND …)" aria-label="Commands" data-i18n-placeholder="palettePlaceholder" data-i18n-aria="paletteAria" autocomplete="off">

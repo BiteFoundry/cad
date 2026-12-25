@@ -43,6 +43,10 @@ const MID_DOUBLE_MS = 350;
 const MID_DOUBLE_PX = 6;
 /** Rows of an attribute table or a search shown at once. */
 const MAX_ROWS = 500;
+/** Agent events kept for the status bar menu, and how long one marks the drawing and the status bar. */
+const AGENT_LOG_MAX = 20;
+const AGENT_FOCUS_MS = 3000;
+const AGENT_PULSE_MS = 10000;
 const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff";
 
 const $ = (id) => document.getElementById(id);
@@ -486,6 +490,9 @@ function paintOverlay() {
     });
   }
   if (tab.picked) rect(tab.picked.bbox, "pick");
+  // Where the agent just looked: kept on the tab, so that the frames of a flight draw it again.
+  const { agentFocus } = tab;
+  if (agentFocus?.layout === tab.layout && performance.now() < agentFocus.expiresAt) rect(agentFocus.box, "agent-focus");
   if (tab.searchHit) {
     const [x, y] = toScreen(tab.searchHit);
     nodes.push(svg("rect", { x: x - 14, y: y - 14, width: 28, height: 28, class: "search-hit" }));
@@ -934,8 +941,8 @@ document.addEventListener("keydown", (e) => {
   }
   const tab = cur();
   const model = cur3d();
-  // Escape with the export menu open only closes that.
-  if ((!tab && !model) || $("export-menu").matches(":popover-open")) return;
+  // Escape with the export or the agent menu open only closes that.
+  if ((!tab && !model) || document.querySelector(":popover-open")) return;
   // By the place of the key, which a Korean input method leaves alone.
   const key = e.ctrlKey || e.metaKey || e.altKey || e.repeat ? "" : e.code;
   if (key === "KeyG" || key === "F7") {
@@ -1970,6 +1977,8 @@ function createTabState(id, info) {
     picked: null,
     /** World point of the attribute or text last jumped to. */
     searchHit: null,
+    /** `{ box, layout, expiresAt }` of the agent event last shown here: see showAgentEvent. */
+    agentFocus: null,
     pickSeq: 0,
   };
 }
@@ -2825,6 +2834,7 @@ function toggleLang() {
   renderAttrs();
   renderSearch();
   if ($("cmd-palette").open) renderPalette();
+  renderAgentBtn();
   if (warmupShown) $("toast").textContent = t(warmupShown);
 }
 
@@ -2979,12 +2989,140 @@ function openPalette() {
   palette.showModal();
 }
 
+// ── Agent watch ─────────────────────────────────────────────────────────────
+
+/** The last events of the MCP client of `cad serve`, oldest first: see GET /api/agent-events. */
+let agentLog = [];
+/** The tool of the newest event while the status bar pulses for it, whether /mcp refuses writes, and whether the server is gone. */
+let agentTool = null;
+let agentReadOnly = null;
+let agentOffline = false;
+let agentTimer;
+
+function renderAgentBtn() {
+  $("agent-btn").classList.toggle("is-live", Boolean(agentTool) && !agentOffline);
+  $("agent-btn").classList.toggle("is-offline", agentOffline);
+  $("agent-label").textContent = agentOffline ? t("agentOffline") : agentTool ? t("agentBusy", { tool: agentTool }) : t("agentIdle");
+  $("agent-mode").hidden = agentReadOnly === null;
+  $("agent-mode").classList.toggle("is-warning", agentReadOnly === false);
+  $("agent-mode").textContent = t(agentReadOnly ? "agentReadOnly" : "agentReadWrite");
+}
+
+function renderAgentLog() {
+  $("agent-empty").hidden = agentLog.length > 0;
+  $("agent-log").replaceChildren(...agentLog.toReversed().map((event) => {
+    const li = jumpItem([[event.tool, event.file].filter(Boolean).join(" · ")], event.summary, () => run(() => showAgentEvent(event)));
+    // What the agent did to a whole folder has no place to go to.
+    li.firstChild.disabled = !event.file;
+    return li;
+  }));
+}
+
+/** Go to where an agent event points: its drawing, opened when it is not, then its space and its box there. */
+async function showAgentEvent(event) {
+  if (!event.file) return;
+  let id = event.tab_id;
+  if (!workspace.tabs.some((tab) => tab.id === id)) {
+    const opened = await apiJson("/api/agent-open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: event.file }),
+    });
+    applyWorkspace(opened.workspace);
+    id = opened.tab_id;
+  }
+  await openTab(id);
+  const tab = cur();
+  if (tab?.id !== id) return;
+  const layout = event.layout || "Model";
+  const world = spaceBbox(tab, layout);
+  // A space this drawing does not have is not answered with another one.
+  if (!world) return;
+  const bbox = event.bbox ?? world;
+  const pad = Math.max(bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y) * 0.2;
+  const box = pad > 0
+    ? { min_x: bbox.min_x - pad, min_y: bbox.min_y - pad, max_x: bbox.max_x + pad, max_y: bbox.max_y + pad }
+    : nearBox(world, tab.info.unit_to_m, bbox.min_x, bbox.min_y, layout !== "Model");
+  if (layout !== tab.layout) setLayout(tab, layout, box);
+  else flyTo(tab, box);
+  tab.agentFocus = { box: bbox, layout, expiresAt: performance.now() + AGENT_FOCUS_MS };
+  // The paint after its time takes the mark away.
+  setTimeout(requestPaint, AGENT_FOCUS_MS + 50);
+}
+
+/** Take in what the agent just did: the log and the status bar always, its defects, and the place of its last step when followed. */
+async function heardAgent(events) {
+  agentLog = [...agentLog, ...events].slice(-AGENT_LOG_MAX);
+  renderAgentLog();
+  agentTool = events.at(-1).tool;
+  renderAgentBtn();
+  clearTimeout(agentTimer);
+  agentTimer = setTimeout(() => {
+    agentTool = null;
+    renderAgentBtn();
+  }, AGENT_PULSE_MS);
+  for (const id of new Set(events.filter((event) => event.reload_markup).map((event) => event.tab_id))) {
+    const tab = tabsMap.get(id);
+    if (!tab) continue;
+    if (unsaved(tab)) {
+      // Edits not yet saved stay: the banner offers the reload that drops them.
+      tab.conflict = true;
+      if (tab.id === activeTabId && !showingStart) $("conflict").hidden = false;
+    } else {
+      await loadMarkup(tab).catch((e) => toast(e.message));
+    }
+  }
+  // A shape or a measurement under way is not taken from the hand.
+  const drawing = draft.length > 0 || (ruler.points.length > 0 && !ruler.finished);
+  if ($("agent-follow").checked && !drawing) await showAgentEvent(events.at(-1));
+}
+
+/** Hear the agent for as long as the server answers. Each answer waits there for the next event: see `since`. */
+async function watchAgent() {
+  $("agent-btn").hidden = false;
+  renderAgentBtn();
+  apiJson("/api/agent-info").then(({ read_only }) => {
+    agentReadOnly = read_only;
+    renderAgentBtn();
+  }, () => {});
+  try {
+    // Without `since` the server tells at once what it holds: that is the log to start with, and no place to go to.
+    let { seq, events } = await apiJson("/api/agent-events");
+    agentLog = events.slice(-AGENT_LOG_MAX);
+    renderAgentLog();
+    for (;;) {
+      ({ seq, events } = await apiJson(`/api/agent-events?since=${seq}`));
+      // What goes wrong with one event is told, and the next is still heard.
+      if (events.length) await heardAgent(events).catch((e) => toast(e.message));
+    }
+  } catch {
+    // The server is gone, as after Ctrl+C. Asking again would only fill the console.
+    agentOffline = true;
+    renderAgentBtn();
+  }
+}
+
+/** Copy how an MCP client reaches this server. The token goes to the clipboard alone, never into the page. */
+function copyAgentConfig(asJson) {
+  const url = `${location.origin}/mcp`;
+  const auth = `Bearer ${document.querySelector('meta[name="cad-token"]').content}`;
+  const text = asJson
+    ? JSON.stringify({ mcpServers: { cad: { type: "http", url, headers: { Authorization: auth } } } }, null, 2)
+    : `claude mcp add --transport http cad ${url} --header "Authorization: ${auth}"`;
+  // The toast is under the menu.
+  $("agent-menu").hidePopover();
+  navigator.clipboard?.writeText(text).then(() => toast(t("agentCopied")), () => {});
+}
+
 // ── Start ───────────────────────────────────────────────────────────────────
 
 async function start() {
   track("pv", "/cad");
   // The engine of the page starts with nothing open, so only a server is asked.
-  if (transport.mode === "http") applyWorkspace(await apiJson("/api/workspace"));
+  if (transport.mode === "http") {
+    applyWorkspace(await apiJson("/api/workspace"));
+    watchAgent();
+  }
   const [first] = workspace.tabs;
   if (first) await openTab(first.id);
   else activateTab(null);
@@ -3218,6 +3356,16 @@ $("pick-markup").addEventListener("change", (e) => {
   e.target.value = "";
   if (picked) run(() => importMarkupJson(cur(), picked));
 });
+
+$("agent-menu").addEventListener("beforetoggle", (e) => {
+  if (e.newState !== "open") return;
+  // The menu opens upward from its button in the status bar.
+  const button = $("agent-btn").getBoundingClientRect();
+  e.target.style.bottom = `${window.innerHeight - button.top + 4}px`;
+  e.target.style.right = `${Math.max(8, window.innerWidth - button.right)}px`;
+});
+$("agent-copy-claude").addEventListener("click", () => copyAgentConfig(false));
+$("agent-copy-json").addEventListener("click", () => copyAgentConfig(true));
 
 $("toggle-inspector").addEventListener("click", toggleInspector);
 $("open-palette").addEventListener("click", openPalette);
