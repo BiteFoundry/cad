@@ -88,7 +88,7 @@ const openaiText = (content) => ({ body: { choices: [{ finish_reason: "stop", me
 const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
 const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
 
-test("the providers and the eight tool schemas are the frozen contract", () => {
+test("the providers and the eleven tool schemas are the frozen contract", () => {
   assert.deepEqual(BYOK_PROVIDERS, {
     openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
     anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
@@ -96,6 +96,9 @@ test("the providers and the eight tool schemas are the frozen contract", () => {
   });
   const file = { type: "string" };
   const fileOnly = { type: "object", properties: { file } };
+  const number = { type: "number" };
+  const unit = { type: "string", enum: ["mm", "cm", "m", "in", "ft"] };
+  const tuple = (n, items = number) => ({ type: "array", minItems: n, maxItems: n, items });
   assert.deepEqual(
     BYOK_TOOLS.map(({ name, parameters }) => [name, parameters]),
     [
@@ -162,6 +165,81 @@ test("the providers and the eight tool schemas are the frozen contract", () => {
           },
         },
       ],
+      [
+        "cad_create_2d",
+        {
+          type: "object",
+          required: ["file", "entities"],
+          properties: {
+            file: { ...file, description: "Output .dxf file name (e.g. cable-bridge.dxf)" },
+            unit,
+            append: { type: "boolean", description: "If true, append layers and entities onto the existing agent-generated tab with this file name so the user watches it build stage by stage." },
+            layers: {
+              type: "array",
+              items: {
+                type: "object",
+                required: ["name"],
+                properties: {
+                  name: file,
+                  color: { type: "integer", minimum: 1, maximum: 255, description: "AutoCAD ACI color: 1=red, 2=yellow, 3=green, 4=cyan, 5=blue, 6=magenta, 7=white, 8=gray, 30=orange" },
+                },
+              },
+            },
+            entities: {
+              type: "array",
+              minItems: 1,
+              items: {
+                type: "object",
+                required: ["type"],
+                properties: {
+                  type: { type: "string", enum: ["line", "polyline", "rect", "circle", "arc", "text", "dim"] },
+                  layer: file,
+                  ...Object.fromEntries(["x1", "y1", "x2", "y2", "x", "y", "w", "h", "cx", "cy", "r", "height", "rotation", "offset"].map((key) => [key, number])),
+                  points: { type: "array", minItems: 2, items: tuple(2) },
+                  closed: { type: "boolean" },
+                  start_deg: { ...number, description: "Counter-clockwise start angle in degrees" },
+                  end_deg: { ...number, description: "Counter-clockwise end angle in degrees" },
+                  text: file,
+                },
+              },
+            },
+          },
+        },
+      ],
+      [
+        "cad_create_3d",
+        {
+          type: "object",
+          required: ["file", "parts"],
+          properties: {
+            file: { ...file, description: "Output .stl file name (e.g. cable-bridge.stl)" },
+            unit,
+            append: { type: "boolean", description: "If true, append new parts onto the existing agent-generated 3D tab with this file name for live multi-stage assembly." },
+            parts: {
+              type: "array",
+              minItems: 1,
+              items: {
+                type: "object",
+                required: ["type"],
+                properties: {
+                  name: file,
+                  color: { ...file, description: "Hex RGB color like #c84b31, #3b6ea5, #d4a437, #475569" },
+                  type: { type: "string", enum: ["box", "cylinder", "tube", "cone", "sphere", "extrude", "revolve", "mesh"] },
+                  ...Object.fromEntries(["size", "center", "translate", "rotate_deg"].map((key) => [key, tuple(3)])),
+                  ...Object.fromEntries(["radius", "outer_radius", "inner_radius", "bottom_radius", "top_radius", "height", "depth", "z0"].map((key) => [key, number])),
+                  segments: { type: "integer", minimum: 8, maximum: 64 },
+                  axis: { type: "string", enum: ["x", "y", "z"] },
+                  from: { ...tuple(3), description: "For cylinder strut/cable: start point [x,y,z]" },
+                  to: { ...tuple(3), description: "For cylinder strut/cable: end point [x,y,z]" },
+                  profile: { type: "array", minItems: 2, items: tuple(2), description: "For extrude: 2D polygon [[x,y],...]; for revolve: radial profile [[r,z],...] (repeat first point at end for closed hollow ring)" },
+                  vertices: { type: "array", minItems: 4, items: tuple(3) },
+                  faces: { type: "array", minItems: 4, items: tuple(3, { type: "integer", minimum: 0 }) },
+                },
+              },
+            },
+          },
+        },
+      ],
     ],
   );
   for (const tool of BYOK_TOOLS) {
@@ -198,6 +276,8 @@ test("OpenAI: a tool call, its capture in a follow-up user message, then the ans
   assert.match(first[0].content, /camera_3d/);
   assert.match(first[0].content, /capture: true/);
   assert.match(first[0].content, /360/);
+  assert.match(first[0].content, /cad_create_2d .* cad_create_3d .* append: true/);
+  assert.match(first[0].content, /file name returned by the tool/);
   assert.deepEqual(first.slice(1), [
     { role: "user", content: "What is open?" },
     { role: "assistant", content: "One STEP file." },
@@ -366,6 +446,28 @@ test("Gemini: key header, clean declarations, functionResponse and the capture a
     },
   ]);
   assert.deepEqual(events.map((event) => event.type), ["text", "tool_start", "tool_end", "text"]);
+});
+
+test("Gemini: every schema node of the eleven declarations holds only the keywords Gemini takes", async () => {
+  const { calls } = await run("gemini", [gemini({ text: "ok" })]);
+  const keywords = new Set(["type", "description", "enum", "properties", "required", "items", "minimum", "maximum", "minItems", "maxItems"]);
+  let nodes = 0;
+  // The keys of a `properties` map are names the tool gives, not keywords: each of its values is a schema.
+  const walk = (schema, path) => {
+    nodes += 1;
+    assert.equal(typeof schema.type, "string", `${path}.type`);
+    for (const key of Object.keys(schema)) assert.ok(keywords.has(key), `${path}.${key}`);
+    for (const [name, child] of Object.entries(schema.properties ?? {})) walk(child, `${path}.properties.${name}`);
+    if (schema.items) walk(schema.items, `${path}.items`);
+  };
+  const declarations = calls[0].body.tools[0].functionDeclarations;
+  assert.deepEqual(declarations.map(({ name }) => name), BYOK_TOOLS.map(({ name }) => name));
+  assert.equal(declarations.length, 11);
+  for (const { name, parameters } of declarations) if (parameters) walk(parameters, name);
+  // cad_create_3d alone has 40 nodes: the walk went below the first level.
+  assert.ok(nodes > 100, String(nodes));
+  assert.throws(() => walk({ type: "object", properties: { type: { type: "string", const: "box" } } }, "probe"), /probe\.properties\.type\.const/);
+  assert.throws(() => walk({ type: "array", items: { type: "number", exclusiveMinimum: 0 } }, "probe"), /probe\.items\.exclusiveMinimum/);
 });
 
 test("Gemini: assistant history is the model role, ids echo back, a list result goes under result", async () => {

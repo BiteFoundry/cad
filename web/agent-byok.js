@@ -107,6 +107,98 @@ export const BYOK_TOOLS = [
       },
     },
   },
+  {
+    name: "cad_create_2d",
+    description: "Create a new 2D DXF drawing from scratch (no open file needed), or set append: true to add layers and entities stage by stage to an existing agent-generated tab. Entity fields by type: line (x1,y1,x2,y2), polyline (points [[x,y],...], closed?), rect (x,y,w,h), circle (cx,cy,r), arc (cx,cy,r,start_deg,end_deg CCW), text (x,y,text,height?,rotation?), dim (x1,y1,x2,y2,offset?,text?,height?). Omitted layer defaults to A-GEOM; default sizes scale with unit.",
+    parameters: {
+      type: "object",
+      required: ["file", "entities"],
+      properties: {
+        file: { type: "string", description: "Output .dxf file name (e.g. cable-bridge.dxf)" },
+        unit: { type: "string", enum: ["mm", "cm", "m", "in", "ft"] },
+        append: { type: "boolean", description: "If true, append layers and entities onto the existing agent-generated tab with this file name so the user watches it build stage by stage." },
+        layers: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["name"],
+            properties: {
+              name: { type: "string" },
+              color: { type: "integer", minimum: 1, maximum: 255, description: "AutoCAD ACI color: 1=red, 2=yellow, 3=green, 4=cyan, 5=blue, 6=magenta, 7=white, 8=gray, 30=orange" },
+            },
+          },
+        },
+        entities: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["type"],
+            properties: {
+              type: { type: "string", enum: ["line", "polyline", "rect", "circle", "arc", "text", "dim"] },
+              layer: { type: "string" },
+              x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" },
+              points: { type: "array", minItems: 2, items: { type: "array", minItems: 2, maxItems: 2, items: { type: "number" } } },
+              closed: { type: "boolean" },
+              x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" },
+              cx: { type: "number" }, cy: { type: "number" }, r: { type: "number" },
+              start_deg: { type: "number", description: "Counter-clockwise start angle in degrees" },
+              end_deg: { type: "number", description: "Counter-clockwise end angle in degrees" },
+              text: { type: "string" },
+              height: { type: "number" },
+              rotation: { type: "number" },
+              offset: { type: "number" },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "cad_create_3d",
+    description: "Create a new watertight multi-part colored 3D model from scratch (no open file needed), or set append: true to add parts stage by stage to an existing agent-generated 3D tab. Part fields by type: box (size [sx,sy,sz], center?), cylinder (axis mode: radius,height,axis?,center?; OR strut/cable mode: from [x,y,z], to [x,y,z], radius — ignores rotate_deg/center), tube (outer_radius,inner_radius,height,axis?,center?), cone (bottom_radius,top_radius?,height,axis?,center?), sphere (radius,center?), extrude (profile [[x,y],...] simple polygon, depth, z0?), revolve (profile [[r,z],...] around Z; repeat first point at end for a closed hollow ring, otherwise open ends cap to axis), mesh (vertices, faces). Transform order: local shape -> rotate_deg [rx,ry,rz] -> +center +translate. Each item is its own part with optional hex color #rrggbb.",
+    parameters: {
+      type: "object",
+      required: ["file", "parts"],
+      properties: {
+        file: { type: "string", description: "Output .stl file name (e.g. cable-bridge.stl)" },
+        unit: { type: "string", enum: ["mm", "cm", "m", "in", "ft"] },
+        append: { type: "boolean", description: "If true, append new parts onto the existing agent-generated 3D tab with this file name for live multi-stage assembly." },
+        parts: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["type"],
+            properties: {
+              name: { type: "string" },
+              color: { type: "string", description: "Hex RGB color like #c84b31, #3b6ea5, #d4a437, #475569" },
+              type: { type: "string", enum: ["box", "cylinder", "tube", "cone", "sphere", "extrude", "revolve", "mesh"] },
+              size: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } },
+              center: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } },
+              translate: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } },
+              rotate_deg: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } },
+              radius: { type: "number" },
+              outer_radius: { type: "number" },
+              inner_radius: { type: "number" },
+              bottom_radius: { type: "number" },
+              top_radius: { type: "number" },
+              height: { type: "number" },
+              segments: { type: "integer", minimum: 8, maximum: 64 },
+              axis: { type: "string", enum: ["x", "y", "z"] },
+              from: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" }, description: "For cylinder strut/cable: start point [x,y,z]" },
+              to: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" }, description: "For cylinder strut/cable: end point [x,y,z]" },
+              profile: { type: "array", minItems: 2, items: { type: "array", minItems: 2, maxItems: 2, items: { type: "number" } }, description: "For extrude: 2D polygon [[x,y],...]; for revolve: radial profile [[r,z],...] (repeat first point at end for closed hollow ring)" },
+              depth: { type: "number" },
+              z0: { type: "number" },
+              vertices: { type: "array", minItems: 4, items: { type: "array", minItems: 3, maxItems: 3, items: { type: "number" } } },
+              faces: { type: "array", minItems: 4, items: { type: "array", minItems: 3, maxItems: 3, items: { type: "integer", minimum: 0 } } },
+            },
+          },
+        },
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer. The user has 2D drawings (DWG, DXF) and 3D models (STEP, IGES, STL) open as tabs, and you inspect them only through the tools.
@@ -116,6 +208,8 @@ const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer
 - cad_focus shows the user what you are looking at: on a 2D drawing pass a bbox, and optionally a layout and a clockwise rotation.
 - cad_markup_add places a visible defect/inspection annotation (point, line, or polygon) directly onto a 2D drawing when the user asks you to mark, annotate, or record an issue.
 - 3D models: you cannot see a model until you capture it. Call cad_focus with camera_3d and capture: true to receive a PNG of that view. To look all the way around, orbit 360 degrees by repeating it at several azimuths (for example 0, 90, 180 and 270 at elevation 25), then the top and bottom presets when they matter.
+- Zero-base creation: call cad_create_2d (2D DXF) or cad_create_3d (colored multi-part 3D assembly) even when no tabs are open. For intricate designs, build incrementally in 2–4 visible stages using append: true (foundation/frame → main structure → cables/details using cylinder from/to where helpful) so the user watches it construct live.
+- Self-check: verify generated 2D with cad_lint/cad_info and generated 3D with cad_focus (camera_3d, capture: true), refining with the file name returned by the tool if needed.
 - A tool result of {"truncated": true, "preview": ...} was cut short: narrow the request with a file, a table index, offset and limit, or a query.
 - Answer from what the tools returned, with their numbers and units. When a tool fails, say what failed. Reply briefly, in the user's language.`;
 

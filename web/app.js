@@ -5,7 +5,7 @@ import {
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, lintMessage, lintTitle, locale, setLang, t } from "./i18n.js";
 import { deleteStoredMarkup, loadStoredMarkup, saveStoredMarkup } from "./markup-store.js";
-import { parseStl } from "./stl.js";
+import { computeMeshMetrics, parseStl } from "./stl.js";
 import { createTransport } from "./transport.js";
 import { animateCamera3d, createViewer3d, resolveCamera3d } from "./viewer3d.js";
 
@@ -2732,7 +2732,7 @@ function refreshSide() {
 
 function renderScopes() {
   const { folder } = workspace;
-  $("export").disabled = Boolean(cur3d()) || (!cur() && !folder);
+  $("export").disabled = (Boolean(cur3d()) && !cur3d().generatedBlob) || (!cur3d() && !cur() && !folder);
   $("folder-badge").hidden = !folder;
   $("folder-badge").textContent = folder ? t("folderBadge", { n: num(folder.files.length, 0) }) : "";
   $("folder-badge").title = folder?.label ?? "";
@@ -3083,7 +3083,7 @@ function renderPalette() {
   // The commands of a 3D model are listed only with one in front.
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
   const matches = visible.filter((c) => `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed));
-  const ready = matches.filter((c) => COMMAND_READY[c.mode]() && (!c.anyData || (!cur3d() && (cur() || workspace.folder))));
+  const ready = matches.filter((c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder))));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
     className: c === ready[chosen] ? "is-chosen" : "", disabled: !ready.includes(c), onclick: () => runCommand(c),
@@ -3199,6 +3199,9 @@ function snapAgent(event) {
 /** The tab of the drawing an agent event names, which the server opens when it is not. */
 async function agentTabId(event) {
   if (workspace.tabs.some((tab) => tab.id === event.tab_id)) return event.tab_id;
+  // A drawing the agent made again has a new tab under its old name, and the page without a server has no one to open it.
+  const named = workspace.tabs.find((tab) => tab.file === event.file)?.id;
+  if (named) return named;
   const opened = await apiJson("/api/agent-open", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3547,6 +3550,8 @@ function copyAgentConfig(asJson) {
 
 /** agent-byok.js, read when its drawer first opens in the page without a server; what was said; and what stops a turn under way. */
 let byok = null;
+/** cad-gen.js, read when the agent of the page first makes a drawing or a model. */
+let cadGen = null;
 const byokMessages = [];
 let byokStop = null;
 
@@ -3665,11 +3670,107 @@ async function addMarkupByok({ file, kind, geometry, points, member = "", note =
   return { json: { added: true, id: defect.id, code: defect.code, kind, geometry, file: tab.info.file, length_m: defect.length_m, area_m2: defect.area_m2 } };
 }
 
+/** `file`, or `stem-2.ext`, `stem-3.ext`, ... when one of `existingNames` has that name already. */
+function uniqueFileName(file, existingNames) {
+  const dot = file.lastIndexOf(".") > 0 ? file.lastIndexOf(".") : file.length;
+  let name = file;
+  for (let n = 2; existingNames.includes(name); n += 1) name = `${file.slice(0, dot)}-${n}${file.slice(dot)}`;
+  return name;
+}
+
+/** cad_create_2d of the page: a DXF built from the agent's entities and opened as a tab, which only a later call for the same name replaces. */
+async function create2dByok(args) {
+  cadGen ??= await import("./cad-gen.js");
+  // What came in is built alone first, so that an error names an index of this call and what was built before stays as it is.
+  let built = cadGen.buildDxf(args);
+  const { file } = built;
+  const existing = [...tabsMap.values()].find((tab) => tab.generated && tab.info.file === file);
+  if (args.append && !existing) throw new Error(`no generated tab named ${file} to append to`);
+  // A drawing the user opened, or one with defects not yet saved, stays: the new drawing takes another name.
+  const oldId = existing && !unsaved(existing) ? existing.id : null;
+  const target = oldId ? file : uniqueFileName(file, allTabs().map((tab) => tab.file));
+  let spec = { file: target, unit: args.unit, layers: args.layers ?? [], entities: args.entities };
+  if (args.append) {
+    const old = existing.generatedSpec;
+    const layers = new Map([...old.layers, ...spec.layers].map((layer) => [layer.name, layer]));
+    spec = { file: target, unit: old.unit, layers: [...layers.values()], entities: [...old.entities, ...args.entities] };
+    built = cadGen.buildDxf(spec);
+  }
+  const blob = new Blob([built.text], { type: "application/dxf" });
+  const tab = await openFiles([{ file: new File([blob], target), path: target }]);
+  Object.assign(tab, { generated: true, generatedBlob: blob, generatedSpec: spec });
+  if (oldId && oldId !== tab.id) {
+    const closed = await apiJson(`/api/tabs/${encodeURIComponent(oldId)}`, { method: "DELETE" });
+    applyWorkspace(closed.workspace);
+  }
+  renderScopes();
+  const bbox = spaceBbox(tab, "Model");
+  const summary = `${tab.info.file} (${built.entityCount} entities)`;
+  await heardAgent([{ tool: "cad_create_2d", file: tab.info.file, tab_id: tab.id, layout: "Model", bbox, summary, mutated: true }]);
+  return {
+    json: {
+      created: !oldId, appended: Boolean(args.append), replaced: Boolean(oldId), file: tab.info.file, unit: tab.info.unit,
+      entity_count: built.entityCount, layer_count: built.layerCount, bbox,
+    },
+  };
+}
+
+/** cad_create_3d of the page: a model built from the agent's parts, in a tab of its own that takes the place of the one it grew from. */
+async function create3dByok(args) {
+  cadGen ??= await import("./cad-gen.js");
+  let built = cadGen.buildMesh3d(args);
+  const { file } = built;
+  const old = [...tabs3d.values()].find((model) => model.generated && model.file === file);
+  if (args.append && !old) throw new Error(`no generated tab named ${file} to append to`);
+  const target = old ? file : uniqueFileName(file, allTabs().map((tab) => tab.file));
+  let spec = { file: target, unit: built.unit, parts: args.parts };
+  if (args.append) {
+    spec = { file: target, unit: old.generatedSpec.unit, parts: [...old.generatedSpec.parts, ...args.parts] };
+    built = cadGen.buildMesh3d(spec);
+  }
+  const { unit, rawParts } = built;
+  const model = computeMeshMetrics(rawParts);
+  const blob = new Blob([cadGen.encodeBinaryStl(rawParts)], { type: "model/stl" });
+  // A tab of its own, never the id of the one replaced: what the viewer holds of that one is another model.
+  const id = `m${++modelSeq}`;
+  const entry = {
+    id, kind: "3d", file: target, format: "stl", unit, ...model, tool: "orbit", edges: true, measurePts: [], selectedPartId: null,
+    generated: true, generatedBlob: blob, generatedSpec: spec,
+  };
+  if (args.append && old.cam3d) {
+    // The model that grew is seen from where the last one was, from as far as fits it now.
+    const { clientWidth, clientHeight } = $("stage3d");
+    const { azimuth, elevation } = old.cam3d;
+    const { distance } = resolveCamera3d(entry, { azimuth, elevation }, clientWidth / clientHeight || 1);
+    entry.cam3d = { target: [0, 0, 0], distance, azimuth, elevation };
+  }
+  tabs3d.set(id, entry);
+  // The new tab is in front before the old one goes, so the stage is never without a model.
+  await openTab(id);
+  if (old) {
+    viewer3d.disposeTab(old.id);
+    tabs3d.delete(old.id);
+    renderTabs();
+    renderScopes();
+  }
+  const summary = `${target} (${model.stats.parts} parts, ${model.stats.triangles} tris)`;
+  await heardAgent([{ tool: "cad_create_3d", model_file: target, camera_3d: { preset: "iso" }, summary, mutated: true }]);
+  const added = model.parts.slice(-args.parts.length);
+  return {
+    json: {
+      created: !old, appended: Boolean(args.append), replaced: Boolean(old), file: target, unit, bbox: model.bbox, stats: model.stats,
+      added_parts: added.map((p) => ({ id: p.id, name: p.name, triangles: p.triangles, area: p.area, volume: p.volume, bbox: p.bbox })),
+    },
+  };
+}
+
 /** What a tool of agent-byok.js answers here, from the drawings and models open in this page: see BYOK_TOOLS. */
 async function byokTool(name, args) {
   if (name === "cad_viewer_state") return { json: viewerState() };
   if (name === "cad_focus") return focusByok(args);
   if (name === "cad_markup_add") return addMarkupByok(args);
+  if (name === "cad_create_2d") return create2dByok(args);
+  if (name === "cad_create_3d") return create3dByok(args);
   const tab = await drawingNamed(args.file);
   // Each of these has a tool of its own, so cad_info leaves them out.
   const { takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], tables = [], ...info } = tab.info;
@@ -3884,7 +3985,7 @@ function submitCmdBar(raw) {
   if (!typed) return;
   const upper = typed.toUpperCase();
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
-  const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || (!cur3d() && (cur() || workspace.folder)));
+  const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder)));
   const exact = visible.find((c) => c.alias.toUpperCase() === upper && isReady(c));
   const partial = exact ? [exact] : visible.filter((c) => isReady(c) && `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed.toLowerCase()));
   if (exact || partial.length === 1) {
@@ -3977,8 +4078,9 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   }
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {
-    item.disabled = item.dataset.action === "export_markup_json"
-      ? !(tab && (editable || transport.crashed || Boolean(tab.restoreFailed && tab.markup?.file)))
+    const { action } = item.dataset;
+    item.disabled = action === "download_generated" ? !activeDoc()?.generatedBlob
+      : action === "export_markup_json" ? !(tab && (editable || transport.crashed || Boolean(tab.restoreFailed && tab.markup?.file)))
       : !editable || transport.crashed;
   }
   // The menu hangs below the button, clear of the toolbar that would clip it.
@@ -3992,6 +4094,7 @@ $("export-menu").addEventListener("click", (e) => {
   e.currentTarget.hidePopover();
   if (action === "import_markup_json") $("pick-markup").click();
   else if (action === "export_markup_json") run(() => exportMarkupJson(cur()));
+  else if (action === "download_generated") download(activeDoc().generatedBlob, cur()?.info.file ?? cur3d().file);
   else run(() => exportFile(kind));
 });
 $("pick-markup").addEventListener("change", (e) => {
