@@ -1048,8 +1048,8 @@ function edited(tab, defect) {
 
 /** Content keys explicitly cleared to 0 defects in this session, so stale Worker keys reconcile cleanly. */
 const clearedContentKeys = new Set();
-/** Content keys whose latest Worker save failed IndexedDB persistence, so reopening never overwrites them with older IDB data. */
-const unpersistedContentKeys = new Set();
+/** Worker ETags whose latest save failed IndexedDB persistence, keyed by content_key. */
+const unpersistedEtags = new Map();
 
 /** Keep the defects and drawing unit of `tab` as they are, before a change, for Ctrl+Z to go back to. */
 function pushUndo(tab, unit = tab.info.unit) {
@@ -1220,13 +1220,13 @@ async function putMarkup(tab, etag, file) {
  * drawing: the engine of the page without a server forgets them when the page is left. Either all
  * of it is kept, or with `persisted: false` nothing new.
  */
-async function persistWasmMarkup(tab, file) {
+async function persistWasmMarkup(tab, file, etag) {
   const key = tab.info.content_key;
   try {
     if (!file.defects.length) {
       await deleteStoredMarkup(key);
       clearedContentKeys.add(key);
-      unpersistedContentKeys.delete(key);
+      unpersistedEtags.delete(key);
       return { persisted: true };
     }
     const prefix = `${stemOf(tab)}.cad-photos/`;
@@ -1238,10 +1238,10 @@ async function persistWasmMarkup(tab, file) {
     }
     await saveStoredMarkup(key, file, photos);
     clearedContentKeys.delete(key);
-    unpersistedContentKeys.delete(key);
+    unpersistedEtags.delete(key);
     return { persisted: true };
   } catch {
-    unpersistedContentKeys.add(key);
+    if (etag !== null && etag !== undefined) unpersistedEtags.set(key, etag);
     return { persisted: false };
   }
 }
@@ -1252,8 +1252,8 @@ async function persistWasmMarkup(tab, file) {
  */
 async function restoreWasmMarkup(tab) {
   const key = tab.info.content_key;
-  // A previous save in this session updated Worker RAM while IndexedDB failed: keep the newer Worker copy.
-  if (unpersistedContentKeys.has(key) && tab.markup.etag !== null) return "unchanged";
+  // A previous save in this session updated this exact Worker copy while IndexedDB failed: keep it.
+  if (tab.markup.etag !== null && unpersistedEtags.get(key) === tab.markup.etag) return "unchanged";
   let stored;
   try {
     stored = await loadStoredMarkup(key);
@@ -1301,7 +1301,7 @@ async function save(tab) {
   try {
     markup.etag = await putMarkup(tab, markup.etag, snapshot);
     if (transport.mode === "wasm") {
-      const { persisted } = await persistWasmMarkup(tab, snapshot);
+      const { persisted } = await persistWasmMarkup(tab, snapshot, markup.etag);
       if (persisted) tab.savedEdits = saving;
       toast(t(persisted ? "savedBrowser" : "savedBrowserFailed"));
     } else {
@@ -1483,7 +1483,7 @@ async function importMarkupJson(tab, picked) {
     tab.conflict = false;
     tab.selectedId = null;
     if (tab.id === activeTabId) $("conflict").hidden = true;
-    const persisted = transport.mode !== "wasm" || (await persistWasmMarkup(tab, structuredClone(candidate))).persisted;
+    const persisted = transport.mode !== "wasm" || (await persistWasmMarkup(tab, structuredClone(candidate), etag)).persisted;
     // The engine has the defects and this browser does not: unsaved, so that leaving the page asks first.
     if (!persisted) edited(tab);
     const loaded = clearedPhotos ? "jsonLoadedNoPhotos" : "jsonLoaded";
