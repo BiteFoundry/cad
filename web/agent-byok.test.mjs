@@ -138,7 +138,7 @@ const EDIT_FIELDS_V17 = {
 const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
 const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
 
-test("the providers and the sixteen tool schemas are the frozen contract", () => {
+test("the providers and the fifteen tool schemas are the frozen contract", () => {
   assert.deepEqual(BYOK_PROVIDERS, {
     openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
     anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
@@ -383,17 +383,6 @@ test("the providers and the sixteen tool schemas are the frozen contract", () =>
           slab_thickness_mm: number, wall_layers: layers, column_layers: layers, door_layers: layers, window_layers: layers,
         },
       }],
-      ["cad_clash", {
-        type: "object",
-        properties: {
-          file, overlay_file: file, cluster_radius_mm: number, damper_search_mm: number,
-          elec_wet_clearance_mm: number, fire_closure_tol_mm: number, insul_gap_tol_mm: number,
-          overlay_discipline: { type: "string", enum: ["arch", "struct", "mech", "elec", "fire", "insul", "other"] },
-          rules: { type: "array", items: {
-            type: "string", enum: ["mep-struct-clash", "fire-zone-unclosed", "mep-fire-penetration", "elec-wet-clash", "insul-gap"],
-          } },
-        },
-      }],
     ],
   );
   for (const tool of BYOK_TOOLS) {
@@ -415,15 +404,12 @@ test("selection context preserves all handles, optional properties and the selec
   assert.equal(formatSelectionContext({ file, items: [], part3d }), "CAD selection " + JSON.stringify({ file, part3d }));
 });
 
-test("review presets clarify sketches first, review details and clashes, and inspect both 3D views", async () => {
-  const { sketch, detail, clash, extrude } = REVIEW_PRESETS;
+test("review presets clarify sketches first, review details, and inspect both 3D views", async () => {
+  const { sketch, detail, extrude } = REVIEW_PRESETS;
   for (const lang of ["en", "ko"]) {
     assert.match(sketch[lang], /(?:numbered|번호).+?(?:immediate|즉시).+?cad_markup_add.+?OPENING \?.+?cad_create_2d.+?cad_extrude_3d/s);
     assert.match(detail[lang], /1:5.*1:10.*cad_lint\(profile: "compliance"\).*cad_query.*cad_focus\(capture: true\)/);
-    assert.match(clash[lang], /cad_clash.*cad_lint\(profile: "compliance"\).*cad_focus.*cad_markup_add\(kind: "RFI"\)/);
-    for (const prompt of [detail[lang], clash[lang]]) {
-      assert.equal(prompt.match(/licensed engineer|건축사·기술사/g)?.length, 1);
-    }
+    assert.equal(detail[lang].match(/licensed engineer|건축사·기술사/g)?.length, 1);
     assert.match(extrude[lang], /cad_extrude_3d.*cad_focus.*camera_3d.*azimuth: 35.*elevation: 24.*capture: true.*azimuth: 145/);
   }
   const { calls } = await run("openai", [openaiText("ok")]);
@@ -768,7 +754,7 @@ test("Gemini: every schema node of the sixteen declarations holds only the keywo
   };
   const declarations = calls[0].body.tools[0].functionDeclarations;
   assert.deepEqual(declarations.map(({ name }) => name), BYOK_TOOLS.map(({ name }) => name));
-  assert.equal(declarations.length, 16);
+  assert.equal(declarations.length, 15);
   for (const { name, parameters } of declarations) if (parameters) walk(parameters, name);
   // cad_diff pages by a flat schema: its section and offset are declared, and nothing is closed off.
   const diff = declarations.find(({ name }) => name === "cad_diff").parameters;
@@ -785,7 +771,7 @@ test("cad_edit is one flat schema over the fields of the 49 EditOps, with no uni
   const { parameters } = BYOK_TOOLS.find(({ name }) => name === "cad_edit");
   const op = parameters.properties.operations.items;
   assert.deepEqual(op.properties.op.enum, EDIT_OPS);
-  assert.equal(BYOK_TOOLS.length, 16);
+  assert.equal(BYOK_TOOLS.length, 15);
   assert.equal(EDIT_OPS.length, 49);
   // Every field of every EditOp of src/edit.rs, and nothing else: serde reads the batch as it is sent.
   assert.deepEqual(
@@ -811,7 +797,7 @@ test("Gemini: the cad_edit declaration as it is sent lists the 49 ops under the 
   // What goes over the wire: the request body as the JSON text Gemini parses.
   const sent = JSON.parse(JSON.stringify(calls[0].body));
   const declarations = sent.tools[0].functionDeclarations;
-  assert.equal(declarations.length, 16);
+  assert.equal(declarations.length, 15);
   const edit = declarations.filter(({ name }) => name === "cad_edit");
   assert.equal(edit.length, 1);
   const op = edit[0].parameters.properties.operations.items;

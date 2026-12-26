@@ -260,7 +260,8 @@
       </div>
       <div id="side-lint" class="side-pane" hidden>
         <div class="pane-head">
-          <div id="review-switch" role="group" aria-labelledby="show-lint show-clash">
+          <h2 data-i18n="sideLint">Lint</h2>
+          <div id="review-switch" role="group" aria-labelledby="show-lint show-clash" hidden>
             <button id="show-lint" aria-pressed="true" aria-controls="lint-pane" data-i18n="sideLint">Lint</button>
             <button id="show-clash" aria-pressed="false" aria-controls="clash-pane" data-i18n="clash">Clash</button>
           </div>
@@ -366,7 +367,7 @@
         <div id="byok-presets">
           <button data-preset="sketch" data-i18n="presetSketch">Sketch → CAD</button>
           <button data-preset="detail" data-i18n="presetDetail">Detail 1:5/1:10</button>
-          <button data-preset="clash" data-i18n="presetClash">MEP/Fire Clash</button>
+          <button data-preset="clash" data-i18n="presetClash" hidden>MEP/Fire Clash</button>
           <button data-preset="extrude" data-i18n="presetExtrude">3D Extrude</button>
         </div>
         <div id="byok-attachments" hidden></div>
