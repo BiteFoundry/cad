@@ -1330,6 +1330,8 @@ body.is-wasm .http-only { display: none !important; }
 #byok-drawer header b, #byok-prompt { flex: 1; min-width: 0; }
 .byok-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
 #byok-key { grid-column: 1 / -1; }
+#byok-provider[hidden] + #byok-model { grid-column: 1 / -1; }
+#byok-note.is-error { color: var(--danger-text); }
 #byok-log { flex: 1; min-height: 0; margin: 0; padding: 0; overflow-y: auto; list-style: none; display: flex; flex-direction: column; gap: 6px; }
 #byok-log li { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.48; }
 #byok-log .is-assistant { white-space: normal; color: var(--text); font-size: 12px; }

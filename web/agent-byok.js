@@ -7,7 +7,22 @@ export const BYOK_PROVIDERS = {
   openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
   anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
   gemini: { label: "Gemini", defaultModel: "gemini-2.5-pro" },
+  openrouter: { label: "OpenRouter", defaultModel: "openai/gpt-5.2" },
 };
+
+/**
+ * Identify the provider of `apiKey` from its standard prefix without sending the key anywhere.
+ * Returns null when the prefix is unrecognized so callers never spray keys across providers.
+ */
+export function detectByokProvider(apiKey) {
+  const key = String(apiKey ?? "").trim();
+  if (!key) return null;
+  if (key.startsWith("sk-ant-")) return "anthropic";
+  if (key.startsWith("sk-or-")) return "openrouter";
+  if (key.startsWith("AIza")) return "gemini";
+  if (key.startsWith("sk-")) return "openai";
+  return null;
+}
 
 const fileOnly = () => ({ type: "object", properties: { file: { type: "string" } } });
 const point = () => ({ type: "array", items: { type: "number" }, description: "[x, y]" });
@@ -552,7 +567,110 @@ const ADAPTERS = {
       });
     },
   },
+
+  openrouter: {
+    start: (messages) => ADAPTERS.openai.start(messages),
+    request: (model, apiKey, convo) => ({
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
+      body: ADAPTERS.openai.request(model, apiKey, convo).body,
+    }),
+    read: (data) => ADAPTERS.openai.read(data),
+    append: (convo, data, results) => ADAPTERS.openai.append(convo, data, results),
+  },
 };
+
+const OPENAI_CHAT_RE = /^(?:gpt-|o[134](?:-|$)|chatgpt-)/i;
+const OPENAI_SKIP_RE = /(?:realtime|audio|transcribe|tts|image|search|instruct|embedding|moderation|whisper|dall-e|sora)/i;
+const GEMINI_SKIP_RE = /(?:embedding|imagen|veo|tts|audio)/i;
+
+const MODEL_ENDPOINTS = {
+  openai: {
+    request: (apiKey) => ({
+      url: "https://api.openai.com/v1/models",
+      headers: { Authorization: "Bearer " + apiKey },
+    }),
+    parse: (data) =>
+      (data?.data ?? [])
+        .filter((m) => typeof m?.id === "string" && OPENAI_CHAT_RE.test(m.id) && !OPENAI_SKIP_RE.test(m.id))
+        .sort((a, b) => (Number(b.created) || 0) - (Number(a.created) || 0) || a.id.localeCompare(b.id))
+        .map((m) => ({ id: m.id, label: m.id })),
+  },
+  anthropic: {
+    request: (apiKey) => ({
+      url: "https://api.anthropic.com/v1/models?limit=100",
+      headers: {
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+    }),
+    parse: (data) =>
+      (data?.data ?? [])
+        .filter((m) => typeof m?.id === "string")
+        .map((m) => ({ id: m.id, label: m.display_name || m.id })),
+  },
+  gemini: {
+    request: (apiKey) => ({
+      url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+      headers: { "x-goog-api-key": apiKey },
+    }),
+    parse: (data) =>
+      (data?.models ?? [])
+        .filter(
+          (m) =>
+            typeof m?.name === "string"
+            && /^models\/gemini-/i.test(m.name)
+            && !GEMINI_SKIP_RE.test(m.name)
+            && (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent")),
+        )
+        .map((m) => {
+          const id = m.name.replace(/^models\//, "");
+          return { id, label: m.displayName || id };
+        }),
+  },
+  openrouter: {
+    request: (apiKey) => ({
+      url: "https://openrouter.ai/api/v1/models/user",
+      headers: { Authorization: "Bearer " + apiKey },
+    }),
+    parse: (data) =>
+      (data?.data ?? [])
+        .filter((m) => typeof m?.id === "string" && (!Array.isArray(m.supported_parameters) || m.supported_parameters.includes("tools")))
+        .map((m) => ({ id: m.id, label: m.name || m.id })),
+  },
+};
+
+/**
+ * Fetch the callable chat/tool models for `apiKey` from its detected (or explicitly chosen) provider.
+ * Sends the key only to that single provider endpoint.
+ */
+export async function listByokModels({ provider, apiKey, signal, fetchImpl = globalThis.fetch }) {
+  const key = String(apiKey ?? "").trim();
+  if (!key) throw new Error("API key is required");
+  const resolved = provider || detectByokProvider(key);
+  const spec = resolved && MODEL_ENDPOINTS[resolved];
+  if (!spec) throw new Error("Could not detect provider from this API key; choose a provider");
+  const { url, headers } = spec.request(key);
+  const response = await fetchImpl(url, { method: "GET", headers, signal });
+  const data = await response.json().catch(() => null);
+  signal?.throwIfAborted();
+  if (!response.ok) {
+    const message = data?.error?.message;
+    throw new Error(typeof message === "string" && message ? message : `HTTP ${response.status}`);
+  }
+  const seen = new Set();
+  const models = [];
+  for (const item of spec.parse(data)) {
+    if (!item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    models.push(item);
+  }
+  const preferred = BYOK_PROVIDERS[resolved]?.defaultModel;
+  const idx = preferred ? models.findIndex((m) => m.id === preferred) : -1;
+  if (idx > 0) models.unshift(...models.splice(idx, 1));
+  return { provider: resolved, models };
+}
 
 /** The JSON of a provider's answer; a status outside 2xx throws with the provider's own message. */
 async function post(fetchImpl, { url, headers, body }, signal) {
@@ -650,7 +768,7 @@ export async function runByokAgent({
   return { text, turns: maxTurns };
 }
 
-const keyName = (provider) => `cad.byok.key.${provider}`;
+const keyName = (provider) => (provider ? `cad.byok.key.${provider}` : "cad.byok.key");
 
 /** The session storage of this tab, or undefined where the browser refuses it (site data blocked). */
 function sessionStore() {

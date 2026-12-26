@@ -4,7 +4,9 @@ import { test } from "node:test";
 import {
   BYOK_PROVIDERS,
   BYOK_TOOLS,
+  detectByokProvider,
   formatDiffResult,
+  listByokModels,
   loadByokKey,
   parseInlineMarkdown,
   parseMarkdownBlocks,
@@ -111,6 +113,7 @@ test("the providers and the thirteen tool schemas are the frozen contract", () =
     openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
     anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
     gemini: { label: "Gemini", defaultModel: "gemini-2.5-pro" },
+    openrouter: { label: "OpenRouter", defaultModel: "openai/gpt-5.2" },
   });
   const file = { type: "string" };
   const fileOnly = { type: "object", properties: { file } };
@@ -1025,4 +1028,84 @@ test("markdown parser parses GFM tables, horizontal rules, and blockquotes clean
     { type: "hr" },
     { type: "quote", text: "Verified `0` lint findings." },
   ]);
+});
+
+test("detectByokProvider identifies OpenAI, Anthropic, Gemini, and OpenRouter prefixes without guessing", () => {
+  assert.equal(detectByokProvider("sk-ant-api03-abc"), "anthropic");
+  assert.equal(detectByokProvider("sk-or-v1-xyz"), "openrouter");
+  assert.equal(detectByokProvider("AIzaSyD12345"), "gemini");
+  assert.equal(detectByokProvider("sk-proj-999"), "openai");
+  assert.equal(detectByokProvider("sk-legacy"), "openai");
+  assert.equal(detectByokProvider("custom-unknown-token"), null);
+  assert.equal(detectByokProvider("   "), null);
+});
+
+test("listByokModels auto-detects provider, queries only that endpoint, and filters callable models", async () => {
+  const seen = [];
+  const mock = (body, status = 200) => async (url, init) => {
+    seen.push({ url, method: init.method, headers: init.headers });
+    return new Response(JSON.stringify(body), { status });
+  };
+
+  // OpenAI: filters out embeddings/audio/tts, pins defaultModel first
+  const oa = await listByokModels({
+    apiKey: "sk-proj-test",
+    fetchImpl: mock({
+      data: [
+        { id: "text-embedding-3-large", created: 999 },
+        { id: "whisper-1", created: 998 },
+        { id: "gpt-4.1", created: 200 },
+        { id: "gpt-5.2", created: 150 },
+        { id: "o4-mini", created: 300 },
+        { id: "gpt-4o-realtime-preview", created: 400 },
+      ],
+    }),
+  });
+  assert.equal(oa.provider, "openai");
+  assert.deepEqual(oa.models.map((m) => m.id), ["gpt-5.2", "o4-mini", "gpt-4.1"]);
+  assert.equal(seen.at(-1).url, "https://api.openai.com/v1/models");
+  assert.equal(seen.at(-1).headers.Authorization, "Bearer sk-proj-test");
+
+  // Anthropic: includes direct browser access header & display names
+  const an = await listByokModels({
+    apiKey: "sk-ant-test",
+    fetchImpl: mock({ data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }] }),
+  });
+  assert.equal(an.provider, "anthropic");
+  assert.deepEqual(an.models, [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }]);
+  assert.equal(seen.at(-1).headers["anthropic-dangerous-direct-browser-access"], "true");
+
+  // Gemini: strips models/ prefix and filters to generateContent gemini chat models
+  const gm = await listByokModels({
+    apiKey: "AIza-test",
+    fetchImpl: mock({
+      models: [
+        { name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro", supportedGenerationMethods: ["generateContent"] },
+        { name: "models/gemini-embedding-001", displayName: "Embed", supportedGenerationMethods: ["embedContent"] },
+        { name: "models/imagen-3", displayName: "Imagen", supportedGenerationMethods: ["predict"] },
+      ],
+    }),
+  });
+  assert.equal(gm.provider, "gemini");
+  assert.deepEqual(gm.models, [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }]);
+  assert.equal(seen.at(-1).headers["x-goog-api-key"], "AIza-test");
+
+  // OpenRouter: queries /models/user and keeps tool-capable models
+  const or = await listByokModels({
+    apiKey: "sk-or-v1-test",
+    fetchImpl: mock({
+      data: [
+        { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash", supported_parameters: ["tools", "temperature"] },
+        { id: "some/no-tools-model", name: "No Tools", supported_parameters: ["temperature"] },
+      ],
+    }),
+  });
+  assert.equal(or.provider, "openrouter");
+  assert.deepEqual(or.models, [{ id: "deepseek/deepseek-v4.1-flash-1214", label: "DeepSeek V4.1 Flash" }]);
+  assert.equal(seen.at(-1).url, "https://openrouter.ai/api/v1/models/user");
+
+  // Unrecognized prefix without manual provider makes ZERO network calls (no key spraying!)
+  const countBefore = seen.length;
+  await assert.rejects(() => listByokModels({ apiKey: "mystery-key", fetchImpl: mock({}) }), /choose a provider/i);
+  assert.equal(seen.length, countBefore);
 });

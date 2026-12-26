@@ -4537,6 +4537,8 @@ let byok = null;
 let cadGen = null;
 const byokMessages = [];
 let byokStop = null;
+let byokModelAbort = null;
+let byokModelTimer = 0;
 /** Whether what the agent drafts and builds is played stroke by stroke and part by part ("live") or shown at once ("instant"). Each page load starts live. */
 let choreoSpeed = "live";
 const choreoLive = () => choreoSpeed === "live" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -4608,22 +4610,90 @@ function endStep(li, { tone, badge, text }) {
   li.scrollIntoView({ block: "nearest" });
 }
 
-/** The model and the key of the provider chosen. The key is kept by agent-byok.js, in sessionStorage alone. */
-function syncByokProvider() {
-  const provider = $("byok-provider").value;
-  $("byok-model").value = byok.BYOK_PROVIDERS[provider].defaultModel;
-  $("byok-key").value = byok.loadByokKey(provider) ?? "";
+function setByokNote(text, isError = false) {
+  const note = $("byok-note");
+  if (!note) return;
+  note.textContent = text;
+  note.classList.toggle("is-error", isError);
+}
+
+/** Detect provider from the entered API key and load its callable model list into #byok-model. */
+function syncByokModels({ immediate = false, manualProvider = false } = {}) {
+  clearTimeout(byokModelTimer);
+  byokModelAbort?.abort();
+  byokModelAbort = null;
+  if (!byok) return;
+  const key = $("byok-key").value.trim();
+  const providerEl = $("byok-provider");
+  const modelEl = $("byok-model");
+  const hasTrial = Boolean(byok.BYOK_PROVIDERS.demo?.noKey);
+  if (!key) {
+    byok.saveByokKey("", "");
+    providerEl.hidden = true;
+    modelEl.hidden = true;
+    modelEl.replaceChildren();
+    if (hasTrial) providerEl.value = "demo";
+    setByokNote(t(hasTrial ? "byokTrialNote" : "byokNote"));
+    return;
+  }
+  const detected = byok.detectByokProvider(key);
+  if (detected) {
+    providerEl.value = detected;
+    providerEl.hidden = true;
+  } else {
+    providerEl.hidden = false;
+    if (!providerEl.value || providerEl.value === "demo") providerEl.value = "openai";
+    if (!manualProvider) {
+      modelEl.hidden = true;
+      modelEl.replaceChildren();
+      setByokNote(t("byokPickProvider"));
+      return;
+    }
+  }
+  const provider = detected || providerEl.value;
+  const runFetch = async () => {
+    const ctrl = new AbortController();
+    byokModelAbort = ctrl;
+    setByokNote(t("byokLoadingModels"));
+    try {
+      const prev = modelEl.value;
+      const { models } = await byok.listByokModels({ provider, apiKey: key, signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      byok.saveByokKey("", key);
+      byok.saveByokKey(provider, key);
+      if (!models.length) {
+        modelEl.hidden = true;
+        modelEl.replaceChildren();
+        setByokNote(t("byokNoModels"), true);
+        return;
+      }
+      modelEl.replaceChildren(...models.map(({ id, label }) => el("option", { value: id, textContent: label })));
+      if (prev && models.some((m) => m.id === prev)) modelEl.value = prev;
+      modelEl.hidden = false;
+      setByokNote(t("byokModelsReady", { provider: byok.BYOK_PROVIDERS[provider].label, n: models.length }));
+    } catch (e) {
+      if (e?.name === "AbortError") return;
+      modelEl.hidden = true;
+      modelEl.replaceChildren();
+      setByokNote(e?.message || String(e), true);
+    }
+  };
+  if (immediate) run(runFetch);
+  else byokModelTimer = setTimeout(() => run(runFetch), 350);
 }
 
 async function openByok() {
   $("agent-menu").hidePopover();
   byok ??= await import("./agent-byok.js");
   if (!$("byok-provider").options.length) {
-    $("byok-provider").replaceChildren(...Object.entries(byok.BYOK_PROVIDERS).map(([value, { label }]) => el("option", { value, textContent: label })));
-    syncByokProvider();
+    const entries = Object.entries(byok.BYOK_PROVIDERS).filter(([, spec]) => !spec.noKey);
+    $("byok-provider").replaceChildren(...entries.map(([value, { label }]) => el("option", { value, textContent: label })));
+    const saved = byok.loadByokKey("");
+    if (saved && !$("byok-key").value) $("byok-key").value = saved;
+    syncByokModels({ immediate: true });
   }
   $("byok-drawer").hidden = false;
-  $("byok-prompt").focus();
+  ($("byok-key").value.trim() || byok.BYOK_PROVIDERS.demo?.noKey ? $("byok-prompt") : $("byok-key")).focus();
 }
 
 /** The state of the open drawing `file`, or of the one in front. */
@@ -4892,9 +4962,15 @@ async function byokTool(name, args) {
 /** One turn: the prompt goes out with what was said before, and the answer and the tools on its way are listed. */
 async function sendByok(promptOverride, displayText) {
   const rawPrompt = typeof promptOverride === "string" ? promptOverride : $("byok-prompt").value;
-  const [provider, apiKey, text] = [$("byok-provider").value, $("byok-key").value.trim(), rawPrompt.trim()];
-  if (!apiKey || !text || byokStop) return;
-  byok.saveByokKey(provider, apiKey);
+  const [apiKey, text] = [$("byok-key").value.trim(), rawPrompt.trim()];
+  const hasTrial = Boolean(byok?.BYOK_PROVIDERS?.demo?.noKey);
+  const provider = apiKey ? (byok.detectByokProvider(apiKey) || $("byok-provider").value) : (hasTrial ? "demo" : "");
+  const noKey = provider === "demo";
+  if ((!noKey && !apiKey) || !provider || !text || byokStop) return;
+  if (!noKey) {
+    byok.saveByokKey("", apiKey);
+    byok.saveByokKey(provider, apiKey);
+  }
   byokMessages.push({ role: "user", text });
   $("byok-drawer").classList.add("has-history");
   byokSay("user", displayText || text);
@@ -5302,7 +5378,9 @@ $("byok-speed").addEventListener("click", () => {
     viewer3d.stopReveal();
   }
 });
-$("byok-provider").addEventListener("change", syncByokProvider);
+$("byok-key").addEventListener("input", () => syncByokModels());
+$("byok-key").addEventListener("change", () => syncByokModels({ immediate: true }));
+$("byok-provider").addEventListener("change", () => syncByokModels({ immediate: true, manualProvider: true }));
 $("byok-stop").addEventListener("click", () => byokStop?.abort());
 $("byok-form").addEventListener("submit", (e) => {
   e.preventDefault();

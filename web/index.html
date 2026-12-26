@@ -307,12 +307,12 @@
       <div id="agent-pov" hidden><span data-i18n="agentPovBanner">Agent POV</span><button class="subtle-btn" data-agent-view="pip" data-i18n="agentBackToPip">Back to PiP</button></div>
       <aside id="byok-drawer" class="wasm-only" hidden aria-label="AI Agent (BYOK)" data-i18n-aria="byokTitle">
         <header><b data-i18n="byokTitle">AI Agent (BYOK)</b><button id="byok-speed" type="button" class="text-btn" aria-pressed="true" data-i18n="byokSpeedLive">Live</button><button id="byok-close" class="text-btn" aria-label="Close" data-i18n-aria="closeAria">×</button></header>
-        <div class="byok-fields">
-          <select id="byok-provider" aria-label="Provider" data-i18n-aria="byokProvider"></select>
-          <input id="byok-model" type="text" spellcheck="false" autocomplete="off" aria-label="Model" data-i18n-aria="byokModel">
-          <input id="byok-key" type="password" autocomplete="off" placeholder="API key" aria-label="API key" data-i18n-placeholder="byokKey" data-i18n-aria="byokKey">
+        <div class="byok-fields" id="byok-fields">
+          <input id="byok-key" type="password" autocomplete="off" placeholder="Paste API key to load models" aria-label="API key" data-i18n-placeholder="byokKey" data-i18n-aria="byokKey">
+          <select id="byok-provider" hidden aria-label="Provider" data-i18n-aria="byokProvider"></select>
+          <select id="byok-model" hidden aria-label="Model" data-i18n-aria="byokModel"></select>
         </div>
-        <p class="hint" data-i18n="byokNote">The key stays in this tab until it closes, and goes only to the provider you chose.</p>
+        <p class="hint" id="byok-note" data-i18n="byokNote">Enter an API key to list callable models automatically. The key stays in this tab only.</p>
         <ol id="byok-log"></ol>
         <form id="byok-form">
           <input id="byok-prompt" type="text" autocomplete="off" placeholder="Ask about the open drawing or model" aria-label="Ask about the open drawing or model" data-i18n-placeholder="byokPrompt" data-i18n-aria="byokPrompt">

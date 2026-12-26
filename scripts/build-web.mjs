@@ -14,7 +14,7 @@ import { OCCT_VENDOR_DIR, OCCT_VERSION, stageOcctVendor } from "./patch-occt-csp
 /** Must match the `wasm-bindgen` of crates/cad-wasm/Cargo.toml, whose glue the CLI writes. */
 const WASM_BINDGEN = "0.2.131";
 const CAD_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; "
-  + "img-src 'self' blob: data:; connect-src 'self' https://api.openai.com https://api.anthropic.com https://generativelanguage.googleapis.com; worker-src 'self'; frame-ancestors 'none'; "
+  + "img-src 'self' blob: data:; connect-src 'self' https://api.openai.com https://api.anthropic.com https://generativelanguage.googleapis.com https://openrouter.ai; worker-src 'self'; frame-ancestors 'none'; "
   + "base-uri 'self'; form-action 'self'";
 const TYPES = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
