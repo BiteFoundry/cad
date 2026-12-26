@@ -20,19 +20,24 @@ use crate::spatial::{Aabb, Point, VisitedLeaf, resolve_effective_style, walk_vie
 
 #[path = "edit_annot.rs"]
 mod edit_annot;
+#[cfg_attr(not(test), allow(dead_code))] // Wave 2 dispatches the block operations.
 #[path = "edit_block.rs"]
-mod edit_block;
+pub(crate) mod edit_block;
 #[path = "edit_geom.rs"]
 mod edit_geom;
 #[path = "edit_layout.rs"]
 mod edit_layout;
 
 pub use edit_annot::{EntityGeom, EntityProps};
+pub use edit_block::{
+    AttDefSpec, AttrValueUpdate, AuditIssue, AuditReport, PurgeSummary, audit_document,
+    purge_document, wblock_bytes,
+};
 
 /// Undo steps kept per session; the oldest is dropped first.
 pub const MAX_UNDO: usize = 64;
 
-const DIMENSION_REFUSAL: &str = "only linear, aligned, radius, and diameter dimensions can be transformed: the *D display block of an angular, ordinate, or other dimension would become stale";
+const DIMENSION_REFUSAL: &str = "only linear, aligned, radius, diameter, and three-point angular dimensions can be transformed: other *D display blocks would become stale";
 
 /// The linetypes an edit can name in any drawing: each is registered when first used.
 const PRESET_LINETYPES: [&str; 5] = ["CONTINUOUS", "DASHED", "CENTER", "HIDDEN", "DOT"];
@@ -318,14 +323,32 @@ struct Touched {
     removed: Vec<Handle>,
 }
 
+fn prune_removed(doc: &mut CadDocument, handles: &[Handle]) {
+    if handles.is_empty() {
+        return;
+    }
+    let removed: HashSet<_> = handles.iter().copied().collect();
+    for record in doc.block_records.iter_mut() {
+        record.entity_handles.retain(|h| !removed.contains(h));
+        record.insert_handles.retain(|h| !removed.contains(h));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Snapshot {
+    doc: Arc<CadDocument>,
+    rev_id: u64,
+}
+
 /// A document under edit with its undo and redo history. Every state is a shared snapshot, so
 /// a clone of the session copies no document.
 #[derive(Debug, Clone)]
 pub struct EditSession {
-    doc: Arc<CadDocument>,
-    undo: Vec<Arc<CadDocument>>,
-    redo: Vec<Arc<CadDocument>>,
-    dirty: bool,
+    current: Snapshot,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    next_rev_id: u64,
+    saved_rev_id: Option<u64>,
 }
 
 impl EditSession {
@@ -336,20 +359,36 @@ impl EditSession {
 
     pub fn from_document(doc: CadDocument) -> Self {
         Self {
-            doc: Arc::new(doc),
+            current: Snapshot {
+                doc: Arc::new(doc),
+                rev_id: 0,
+            },
             undo: Vec::new(),
             redo: Vec::new(),
-            dirty: false,
+            next_rev_id: 1,
+            saved_rev_id: Some(0),
         }
     }
 
     pub fn doc(&self) -> &CadDocument {
-        &self.doc
+        &self.current.doc
     }
 
-    /// True once a batch has been applied.
+    pub fn current_rev_id(&self) -> u64 {
+        self.current.rev_id
+    }
+
     pub fn dirty(&self) -> bool {
-        self.dirty
+        Some(self.current_rev_id()) != self.saved_rev_id
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.mark_saved_rev(self.current_rev_id());
+    }
+
+    /// A save may finish after further edits. Only the exported snapshot is clean.
+    pub fn mark_saved_rev(&mut self, rev_id: u64) {
+        self.saved_rev_id = Some(rev_id);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -373,43 +412,48 @@ impl EditSession {
         ops: &[EditOp],
         visible_layers: Option<&HashSet<String>>,
     ) -> Result<EditSummary> {
-        let mut next = CadDocument::clone(&self.doc);
+        let mut next = CadDocument::clone(&self.current.doc);
         let mut touched = Touched::default();
         for op in ops {
             apply_op(&mut next, op, visible_layers, &mut touched)?;
         }
+        prune_removed(&mut next, &touched.removed);
+        let next = Snapshot {
+            doc: Arc::new(next),
+            rev_id: self.next_rev_id,
+        };
+        self.next_rev_id += 1;
         if self.undo.len() == MAX_UNDO {
             self.undo.remove(0);
         }
-        self.undo
-            .push(std::mem::replace(&mut self.doc, Arc::new(next)));
+        self.undo.push(std::mem::replace(&mut self.current, next));
         self.redo.clear();
-        self.dirty = true;
         Ok(self.summary(touched))
     }
 
     pub fn undo(&mut self) -> Result<EditSummary> {
         let previous = self.undo.pop().ok_or_else(|| anyhow!("nothing to undo"))?;
-        self.redo.push(std::mem::replace(&mut self.doc, previous));
+        self.redo
+            .push(std::mem::replace(&mut self.current, previous));
         Ok(self.summary(Touched::default()))
     }
 
     pub fn redo(&mut self) -> Result<EditSummary> {
         let next = self.redo.pop().ok_or_else(|| anyhow!("nothing to redo"))?;
-        self.undo.push(std::mem::replace(&mut self.doc, next));
+        self.undo.push(std::mem::replace(&mut self.current, next));
         Ok(self.summary(Touched::default()))
     }
 
     /// The document as a DXF file.
     pub fn export_dxf_bytes(&self) -> Result<Vec<u8>> {
-        DxfWriter::new(&self.doc)
+        DxfWriter::new(&self.current.doc)
             .write_to_vec()
             .map_err(|cause| anyhow!("cannot write DXF: {cause}"))
     }
 
     /// The document as a DWG file, with the number of table records its writer warns of.
     pub fn export_dwg_bytes(&self) -> Result<(Vec<u8>, usize)> {
-        edit_annot::export_dwg_bytes(&self.doc)
+        edit_annot::export_dwg_bytes(&self.current.doc)
     }
 
     fn summary(&self, touched: Touched) -> EditSummary {
@@ -424,14 +468,14 @@ impl EditSession {
         let modified_handles = hex(&touched.modified);
         let changed = touched.created.iter().chain(&touched.modified);
         let points = changed
-            .filter_map(|h| self.doc.get_entity(*h))
+            .filter_map(|h| self.current.doc.get_entity(*h))
             .flat_map(|entity| {
                 let grips = entity_grips(entity).into_iter();
                 let grips = grips.map(|g| Point::new(g.x, g.y));
                 grips.chain(hatch_vertices(entity))
             });
         EditSummary {
-            dirty: self.dirty,
+            dirty: self.dirty(),
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
             created_handles,
@@ -892,8 +936,12 @@ fn transform_all(
     transform: &Transform,
     copy: bool,
 ) -> Result<()> {
-    for handle in resolve_all(doc, handles)? {
-        let target = transform_target(doc, touched, handle, copy)?;
+    // Resolve the whole selection before moving any member (including ALIGN).
+    let mut targets = resolve_all(doc, handles)?;
+    for target in &mut targets {
+        *target = transform_target(doc, touched, *target, copy)?;
+    }
+    for target in targets {
         entity_mut(doc, target)?.apply_transform(transform);
         redraw_dimension(doc, target, copy)?;
     }
@@ -914,6 +962,12 @@ fn redraw_dimension(doc: &mut CadDocument, target: Handle, copy: bool) -> Result
 /// INSERT one for each attribute and for the SEQEND that closes them. The copy leaves behind
 /// the extension dictionary and reactors, which belong to the original.
 fn clone_entity_fresh(doc: &mut CadDocument, entity: &EntityType) -> Result<Handle> {
+    let copy = fresh_entity(doc, entity);
+    doc.add_entity(copy)
+        .map_err(|cause| anyhow!("cannot copy entity {:X}: {cause}", entity.common().handle))
+}
+
+fn fresh_entity(doc: &mut CadDocument, entity: &EntityType) -> EntityType {
     let mut copy = entity.clone();
     let handle = doc.allocate_handle();
     let detach = |common: &mut acadrust::entities::EntityCommon, handle: Handle| {
@@ -927,10 +981,14 @@ fn clone_entity_fresh(doc: &mut CadDocument, entity: &EntityType) -> Result<Hand
             detach(&mut attribute.common, doc.allocate_handle());
             attribute.common.owner_handle = handle;
         }
-        insert.seqend_handle = insert.seqend_handle.map(|_| doc.allocate_handle());
+        if !insert.attributes.is_empty() || insert.seqend_handle.is_some() {
+            insert.seqend_handle = Some(doc.allocate_handle());
+        }
+        if let Some(record) = doc.block_records.get_mut(&insert.block_name) {
+            record.insert_handles.push(handle);
+        }
     }
-    doc.add_entity(copy)
-        .map_err(|cause| anyhow!("cannot copy entity {:X}: {cause}", entity.common().handle))
+    copy
 }
 
 /// A point an entity can be dragged by. `index` is what `EditOp::MoveGrip` takes.
@@ -1452,7 +1510,7 @@ pub fn snap_point(
 
 #[cfg(test)]
 mod tests {
-    use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionOrdinate, UnknownEntity};
+    use acadrust::entities::{Dimension, DimensionAngular2Ln, DimensionOrdinate, UnknownEntity};
     use acadrust::types::Color;
     use serde_json::{Value, json};
 
@@ -1759,7 +1817,10 @@ mod tests {
         }
         assert!(!s.can_redo());
         let shared = s.clone();
-        assert!(Arc::ptr_eq(&shared.doc, &s.doc) && Arc::ptr_eq(&shared.undo[0], &s.undo[0]));
+        assert!(
+            Arc::ptr_eq(&shared.current.doc, &s.current.doc)
+                && Arc::ptr_eq(&shared.undo[0].doc, &s.undo[0].doc)
+        );
         let mut steps = 0;
         while s.undo().is_ok() {
             steps += 1;
@@ -1767,6 +1828,132 @@ mod tests {
         assert_eq!(steps, MAX_UNDO);
         assert_eq!(points(s.doc(), "B6")[0], (5.0, 20.0));
         assert_eq!(points(shared.doc(), "B6")[0], (69.0, 20.0));
+    }
+
+    #[test]
+    fn saved_revision_survives_undo_branching_and_late_save_completion() {
+        let mut s = blank();
+        assert_eq!(s.current_rev_id(), 0);
+        assert!(!s.dirty());
+        let draw = json!([{"op":"add_circle", "cx":0, "cy":0, "r":1}]);
+        apply(&mut s, draw.clone()).unwrap();
+        assert_eq!(s.current_rev_id(), 1);
+        s.mark_saved();
+        assert!(!s.dirty());
+        assert!(s.undo().unwrap().dirty);
+        assert_eq!(s.current_rev_id(), 0);
+        assert!(!s.redo().unwrap().dirty);
+        s.undo().unwrap();
+        assert!(apply(&mut s, draw.clone()).unwrap().dirty);
+        assert_eq!(s.current_rev_id(), 2);
+        assert!(!s.can_redo());
+        for _ in 0..3 {
+            apply(&mut s, draw.clone()).unwrap();
+        }
+        let exported = s.current_rev_id();
+        apply(&mut s, draw).unwrap();
+        s.mark_saved_rev(exported);
+        assert_eq!((exported, s.current_rev_id()), (5, 6));
+        assert!(s.dirty());
+        assert!(!s.undo().unwrap().dirty);
+        assert!(s.redo().unwrap().dirty);
+    }
+
+    #[test]
+    fn angular_dimensions_keep_the_selected_sector_through_edits_and_export() {
+        for (p2, arc, degrees) in [
+            ([5.0, 5.0], [8.0, 2.0], 45.0),
+            ([0.0, 5.0], [-8.0, -2.0], 270.0),
+        ] {
+            let mut doc = CadDocument::new();
+            let mut t = Touched::default();
+            edit_annot::add_dim_angular(
+                &mut doc,
+                "DIM",
+                [0.0, 0.0],
+                [5.0, 0.0],
+                p2,
+                arc,
+                None,
+                Some(1.2),
+                &mut t,
+            )
+            .unwrap();
+            let h = t.created[0];
+            let hex = format!("{h:X}");
+            let mut s = EditSession::from_document(doc);
+            let check = |doc: &CadDocument, h| {
+                let Some(EntityType::Dimension(d)) = doc.get_entity(h) else {
+                    panic!("missing dimension {h:X}")
+                };
+                let Dimension::Angular3Pt(a) = &**d else {
+                    panic!()
+                };
+                assert!(
+                    (a.base.actual_measurement.to_degrees() - degrees).abs() < 1e-6,
+                    "{:?}",
+                    a.base.actual_measurement
+                );
+                let mut members = doc.entities_in_block(&a.base.block_name);
+                let arc = members
+                    .find_map(|e| {
+                        if let EntityType::Arc(arc) = e {
+                            Some(arc)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap();
+                assert!((arc.sweep_angle().to_degrees() - degrees).abs() < 1e-6);
+                assert!((arc.center - a.angle_vertex).length() < 1e-6);
+                assert!((arc.radius - (a.definition_point - a.angle_vertex).length()).abs() < 1e-6);
+                let text = doc
+                    .entities_in_block(&a.base.block_name)
+                    .find_map(|e| {
+                        if let EntityType::MText(t) = e {
+                            Some(t)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(text.value, format!("{degrees:.1}°"));
+                assert!((text.height - 1.2).abs() < 1e-6);
+                a.base.block_name.clone()
+            };
+            let block = check(s.doc(), h);
+            for op in [
+                json!({"op":"move_grip","handle":hex,"grip_index":3,"x":arc[0]*2.0,"y":arc[1]*2.0}),
+                json!({"op":"move","handles":[hex],"dx":2,"dy":3}),
+                json!({"op":"rotate","handles":[hex],"cx":0,"cy":0,"angle_deg":90}),
+                json!({"op":"scale","handles":[hex],"cx":0,"cy":0,"factor":2}),
+                json!({"op":"mirror","handles":[hex],"x1":0,"y1":0,"x2":1,"y2":0}),
+                json!({"op":"copy","handles":[hex],"dx":3,"dy":7}),
+            ] {
+                let summary = apply(&mut s, json!([op])).unwrap();
+                assert_eq!(check(s.doc(), h), block, "{op}");
+                for copy in summary.created_handles {
+                    assert_ne!(check(s.doc(), handle(&copy)), block);
+                }
+            }
+            for (name, bytes) in [
+                ("angle.dxf", s.export_dxf_bytes().unwrap()),
+                ("angle.dwg", s.export_dwg_bytes().unwrap().0),
+            ] {
+                let doc = read_document_bytes(name, &bytes).unwrap();
+                assert_eq!(doc.model_space_entities().count(), 2);
+                for e in doc.model_space_entities() {
+                    check(&doc, e.common().handle);
+                }
+                let mut reopened = EditSession::from_document(doc);
+                apply(
+                    &mut reopened,
+                    json!([{"op":"move","handles":[hex],"dx":1,"dy":1}]),
+                )
+                .unwrap();
+                check(reopened.doc(), h);
+            }
+        }
     }
 
     #[test]
@@ -1778,7 +1965,7 @@ mod tests {
             Vector3::new(0.0, 5.0, 0.0),
         );
         let others = [
-            Dimension::Angular3Pt(DimensionAngular3Pt::new(o, x, y)),
+            Dimension::Angular2Ln(DimensionAngular2Ln::new(o, x, y)),
             Dimension::Ordinate(DimensionOrdinate::x_ordinate(x, y)),
         ];
         let [angular, ordinate] = others.map(|other| {
@@ -1804,7 +1991,7 @@ mod tests {
                 let err = apply(&mut s, json!([op])).unwrap_err();
                 assert_eq!(
                     err.to_string(),
-                    "only linear, aligned, radius, and diameter dimensions can be transformed: the *D display block of an angular, ordinate, or other dimension would become stale",
+                    "only linear, aligned, radius, diameter, and three-point angular dimensions can be transformed: other *D display blocks would become stale",
                     "{op}"
                 );
             }

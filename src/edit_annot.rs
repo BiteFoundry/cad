@@ -1,9 +1,9 @@
 //! Explode, array, independent dimensions, hatch, properties, layers, and DWG export (v0.17 Phase 2B).
 
 use acadrust::entities::{
-    BoundaryEdge, BoundaryPath, Dimension, DimensionAligned, DimensionBase, DimensionDiameter,
-    DimensionLinear, DimensionRadius, EntityCommon, Hatch, HatchPattern, HatchPatternLine,
-    PolylineEdge, Solid,
+    Arc, AttachmentPoint, BoundaryEdge, BoundaryPath, Dimension, DimensionAligned,
+    DimensionAngular3Pt, DimensionBase, DimensionDiameter, DimensionLinear, DimensionRadius,
+    EntityCommon, Hatch, HatchPattern, HatchPatternLine, Line, MText, PolylineEdge, Solid,
 };
 use acadrust::tables::{AppId, BlockRecord, DimStyle, LineType, LineTypeElement};
 use acadrust::types::{Color, DxfVersion, Handle, LineWeight, Transform, Vector2, Vector3};
@@ -216,6 +216,81 @@ pub(super) fn apply_add_dim_diameter(
     add_dimension(doc, layer, dim, text_override, text_height, touched)
 }
 
+#[allow(dead_code, clippy::too_many_arguments)] // Wave 2 dispatches AddDimAngular.
+pub(super) fn add_dim_angular(
+    doc: &mut CadDocument,
+    layer: &str,
+    vertex: [f64; 2],
+    p1: [f64; 2],
+    p2: [f64; 2],
+    arc_point: [f64; 2],
+    text_override: Option<&str>,
+    text_height: Option<f64>,
+    touched: &mut Touched,
+) -> Result<()> {
+    let mut dim = DimensionAngular3Pt::new(at(vertex), at(p1), at(p2));
+    dim.definition_point = at(arc_point);
+    angular_sector(&dim)?;
+    add_dimension(
+        doc,
+        layer,
+        Dimension::Angular3Pt(dim),
+        text_override,
+        text_height,
+        touched,
+    )
+}
+
+/// The counterclockwise sector that includes the arc grip, even after a reflection.
+fn angular_sector(d: &DimensionAngular3Pt) -> Result<(f64, f64, f64)> {
+    use std::f64::consts::TAU;
+    let [a, b, p] =
+        [d.first_point, d.second_point, d.definition_point].map(|point| point - d.angle_vertex);
+    for v in [a, b, p] {
+        let length = v.x.hypot(v.y);
+        if !length.is_finite() || length == 0.0 {
+            bail!("angular dimension needs finite endpoints and an arc point away from the vertex");
+        }
+    }
+    let [first, second, arc] = [a, b, p].map(|v| v.y.atan2(v.x));
+    let sweep = (second - first).rem_euclid(TAU);
+    if sweep.min(TAU - sweep) <= 1e-6 {
+        bail!("angular dimension needs two distinct rays");
+    }
+    let radius = p.x.hypot(p.y);
+    Ok(if (arc - first).rem_euclid(TAU) <= sweep {
+        (first, sweep, radius)
+    } else {
+        (second, TAU - sweep, radius)
+    })
+}
+
+fn angular_parts(d: &DimensionAngular3Pt, start: f64, radius: f64, height: f64) -> Vec<EntityType> {
+    let center = d.angle_vertex;
+    let sweep = d.base.actual_measurement;
+    let end = start + sweep;
+    let unit = |angle: f64| Vector3::new(angle.cos(), angle.sin(), 0.0);
+    let at_radius = |p: Vector3| center + (p - center).normalize() * radius;
+    let label = d
+        .base
+        .text_override()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{:.1}°", sweep.to_degrees()));
+    let pos = if d.base.text_user_positioned {
+        d.base.text_middle_point
+    } else {
+        center + unit(start + sweep / 2.0) * radius
+    };
+    let mut text = MText::with_value(label, pos).with_height(height);
+    text.attachment_point = AttachmentPoint::MiddleCenter;
+    vec![
+        EntityType::Line(Line::from_points(d.first_point, at_radius(d.first_point))),
+        EntityType::Line(Line::from_points(d.second_point, at_radius(d.second_point))),
+        EntityType::Arc(Arc::from_center_radius_angles(center, radius, start, end)),
+        EntityType::MText(Box::new(text)),
+    ]
+}
+
 /// The factor a dimension style sizes its text by.
 fn dim_scale(style: Option<&DimStyle>) -> f64 {
     let scale = style.map_or(1.0, |style| style.dimscale.abs());
@@ -279,8 +354,7 @@ fn add_dimension(
 }
 
 /// True for the dimensions whose `*D` block [`rebuild_dimension_block`] can redraw, which are the
-/// ones that can be moved, copied, and dragged: linear, aligned, radius, and diameter. False for
-/// angular, ordinate, and the other kinds, and for an entity that is not a dimension.
+/// ones that can be moved, copied, and dragged.
 pub(super) fn is_supported_dim_transform(entity: &EntityType) -> bool {
     let EntityType::Dimension(dimension) = entity else {
         return false;
@@ -291,6 +365,7 @@ pub(super) fn is_supported_dim_transform(entity: &EntityType) -> bool {
             | Dimension::Aligned(_)
             | Dimension::Radius(_)
             | Dimension::Diameter(_)
+            | Dimension::Angular3Pt(_)
     )
 }
 
@@ -329,6 +404,20 @@ fn arrowhead(
     EntityType::Solid(solid)
 }
 
+fn refresh_measurement(dimension: &mut Dimension) -> Result<Option<(f64, f64)>> {
+    let line_pos = dimension.definition_point();
+    dimension.set_definition_point(line_pos);
+    // acadrust recomputes a minor angle on transform, losing a reflex sector.
+    if let Dimension::Angular3Pt(d) = dimension {
+        let (start, sweep, radius) = angular_sector(d)?;
+        d.base.actual_measurement = sweep;
+        Ok(Some((start, radius)))
+    } else {
+        dimension.base_mut().actual_measurement = dimension.stored_measurement();
+        Ok(None)
+    }
+}
+
 /// Redraw the anonymous `*D` block that shows the dimension `dim_handle`, from its points, its
 /// style, and its text. The block it already draws is refilled when no other dimension shares
 /// it; with `force_new_block`, as for a copy, or when it is shared, the dimension gets a new block
@@ -342,12 +431,10 @@ pub(super) fn rebuild_dimension_block(
     let Some(EntityType::Dimension(dimension)) = entity.filter(|e| is_supported_dim_transform(e))
     else {
         bail!(
-            "entity {dim_handle:X} is not a linear, aligned, radius, or diameter dimension: only those can be drawn again after an edit"
+            "entity {dim_handle:X} is not a linear, aligned, radius, diameter, or three-point angular dimension: only those can be drawn again after an edit"
         );
     };
-    let line_pos = dimension.definition_point();
-    dimension.set_definition_point(line_pos);
-    dimension.base_mut().actual_measurement = dimension.stored_measurement();
+    let sector = refresh_measurement(dimension)?;
 
     // Without a block to echo, exploding the dimension generates its geometry.
     let mut probe = dimension.clone();
@@ -359,7 +446,7 @@ pub(super) fn rebuild_dimension_block(
         .unwrap_or(2.5);
     let text_height = dimtxt_override(probe.base()).map(|height| height * dim_scale(style));
     // The generator draws arrowheads on linear and aligned dimensions only.
-    let arrows = match &*probe {
+    let mut arrows = match &*probe {
         Dimension::Radius(d) => vec![(d.definition_point, d.angle_vertex)],
         Dimension::Diameter(d) => vec![
             (d.definition_point, d.angle_vertex),
@@ -368,7 +455,21 @@ pub(super) fn rebuild_dimension_block(
         _ => Vec::new(),
     };
     let normal = probe.base().normal;
-    let mut parts = doc.explode_entity(&EntityType::Dimension(probe));
+    let mut parts = if let (Dimension::Angular3Pt(d), Some((start, radius))) = (&*probe, sector) {
+        for (angle, sign) in [(start, 1.0), (start + d.base.actual_measurement, -1.0)] {
+            let (sin, cos) = angle.sin_cos();
+            let tip = d.angle_vertex + Vector3::new(cos, sin, 0.0) * radius;
+            arrows.push((tip, tip + Vector3::new(-sin, cos, 0.0) * sign));
+        }
+        angular_parts(
+            d,
+            start,
+            radius,
+            style.map_or(2.5, |s| s.dimtxt * dim_scale(style)),
+        )
+    } else {
+        doc.explode_entity(&EntityType::Dimension(probe))
+    };
     let mut text_at = None;
     for part in &mut parts {
         if let EntityType::MText(text) = part {
@@ -468,6 +569,13 @@ pub(super) fn dimension_grips(entity: &EntityType) -> Vec<Grip> {
             ("dimline", d.definition_point),
             ("text", d.base.text_middle_point),
         ],
+        Dimension::Angular3Pt(d) => vec![
+            ("endpoint", d.first_point),
+            ("endpoint", d.second_point),
+            ("center", d.angle_vertex),
+            ("dimline", d.definition_point),
+            ("text", d.base.text_middle_point),
+        ],
         Dimension::Radius(d) => vec![("center", d.angle_vertex), ("endpoint", d.definition_point)],
         Dimension::Diameter(d) => {
             vec![
@@ -500,7 +608,12 @@ pub(super) fn move_dimension_grip(entity: &mut EntityType, index: usize, to: Poi
         (Dimension::Aligned(d), 0) => &mut d.first_point,
         (Dimension::Aligned(d), 1) => &mut d.second_point,
         (Dimension::Aligned(d), 2) => &mut d.definition_point,
-        (Dimension::Linear(DimensionLinear { base, .. }), 3)
+        (Dimension::Angular3Pt(d), 0) => &mut d.first_point,
+        (Dimension::Angular3Pt(d), 1) => &mut d.second_point,
+        (Dimension::Angular3Pt(d), 2) => &mut d.angle_vertex,
+        (Dimension::Angular3Pt(d), 3) => &mut d.definition_point,
+        (Dimension::Angular3Pt(DimensionAngular3Pt { base, .. }), 4)
+        | (Dimension::Linear(DimensionLinear { base, .. }), 3)
         | (Dimension::Aligned(DimensionAligned { base, .. }), 3) => {
             base.text_user_positioned = true;
             &mut base.text_middle_point
@@ -512,10 +625,7 @@ pub(super) fn move_dimension_grip(entity: &mut EntityType, index: usize, to: Poi
         _ => return false,
     };
     (point.x, point.y) = (to.x, to.y);
-    let line_pos = dimension.definition_point();
-    dimension.set_definition_point(line_pos);
-    dimension.base_mut().actual_measurement = dimension.stored_measurement();
-    true
+    refresh_measurement(dimension).is_ok()
 }
 
 /// The size of the built-in hatch patterns and linetypes, which are drawn in inches for a drawing
@@ -1049,9 +1159,7 @@ pub(super) fn export_dwg_bytes(doc: &CadDocument) -> Result<(Vec<u8>, usize)> {
 mod tests {
     use std::io::Cursor;
 
-    use acadrust::entities::{
-        Circle, DimensionAngular3Pt, DimensionOrdinate, Line, MText, Text, Viewport,
-    };
+    use acadrust::entities::{Circle, DimensionAngular2Ln, DimensionOrdinate, Text, Viewport};
     use acadrust::{DwgReader, DxfWriter};
     use serde_json::json;
 
@@ -1488,12 +1596,73 @@ mod tests {
     }
 
     #[test]
-    fn angular_and_ordinate_dimensions_are_not_redrawn() {
+    fn angular_grips_redraw_the_arc_arrows_and_centered_label() {
+        let mut doc = CadDocument::new();
+        let mut touched = Touched::default();
+        let vertex = [0.0, 0.0];
+        let x = [2.0, 0.0];
+        let y = [-2.0, 2.0];
+        for (end, arc) in [
+            (vertex, x),
+            (x, y),
+            (y, vertex),
+            ([4.0, 1e-8], y),
+            ([f64::NAN, 1.0], y),
+        ] {
+            assert!(
+                add_dim_angular(&mut doc, "0", vertex, x, end, arc, None, None, &mut touched)
+                    .is_err()
+            );
+        }
+        assert_eq!(doc.entity_count(), 0);
+        add_dim_angular(
+            &mut doc,
+            "0",
+            vertex,
+            x,
+            y,
+            [0.0, 10.0],
+            Some("Corner"),
+            Some(2.0),
+            &mut touched,
+        )
+        .unwrap();
+        let h = touched.created[0];
+        assert_eq!(drawn(&doc, h).len(), 6);
+        assert_eq!(arrowheads(&doc, h).len(), 2);
+        assert_eq!(drawn_text(&doc, h).value, "Corner");
+        assert_eq!(
+            round(dim(&doc, h).base().actual_measurement.to_degrees()),
+            135.0
+        );
+        assert_eq!(dimension_grips(doc.get_entity(h).unwrap()).len(), 5);
+        for (index, p) in [
+            (1, Point::new(0.0, 5.0)),
+            (3, Point::new(-5.0, 0.0)),
+            (4, Point::new(7.0, 9.0)),
+        ] {
+            assert!(move_dimension_grip(
+                doc.get_entity_mut(h).unwrap(),
+                index,
+                p
+            ));
+            rebuild_dimension_block(&mut doc, h, false).unwrap();
+        }
+        assert_eq!(
+            round(dim(&doc, h).base().actual_measurement.to_degrees()),
+            270.0
+        );
+        assert_eq!(drawn_text(&doc, h).insertion_point, at([7.0, 9.0]));
+        assert_eq!(drawn_text(&doc, h).value, "Corner");
+    }
+
+    #[test]
+    fn two_line_angular_and_ordinate_dimensions_are_not_redrawn() {
         let mut doc = CadDocument::new();
         let (o, x, y) = (at([0.0, 0.0]), at([5.0, 0.0]), at([0.0, 5.0]));
         let others = [
             Dimension::Ordinate(DimensionOrdinate::x_ordinate(x, y)),
-            Dimension::Angular3Pt(DimensionAngular3Pt::new(o, x, y)),
+            Dimension::Angular2Ln(DimensionAngular2Ln::new(o, x, y)),
         ];
         for other in others {
             let entity = EntityType::Dimension(Box::new(other));
@@ -1503,7 +1672,7 @@ mod tests {
             let err = rebuild_dimension_block(&mut doc, added, false).unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("is not a linear, aligned, radius, or diameter"),
+                    .contains("is not a linear, aligned, radius, diameter, or three-point angular"),
                 "{err}"
             );
             assert_eq!(dim(&doc, added).base().block_name, "");

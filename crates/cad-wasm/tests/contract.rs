@@ -1431,7 +1431,7 @@ fn a_tab_is_snapped_selected_and_edited_as_cad_serve_does() {
     );
     assert_eq!(
         state(&ws.edit_undo(tab, None).unwrap()),
-        [true, false, true]
+        [false, false, true]
     );
     assert_eq!(layer_names(&ws, &id), ["0", "NOTES"]);
     assert_eq!(status(ws.grips_json(tab, None, &drawn)), 400);

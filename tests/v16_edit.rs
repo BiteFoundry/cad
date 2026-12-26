@@ -312,7 +312,7 @@ fn a_drawing_is_edited_undone_redone_and_exported_as_dxf() {
 
     // Undo and redo swap the whole batch.
     let undone = server.step("t1", "undo");
-    assert_eq!(state(&undone), [true, false, true]);
+    assert_eq!(state(&undone), [false, false, true]);
     assert_eq!(server.layers("t1"), ["0", "NOTES"]);
     assert_eq!(server.grip_points("t1", "B5")[1], json!([100.0, 0.0]));
     let gone = server.get(&format!("/api/grips?tab=t1&handle={drawn}"));
@@ -332,7 +332,7 @@ fn a_drawing_is_edited_undone_redone_and_exported_as_dxf() {
     let failed = server.post("/api/edit?tab=t1", &failing);
     assert!(failed.refused(400).contains("FFFF"));
     assert_eq!(circles(), 1);
-    assert_eq!(state(&server.step("t1", "undo")), [true, false, true]);
+    assert_eq!(state(&server.step("t1", "undo")), [false, false, true]);
     server.step("t1", "redo");
 
     // The edited drawing is downloaded as a DXF file that reads back with the edit in it.
