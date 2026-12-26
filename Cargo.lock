@@ -327,6 +327,7 @@ dependencies = [
  "clap",
  "cosmic-text",
  "foldhash",
+ "hayro-syntax",
  "image",
  "krilla",
  "serde",
@@ -757,6 +758,16 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "hayro-syntax"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "smallvec",
+]
 
 [[package]]
 name = "heck"

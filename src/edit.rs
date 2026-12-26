@@ -9,13 +9,13 @@ use std::sync::Arc;
 use acadrust::entities::{Arc as ArcEntity, BoundaryEdge, Circle, Line, LwPolyline, Text};
 use acadrust::tables::Layer;
 use acadrust::types::{Handle, Transform, Vector2, Vector3};
-use acadrust::{CadDocument, DxfWriter, EntityType};
+use acadrust::{CadDocument, DxfVersion, DxfWriter, EntityType};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::geom;
 use crate::load::{ocs, read_document_bytes, xy};
-use crate::model::{Drawing, EffectiveStyle, EntityKind};
+use crate::model::{Drawing, EffectiveStyle, EntityKind, Unit};
 use crate::spatial::{Aabb, Point, VisitedLeaf, resolve_effective_style, walk_viewport};
 
 #[path = "edit_annot.rs"]
@@ -490,6 +490,24 @@ impl EditSession {
         }
     }
 
+    /// A blank R2013 (`AC1027`) drawing session initialized for `unit`.
+    pub fn new_blank(unit: Unit) -> Self {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        doc.header.insertion_units = match unit {
+            Unit::Inches => 1,
+            Unit::Feet => 2,
+            Unit::Millimeters => 4,
+            Unit::Centimeters => 5,
+            Unit::Meters => 6,
+        };
+        doc.header.measurement = if matches!(unit, Unit::Inches | Unit::Feet) {
+            0
+        } else {
+            1
+        };
+        Self::from_document(doc)
+    }
+
     pub fn doc(&self) -> &CadDocument {
         &self.current.doc
     }
@@ -556,6 +574,28 @@ impl EditSession {
         {
             return Ok(self.summary(touched));
         }
+        Ok(self.commit_snapshot(next, touched))
+    }
+
+    /// Commit a pre-staged document mutation (e.g. `.scr` script or `PDFIMPORT`) as one atomic
+    /// undo step, pruning any removed handles from owning block records.
+    pub fn commit_document(
+        &mut self,
+        next: CadDocument,
+        created: Vec<Handle>,
+        modified: Vec<Handle>,
+        removed: Vec<Handle>,
+    ) -> EditSummary {
+        let touched = Touched {
+            created,
+            modified,
+            removed,
+            ..Touched::default()
+        };
+        self.commit_snapshot(next, touched)
+    }
+
+    fn commit_snapshot(&mut self, mut next: CadDocument, touched: Touched) -> EditSummary {
         prune_removed(&mut next, &touched.removed);
         let next = Snapshot {
             doc: Arc::new(next),
@@ -567,7 +607,7 @@ impl EditSession {
         }
         self.undo.push(std::mem::replace(&mut self.current, next));
         self.redo.clear();
-        Ok(self.summary(touched))
+        self.summary(touched)
     }
 
     pub fn undo(&mut self) -> Result<EditSummary> {

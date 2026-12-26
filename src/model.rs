@@ -650,6 +650,22 @@ impl LayoutSpace {
     }
 }
 
+/// Logical dimension metadata recorded at load time for compliance linting (`dim-override`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DimRecord {
+    pub handle: u64,
+    /// `"Model"` or Paper Space layout name.
+    pub layout: SmolStr,
+    pub layer: SmolStr,
+    /// Stored measurement from `Dimension::stored_measurement()` (drawing units for linear;
+    /// radians for angular).
+    pub stored_measurement: f64,
+    /// Explicit user override from `DimensionBase::text_override()`.
+    pub override_text: Option<SmolStr>,
+    pub is_angular: bool,
+    pub bbox: Option<Aabb>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Drawing {
     pub source_path: PathBuf,
@@ -691,6 +707,8 @@ pub struct Drawing {
     /// The properties a dynamic block shows for each INSERT of it, by the handle of the INSERT,
     /// as `(name, value)`. The INSERTs of an XREF are left out.
     pub dynamic_props: BTreeMap<u64, Box<[(SmolStr, SmolStr)]>>,
+    /// Logical dimension records for compliance checks (`dim-override`).
+    pub dimensions: Vec<DimRecord>,
 }
 
 impl Drawing {
@@ -725,6 +743,7 @@ impl Drawing {
             point_display_mode: 0,
             point_display_size: 0.0,
             dynamic_props: BTreeMap::new(),
+            dimensions: Vec::new(),
         }
     }
 

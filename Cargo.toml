@@ -19,6 +19,7 @@ base64 = "0.22"
 bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.3", default-features = false }
 bitefoundry-xlsx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.20.3", default-features = false }
 foldhash = "0.2"
+hayro-syntax = { version = "0.10", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
 serde = { version = "1.0", features = ["derive"] }
