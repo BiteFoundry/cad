@@ -3,8 +3,9 @@
 //! pagination, and `ToolCallResponse::with_image("image/png", png_base64)`. `cad serve` also
 //! hears of every call that succeeds, as an [`AgentAction`], through its [`LiveViewerBridge`].
 //!
-//! Implemented by Wave 3B Worker 9 (`M5-Mcp`); the observer and `cad_focus` are v0.9, and the
-//! bridge, `cad_viewer_state`, and the 3D camera of `cad_focus` v0.11.
+//! Implemented by Wave 3B Worker 9 (`M5-Mcp`); the observer and `cad_focus` are v0.9, the
+//! bridge, `cad_viewer_state`, and the 3D camera of `cad_focus` v0.11, and `cad_create_2d` and
+//! `cad_create_3d` v0.19.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::batch::collect_cad_files_in_scope;
+use crate::cad_gen::{self, CreatedFiles, CreatedModelUpdate, PathLock};
 use crate::diff::{DiffOptions, LayerDelta, diff_drawings};
 use crate::edit::{EditOp, EditSession};
 use crate::geom;
@@ -94,6 +96,13 @@ const EDIT_OPS: &[&str] = &[
     "delete_layer",
 ];
 
+/// The `type` of each entity of `cad_create_2d`.
+const DRAW_TYPES: [&str; 7] = ["line", "polyline", "rect", "circle", "arc", "text", "dim"];
+/// The `type` of each part of `cad_create_3d`.
+const PART_TYPES: [&str; 8] = [
+    "box", "cylinder", "tube", "cone", "sphere", "extrude", "revolve", "mesh",
+];
+
 /// What a tool call that succeeded looked at, for the people watching the `cad serve` viewer.
 #[derive(Debug, Clone, Default)]
 pub struct AgentAction {
@@ -114,6 +123,10 @@ pub struct AgentAction {
     pub model_file: Option<String>,
     /// `cad_focus` asks the viewer for the frame `camera_3d` sees.
     pub capture: bool,
+    /// `cad_create_2d` wrote `file`: a tab that shows it is to read it again.
+    pub reload_file: bool,
+    /// The model `cad_create_3d` wrote, for the viewer to fetch.
+    pub created_model: Option<CreatedModelUpdate>,
 }
 
 /// The camera `cad_focus` gives a 3D model. A field left out keeps what `preset` gives it, or
@@ -201,6 +214,8 @@ pub struct CadMcpHandler {
     scope: PathScope,
     tools: Vec<McpToolDef>,
     bridge: Option<Arc<dyn LiveViewerBridge>>,
+    /// What `cad_create_2d` and `cad_create_3d` wrote in this session.
+    created: Arc<CreatedFiles>,
 }
 
 impl CadMcpHandler {
@@ -209,6 +224,7 @@ impl CadMcpHandler {
             scope: PathScope::new(&root, true)?,
             tools: tool_defs(false),
             bridge: None,
+            created: Arc::default(),
         })
     }
 
@@ -219,6 +235,7 @@ impl CadMcpHandler {
             scope: PathScope::new(&root, true)?,
             tools: tool_defs(true),
             bridge: Some(bridge),
+            created: Arc::default(),
         })
     }
 
@@ -268,9 +285,13 @@ impl McpHandler for CadMcpHandler {
             }
             // Parsing and rendering are CPU-bound; `cad serve` answers other requests meanwhile.
             let (scope, tool_name) = (self.scope.clone(), tool.name.clone());
-            let ran = tokio::task::spawn_blocking(move || run_tool(&scope, &tool_name, &args));
+            let created = self.created.clone();
+            let ran =
+                tokio::task::spawn_blocking(move || run_tool(&scope, &created, &tool_name, &args));
             let ran = ran.await;
-            let (response, action) =
+            // `_lock` is on the file a create tool wrote, until the viewer has been told of it:
+            // the calls on one file reach the feed in the order they wrote.
+            let (response, action, _lock) =
                 ran.map_err(|e| McpError::internal(format!("{name}: {e}")))??;
             let Some(bridge) = bridge else {
                 return Ok(response);
@@ -318,6 +339,99 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
             "required": required, "additionalProperties": false,
         })
     };
+
+    // One `json!` of all the fields of an entity or a part would pass the macro recursion limit.
+    let fields = |fields: Vec<(&str, Value)>| -> Value {
+        let named = fields
+            .into_iter()
+            .map(|(name, field)| (name.to_owned(), field));
+        Value::Object(named.collect())
+    };
+    let plain = |kind: &str| json!({ "type": kind });
+    let draw_fields = fields(vec![
+        ("type", json!({ "type": "string", "enum": DRAW_TYPES })),
+        ("layer", plain("string")),
+        ("x1", plain("number")),
+        ("y1", plain("number")),
+        ("x2", plain("number")),
+        ("y2", plain("number")),
+        (
+            "points",
+            json!({ "type": "array", "minItems": 2, "items": point() }),
+        ),
+        ("closed", plain("boolean")),
+        ("x", plain("number")),
+        ("y", plain("number")),
+        ("w", plain("number")),
+        ("h", plain("number")),
+        ("cx", plain("number")),
+        ("cy", plain("number")),
+        ("r", plain("number")),
+        (
+            "start_deg",
+            number("Counter-clockwise start angle in degrees"),
+        ),
+        ("end_deg", number("Counter-clockwise end angle in degrees")),
+        ("text", plain("string")),
+        ("height", plain("number")),
+        ("rotation", plain("number")),
+        (
+            "offset",
+            number("From the span to the dimension line, on its left when positive"),
+        ),
+    ]);
+    let part_fields = fields(vec![
+        ("name", plain("string")),
+        ("color", text("Hex RGB color like #c84b31")),
+        ("type", json!({ "type": "string", "enum": PART_TYPES })),
+        ("size", numbers(3, "[sx, sy, sz] of a box")),
+        ("center", numbers(3, "[x, y, z]")),
+        ("translate", numbers(3, "[x, y, z]")),
+        (
+            "rotate_deg",
+            numbers(3, "[rx, ry, rz] about X, then Y, then Z"),
+        ),
+        ("radius", plain("number")),
+        ("outer_radius", plain("number")),
+        ("inner_radius", plain("number")),
+        ("bottom_radius", plain("number")),
+        ("top_radius", plain("number")),
+        ("height", plain("number")),
+        (
+            "segments",
+            json!({ "type": "integer", "minimum": 8, "maximum": 64 }),
+        ),
+        ("axis", json!({ "type": "string", "enum": ["x", "y", "z"] })),
+        ("from", numbers(3, "Start [x, y, z] of a cylinder strut")),
+        ("to", numbers(3, "End [x, y, z] of a cylinder strut")),
+        (
+            "profile",
+            json!({
+                "type": "array", "items": point(),
+                "description": "[[x, y], ...] of an extrude, or [[r, z], ...] of a revolve",
+            }),
+        ),
+        ("depth", number("Of an extrude")),
+        ("z0", number("Where an extrude starts (default 0)")),
+        (
+            "vertices",
+            json!({
+                "type": "array", "items": numbers(3, "[x, y, z]"), "description": "Of a mesh",
+            }),
+        ),
+        (
+            "faces",
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "array", "minItems": 3, "maxItems": 3,
+                    "items": { "type": "integer", "minimum": 0 },
+                },
+                "description": "Of a mesh: [i, j, k] vertex indices, counter-clockwise seen \
+                                from outside",
+            }),
+        ),
+    ]);
 
     let mut tools = vec![
         McpToolDef::read_only(
@@ -583,6 +697,84 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::write(
+            "cad_create_2d",
+            "Create a new 2D drawing from scratch as a .dxf or .dwg file, or with append: true \
+             add layers and entities to a drawing this tool made earlier in this session. A file \
+             that exists is never replaced, and any other drawing is edited with cad_edit. \
+             Entity fields by type: line (x1,y1,x2,y2), polyline (points [[x,y],...], closed?), \
+             rect (x,y,w,h), circle (cx,cy,r), arc (cx,cy,r,start_deg,end_deg counter-clockwise), \
+             text (x,y,text,height?,rotation?), dim (x1,y1,x2,y2,offset?,text?,height?), which is \
+             an aligned dimension. An entity without a layer is on A-GEOM; default sizes scale \
+             with unit.",
+            schema(
+                &["file", "entities"],
+                json!({
+                    "file": text("New .dxf or .dwg path inside the server root"),
+                    "unit": unit(),
+                    "append": {
+                        "type": "boolean",
+                        "description": "Add to the drawing this tool made at file, in the unit \
+                                        it has",
+                    },
+                    "layers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object", "required": ["name"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "color": {
+                                    "type": "integer", "minimum": 1, "maximum": 255,
+                                    "description": "AutoCAD ACI color (default 7): 1 red, \
+                                        2 yellow, 3 green, 4 cyan, 5 blue, 6 magenta, 7 white, \
+                                        8 gray, 30 orange",
+                                },
+                            },
+                        },
+                    },
+                    "entities": {
+                        "type": "array", "minItems": 1,
+                        "items": {
+                            "type": "object", "required": ["type"],
+                            "properties": draw_fields,
+                        },
+                    },
+                }),
+            ),
+        ),
+        McpToolDef::write(
+            "cad_create_3d",
+            "Create a new multi-part colored 3D model from scratch as a binary .stl file, or \
+             with append: true add parts after the ones a binary STL already has. A file that \
+             exists is never replaced. Give each part only the fields of its type: box (size \
+             [sx,sy,sz], center?), cylinder (radius,height,axis?,center?; or as a strut from \
+             [x,y,z] to [x,y,z] with radius, which ignores rotate_deg and center), tube \
+             (outer_radius,inner_radius,height,axis?,center?), cone (bottom_radius,top_radius?,\
+             height,axis?,center?), sphere (radius,center?), extrude (profile [[x,y],...] simple \
+             polygon, depth, z0?), revolve (profile [[r,z],...] around Z; repeat the first point \
+             at the end for a hollow ring, else open ends close on the axis), mesh (vertices, \
+             faces). A shape is turned by rotate_deg [rx,ry,rz] and then moved by center and \
+             translate. The answer measures each part: volume is null for one that is not \
+             closed.",
+            schema(
+                &["file", "parts"],
+                json!({
+                    "file": text("New .stl path inside the server root"),
+                    "unit": unit(),
+                    "append": {
+                        "type": "boolean",
+                        "description": "Add to the binary STL at file, in the unit it has",
+                    },
+                    "parts": {
+                        "type": "array", "minItems": 1,
+                        "items": {
+                            "type": "object", "required": ["type"],
+                            "properties": part_fields,
+                        },
+                    },
+                }),
+            ),
+        ),
     ];
     if live {
         tools.push(McpToolDef::read_only(
@@ -636,18 +828,21 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
 
 fn run_tool(
     scope: &PathScope,
+    created: &CreatedFiles,
     name: &str,
     args: &Value,
-) -> McpResult<(ToolCallResponse, AgentAction)> {
+) -> McpResult<(ToolCallResponse, AgentAction, Option<PathLock>)> {
     let call = Call {
         scope,
+        created,
         args: Args::new(args)?,
         seen: RefCell::default(),
+        lock: RefCell::default(),
     };
     let response = respond(&call, name)?;
     let mut action = call.seen.into_inner();
     action.tool = name.to_owned();
-    Ok((response, action))
+    Ok((response, action, call.lock.into_inner()))
 }
 
 fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
@@ -671,6 +866,8 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_export" => export(call)?,
         "cad_sanitize" => sanitize(call)?,
         "cad_edit" => edit(call)?,
+        "cad_create_2d" => create_2d(call)?,
+        "cad_create_3d" => create_3d(call)?,
         "cad_focus" => focus(call)?,
         _ => return Err(McpError::unknown_tool(name)),
     };
@@ -685,9 +882,12 @@ fn failed(e: anyhow::Error) -> McpError {
 
 struct Call<'a> {
     scope: &'a PathScope,
+    created: &'a CreatedFiles,
     args: Args<'a>,
     /// Noted by the tool once it has succeeded.
     seen: RefCell<AgentAction>,
+    /// On the file a create tool wrote, for the caller to keep.
+    lock: RefCell<Option<PathLock>>,
 }
 
 impl Call<'_> {
@@ -1394,6 +1594,40 @@ fn edit(call: &Call) -> McpResult<Value> {
         edited["dwg_diagnostics"] = json!(warned);
     }
     Ok(edited)
+}
+
+/// `cad_create_2d`: see [`cad_gen::create_2d`]. A tab of `cad serve` that shows the drawing
+/// reads it again.
+fn create_2d(call: &Call) -> McpResult<Value> {
+    let made = cad_gen::create_2d(call.scope, call.created, call.args.as_map())?;
+    call.saw(Some(&made.path), "Model", made.bbox, made.summary);
+    call.seen.borrow_mut().reload_file = true;
+    *call.lock.borrow_mut() = Some(made.lock);
+    Ok(made.output)
+}
+
+/// `cad_create_3d`: see [`cad_gen::create_3d`]. The viewer of `cad serve` fetches the model, and
+/// looks at a new one from the front corner; one that grew keeps the camera it has.
+fn create_3d(call: &Call) -> McpResult<Value> {
+    let made = cad_gen::create_3d(call.scope, call.created, call.args.as_map())?;
+    let iso = || Camera3d {
+        preset: Some("iso".to_owned()),
+        azimuth: None,
+        elevation: None,
+        distance_factor: None,
+        target: None,
+        edges: None,
+        part_id: None,
+    };
+    *call.seen.borrow_mut() = AgentAction {
+        camera_3d: (!made.update.appended).then(iso),
+        model_file: Some(made.update.rel_file.clone()),
+        summary: made.summary,
+        created_model: Some(made.update),
+        ..AgentAction::default()
+    };
+    *call.lock.borrow_mut() = Some(made.lock);
+    Ok(made.output)
 }
 
 // ── Viewer tool ─────────────────────────────────────────────────────────────

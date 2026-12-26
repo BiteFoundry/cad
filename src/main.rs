@@ -176,8 +176,10 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
-        /// Also offer cad_markup_add, cad_export, cad_sanitize, and cad_edit on HTTP /mcp.
-        /// cad_export replaces a file of the same extension inside --root; cad_edit writes a new .dxf or .dwg.
+        /// Also offer cad_markup_add, cad_export, cad_sanitize, cad_edit, cad_create_2d, and
+        /// cad_create_3d on HTTP /mcp. cad_export replaces a file of the same extension inside
+        /// --root; cad_edit writes a new .dxf or .dwg; cad_create_2d and cad_create_3d write a new
+        /// .dxf, .dwg, or .stl, and add to one only with append.
         #[arg(long)]
         mcp_allow_write: bool,
         /// Plot style the viewer starts with: monochrome, grayscale, or the path of a .ctb or .stb
@@ -294,7 +296,8 @@ enum Command {
         /// Root directory boundary for all file tools (defaults to current working directory).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Expose only the 11 read-only tools and refuse markup, export, and sanitize writes.
+        /// Expose only the 11 read-only tools and refuse the 6 that write: markup, export,
+        /// sanitize, edit, and the two create tools.
         #[arg(long)]
         read_only: bool,
     },

@@ -1,6 +1,8 @@
 pub mod attrs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod batch;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cad_gen;
 pub mod diff;
 pub mod edit;
 pub mod fonts;

@@ -6,7 +6,8 @@
 //! calls that lets the page follow an agent and hand it the 3D frames it asks for.
 //!
 //! Implemented by Wave 3B Worker 8 (`M3-Serve-Web`); the tabbed workspace is v0.3, the agent
-//! feed v0.9, and the viewer state and 3D capture v0.11.
+//! feed v0.9, the viewer state and 3D capture v0.11, and the reload of a drawing and the model
+//! of `/api/agent-model` that `cad_create_2d` and `cad_create_3d` wrote v0.19.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -42,6 +43,7 @@ use crate::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
+use crate::cad_gen::PartSlice;
 use crate::edit::{EditSession, EditSummary};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use crate::load::{load_drawing, load_drawing_bytes_with_resolver};
@@ -332,6 +334,7 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/agent-events", get(get_agent_events))
         .route("/api/agent-info", get(get_agent_info))
         .route("/api/agent-open", post(post_agent_open))
+        .route("/api/agent-model", get(get_agent_model))
         .route("/api/agent-state", post(post_agent_state))
         .route(
             "/api/agent-capture/{seq}",
@@ -367,6 +370,16 @@ struct WorkspaceState {
     plot_styles: HashMap<String, PlotStyleSpec>,
     /// What `--ctb` named.
     plot_style: Option<String>,
+    /// The parts of each model `cad_create_3d` wrote, by canonical path, as of the content
+    /// with that SHA-256 prefix: `/api/agent-model` sends them with the file while it is so.
+    model_meta: HashMap<PathBuf, ModelMeta>,
+}
+
+/// What an STL file cannot say of the model in it.
+struct ModelMeta {
+    sha256_prefix: String,
+    unit: String,
+    parts: Vec<PartSlice>,
 }
 
 struct TabEntry {
@@ -703,8 +716,24 @@ impl Workspace {
 }
 
 impl LiveViewerBridge for Workspace {
-    fn on_action(&self, action: AgentAction) {
-        self.agent_feed.push(self.event(action));
+    fn on_action(&self, mut action: AgentAction) {
+        let created = action.created_model.take();
+        let mut event = self.event(action);
+        if let Some(model) = created {
+            event.model_file = Some(model.rel_file);
+            event.model_update = Some(match model.appended {
+                true => ModelUpdateKind::Appended,
+                false => ModelUpdateKind::Created,
+            });
+            event.model_triangles = Some(model.total_triangles);
+            let meta = ModelMeta {
+                sha256_prefix: model.sha256_prefix,
+                unit: model.unit,
+                parts: model.parts,
+            };
+            self.write().model_meta.insert(model.path, meta);
+        }
+        self.agent_feed.push(event);
     }
 
     fn viewer_state(&self) -> Value {
@@ -748,6 +777,25 @@ impl WorkspaceState {
     fn shown(&self, path: &Path) -> Option<&Arc<TabEntry>> {
         self.tabs.iter().find(|tab| tab.canonical_path == path)
     }
+
+    /// Where the tab is that shows the file at the canonical `path` on its own and without an
+    /// edit: the one a reload of that file replaces. A tab with an edit keeps what the page drew.
+    fn reloadable(&self, path: &Path) -> Option<usize> {
+        let is_plain = |tab: &Arc<TabEntry>| {
+            tab.canonical_path == path && tab.old_path.is_none() && tab.core.edit.is_none()
+        };
+        self.tabs.iter().position(is_plain)
+    }
+
+    /// Show `fresh`, the drawing as its file holds it now, in the tab at `at` under its id.
+    fn reload(&mut self, at: usize, mut fresh: TabEntry) -> String {
+        let id = self.tabs[at].id.clone();
+        fresh.id.clone_from(&id);
+        fresh.core.info["tab_id"] = json!(id);
+        self.plot_styles.extend(fresh.plot_styles.iter().cloned());
+        self.tabs[at] = Arc::new(fresh);
+        id
+    }
 }
 
 // ── Agent feed ──────────────────────────────────────────────────────────────
@@ -776,6 +824,23 @@ struct AgentEvent {
     /// The page is to send the frame of `camera_3d` to `/api/agent-capture/<seq>`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     capture: bool,
+    // What v0.19 added is left out when unset too.
+    /// `cad_create_2d` wrote `file`: the page asks `/api/agent-open` to read it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reload_file: bool,
+    /// `cad_create_3d` wrote `model_file`: the page fetches it from `/api/agent-model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_update: Option<ModelUpdateKind>,
+    /// The triangles of `model_file` after this call, which a later one may have added to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_triangles: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ModelUpdateKind {
+    Created,
+    Appended,
 }
 
 impl AgentEvent {
@@ -794,6 +859,9 @@ impl AgentEvent {
             camera_3d: action.camera_3d,
             model_file: action.model_file,
             capture: action.capture,
+            reload_file: action.reload_file,
+            model_update: None,
+            model_triangles: None,
         }
     }
 }
@@ -1276,12 +1344,15 @@ async fn post_unit(
 struct FolderOpen {
     /// A name from `folder.files` of `/api/workspace`.
     file: String,
+    /// For `/api/agent-open`: read the file again, which `cad_create_2d` wrote.
+    #[serde(default)]
+    reload: bool,
 }
 
 /// Open a drawing of the open folder as a tab, or name the tab that already shows it.
 async fn post_folder_open(
     State(ws): State<Arc<Workspace>>,
-    Json(FolderOpen { file }): Json<FolderOpen>,
+    Json(FolderOpen { file, .. }): Json<FolderOpen>,
 ) -> Api<Json<Value>> {
     let (path, folder) = {
         let state = ws.read();
@@ -1377,9 +1448,13 @@ async fn post_agent_capture(
 
 /// Open the drawing `file` below `--root` as a tab, or name the tab that already shows it. The
 /// page asks this for a drawing an agent looked at; a tool call on `/mcp` opens nothing.
+///
+/// With `reload` the file is read again, for a drawing `cad_create_2d` wrote: the tab that
+/// shows it without an edit shows it anew under its id (`reloaded: true`), and when there is
+/// none the drawing opens as a new tab, beside any tab that holds an edit of it.
 async fn post_agent_open(
     State(ws): State<Arc<Workspace>>,
-    Json(FolderOpen { file }): Json<FolderOpen>,
+    Json(FolderOpen { file, reload }): Json<FolderOpen>,
 ) -> Api<Json<Value>> {
     let loader = ws.clone();
     // `Err` is the answer naming the tab that already shows the drawing.
@@ -1390,7 +1465,7 @@ async fn post_agent_open(
             let message = format!("{file} is not a .dwg or .dxf drawing");
             return Err(ApiError::bad_request(message));
         }
-        {
+        if !reload {
             let state = loader.read();
             if let Some(open) = state.shown(&path) {
                 let reply = json!({ "tab_id": open.id, "workspace": workspace_json(&state) });
@@ -1407,6 +1482,19 @@ async fn post_agent_open(
         Err(reply) => return Ok(Json(reply)),
     };
     let mut state = ws.write();
+    if reload {
+        // Looked for under the lock the tab is replaced under, after the file was read.
+        let (tab_id, reloaded) = match state.reloadable(&tab.canonical_path) {
+            Some(at) => (state.reload(at, tab), true),
+            None => {
+                let end = state.tabs.len();
+                (state.insert(end, tab), false)
+            }
+        };
+        let workspace = workspace_json(&state);
+        let reply = json!({ "tab_id": tab_id, "reloaded": reloaded, "workspace": workspace });
+        return Ok(Json(reply));
+    }
     // Two windows that follow the agent ask together: the second names the first one's tab.
     let tab_id = match state.shown(&tab.canonical_path) {
         Some(open) => open.id.clone(),
@@ -1418,6 +1506,57 @@ async fn post_agent_open(
     Ok(Json(
         json!({ "tab_id": tab_id, "workspace": workspace_json(&state) }),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelParam {
+    /// Below `--root`.
+    file: String,
+}
+
+/// The STL model `file` below `--root`, as `[u32 LE length of meta][meta][the file]` in one
+/// body. `meta` is the JSON `{ unit, parts: [[name, color, triangles], ...] }` of what
+/// `cad_create_3d` wrote there, and is empty once the file holds anything else.
+async fn get_agent_model(
+    State(ws): State<Arc<Workspace>>,
+    Query(ModelParam { file }): Query<ModelParam>,
+) -> Api<Response> {
+    let body = blocking(move || {
+        let path = ws.scope.resolve(Path::new(&file), true);
+        let path = path.map_err(|e| ApiError::forbidden(format!("{file}: {e}")))?;
+        let is_stl = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+        if !is_stl {
+            return Err(ApiError::bad_request(format!(
+                "{file} is not an .stl model"
+            )));
+        }
+        let stl = fs::read(&path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => ApiError::not_found(format!("no model {file}")),
+            _ => ApiError::internal(format!("cannot read {file}: {e}")),
+        })?;
+        let sha256 = hex_encode(Sha256::digest(&stl));
+        let meta = {
+            let state = ws.read();
+            let meta = state.model_meta.get(&path);
+            let meta = meta.filter(|meta| sha256.starts_with(&meta.sha256_prefix));
+            meta.map(|meta| {
+                let part = |part: &PartSlice| json!([part.name, part.color, part.triangles]);
+                let parts: Vec<Value> = meta.parts.iter().map(part).collect();
+                json!({ "unit": meta.unit, "parts": parts }).to_string()
+            })
+        };
+        let meta = meta.unwrap_or_default();
+        let length = u32::try_from(meta.len()).map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut body = Vec::with_capacity(4 + meta.len() + stl.len());
+        body.extend(length.to_le_bytes());
+        body.extend(meta.bytes());
+        body.extend(stl);
+        Ok(body)
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
 }
 
 async fn get_info(
@@ -1513,6 +1652,7 @@ async fn edit_tab(
 ) -> Api<Json<EditSummary>> {
     let original = ws.editable(&target)?;
     let (id, loader) = (original.id.clone(), ws.clone());
+    let expected = Arc::clone(&original);
     let (tab, summary) = blocking(move || {
         let mut edit = original.session().map_err(bad_request)?;
         let summary = step(&mut edit).map_err(bad_request)?;
@@ -1524,6 +1664,10 @@ async fn edit_tab(
     let Some(at) = state.tabs.iter().position(|tab| tab.id == id) else {
         return Err(ApiError::not_found(format!("no tab {id}")));
     };
+    // Or read again from its file, which this edit did not start on.
+    if !Arc::ptr_eq(&state.tabs[at], &expected) {
+        return Err(ApiError::conflict("tab changed during edit"));
+    }
     state.tabs[at] = Arc::new(tab);
     Ok(Json(summary))
 }
