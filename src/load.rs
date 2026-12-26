@@ -1597,8 +1597,14 @@ impl Translator<'_, '_> {
             is_mtext: false,
             text_style: None,
         };
-        // `^J` ends a row and `%%v` a cell; a cell left empty has no box.
-        let rows = t.text.split("^J").map(|row| {
+        // `^J` (which DXF readers unescape to `\n`, and DXF writers re-encode as `\P`) ends a row
+        // and `%%v` ends a cell; a cell left empty has no box.
+        let normalized = t
+            .text
+            .replace("\r\n", "\n")
+            .replace("^J", "\n")
+            .replace("\\P", "\n");
+        let rows = normalized.split('\n').map(|row| {
             let cells = row.split("%%v").map(decode_tolerance_cell);
             cells.filter(|cell| !cell.is_empty()).collect::<Vec<_>>()
         });

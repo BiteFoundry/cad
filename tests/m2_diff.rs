@@ -158,7 +158,7 @@ fn every_open_fixture_matches_itself() {
 fn dwg_and_dxf_of_the_same_drawing() {
     let old = load("fixtures/open/acadsharp-mit/sample_AC1032.dwg");
     let new = load("fixtures/open/acadsharp-mit/sample_AC1032_ascii.dxf");
-    assert_eq!(counts(&diff(&old, &new)), [253, 0, 0, 0, 0]);
+    assert_eq!(counts(&diff(&old, &new)), [299, 0, 0, 0, 0]);
 }
 
 // ── Matching ────────────────────────────────────────────────────────────────
