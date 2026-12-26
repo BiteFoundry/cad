@@ -179,14 +179,31 @@ export function computeMeshMetrics(rawParts) {
   return { origin, bbox: bboxOf(lo, hi), parts, stats };
 }
 
-/** Read a binary or ASCII STL. STL has no unit, so millimetres are assumed. */
-export function parseStl(bytes, fileName) {
+/** `#RRGGBB` as RGB in 0..1, and null for anything else. */
+const hexColor = (color) => (/^#[0-9a-f]{6}$/i.test(color ?? "") ? [1, 3, 5].map((k) => parseInt(color.slice(k, k + 2), 16) / 255) : null);
+
+/**
+ * Read a binary or ASCII STL. STL has no unit: millimetres are assumed unless the 80-byte header of a binary file
+ * says `; unit=mm|cm|m|in|ft`, as the files written by cad-gen.js and `cad_create_3d` do.
+ *
+ * The parts are, in this order: those of `meta` (`{ unit, parts: [[name, "#RRGGBB" | null, triangles], ...] }`, what
+ * `cad serve` knows of a model its agent made) when their triangles add up to the file's; else the runs of triangles
+ * of one VisCAM colour (bit 15 of the attribute word set, then 5 bits each of R, G and B), a word without that bit being
+ * no colour whatever its other bits; else one part without a colour. A Materialise header (`COLOR=`) packs its colours
+ * another way and is read as having none.
+ */
+export function parseStl(bytes, fileName, meta = null) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let positions;
   let normals;
+  let attrs = null;
+  let headerUnit = null;
   // By size first: the 80-byte header of a binary STL may begin with "solid" too.
   if (bytes.byteLength >= 84 && 84 + view.getUint32(80, true) * 50 === bytes.byteLength) {
     const triangles = view.getUint32(80, true);
+    const header = String.fromCharCode(...bytes.subarray(0, 80));
+    headerUnit = header.match(/;\s*unit=(mm|cm|m|in|ft)\b/i)?.[1].toLowerCase() ?? null;
+    if (!/\bCOLOR=/i.test(header)) attrs = new Uint16Array(triangles);
     positions = new Float64Array(triangles * 9);
     normals = new Float64Array(triangles * 9);
     for (let t = 0; t < triangles; t++) {
@@ -194,6 +211,8 @@ export function parseStl(bytes, fileName) {
         positions[t * 9 + k] = view.getFloat32(84 + t * 50 + 12 + k * 4, true);
         normals[t * 9 + k] = view.getFloat32(84 + t * 50 + (k % 3) * 4, true);
       }
+      const attr = view.getUint16(84 + t * 50 + 48, true);
+      if (attrs && attr & 0x8000) attrs[t] = attr;
     }
   } else {
     positions = [];
@@ -210,6 +229,30 @@ export function parseStl(bytes, fileName) {
   if (!positions.length || positions.length % 9 || !positions.every(Number.isFinite)) {
     throw new Error(fileName + " is not an STL file with triangles");
   }
-  const part = { name: fileName.replace(/\.stl$/i, ""), color: null, positions, normals, indices: Uint32Array.from({ length: positions.length / 3 }, (_, i) => i) };
-  return { format: "stl", unit: "mm", unitAssumed: true, ...computeMeshMetrics([part]) };
+  const triangles = positions.length / 9;
+
+  // Each part as { name, color, triangles }, in the order of the file.
+  let slices = [{ name: fileName.replace(/\.stl$/i, ""), color: null, triangles }];
+  const named = (meta?.parts ?? []).map((part) => (Array.isArray(part) ? part : [part.name, part.color, part.triangles]));
+  if (named.length && named.every(([, , count]) => Number.isInteger(count) && count > 0) && named.reduce((sum, [, , count]) => sum + count, 0) === triangles) {
+    slices = named.map(([name, color, count], i) => ({ name: name || "Part " + (i + 1), color: hexColor(color), triangles: count }));
+  } else if (attrs?.some((attr) => attr !== 0)) {
+    slices = [];
+    for (let t = 0; t < triangles; t++) {
+      const attr = attrs[t];
+      if (t > 0 && attr === attrs[t - 1]) {
+        slices.at(-1).triangles++;
+        continue;
+      }
+      const color = attr ? [((attr >> 10) & 31) / 31, ((attr >> 5) & 31) / 31, (attr & 31) / 31] : null;
+      slices.push({ name: "Part " + (slices.length + 1), color, triangles: 1 });
+    }
+  }
+  let from = 0;
+  const parts = slices.map(({ name, color, triangles: count }) => {
+    const [start, end] = [from * 9, (from += count) * 9];
+    return { name, color, positions: positions.slice(start, end), normals: normals.slice(start, end), indices: Uint32Array.from({ length: count * 3 }, (_, i) => i) };
+  });
+  const unit = meta?.unit ?? headerUnit;
+  return { format: "stl", unit: unit ?? "mm", unitAssumed: !unit, ...computeMeshMetrics(parts) };
 }

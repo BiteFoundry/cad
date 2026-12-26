@@ -383,20 +383,29 @@ export function buildMesh3d(spec) {
   return { file, unit, rawParts };
 }
 
-/** The triangles of all the parts as one binary STL, each with its unit face normal. */
-export function encodeBinaryStl(rawParts) {
+/**
+ * The triangles of all the parts as one binary STL, each with its unit face normal. Its header names `unit`, and the
+ * triangles of a part with a colour carry it in their attribute word as VisCAM does, in 15 bits: see parseStl.
+ */
+export function encodeBinaryStl(rawParts, unit = "mm") {
   const triangles = rawParts.reduce((sum, part) => sum + part.indices.length / 3, 0);
   const bytes = new Uint8Array(84 + triangles * 50);
   const view = new DataView(bytes.buffer);
-  for (let i = 0; i < 10; i++) bytes[i] = "Binary STL".charCodeAt(i);
+  // Never begins with "COLOR=", which would say that the colours are packed as Materialise packs them.
+  const header = "BiteFoundry CAD Binary STL; unit=" + unit;
+  for (let i = 0; i < Math.min(header.length, 80); i++) bytes[i] = header.charCodeAt(i);
   view.setUint32(80, triangles, true);
   let at = 84;
-  for (const { positions, indices } of rawParts) {
+  for (const { positions, indices, color } of rawParts) {
+    // VisCAM: bit 15 says that a colour follows, as 5 bits each of R, G and B.
+    const [r, g, b] = (color ?? [0, 0, 0]).map((v) => Math.round(v * 255) >> 3);
+    const attr = color ? 0x8000 | (r << 10) | (g << 5) | b : 0;
     for (let t = 0; t < indices.length; t += 3) {
       const [a, b, c] = [0, 1, 2].map((e) => [0, 1, 2].map((k) => positions[indices[t + e] * 3 + k]));
       const normal = cross(b.map((v, k) => v - a[k]), c.map((v, k) => v - a[k]));
       const length = Math.hypot(...normal) || 1;
       [...normal.map((v) => v / length), ...a, ...b, ...c].forEach((v, k) => view.setFloat32(at + k * 4, v, true));
+      view.setUint16(at + 48, attr, true);
       at += 50;
     }
   }

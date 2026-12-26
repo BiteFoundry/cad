@@ -687,12 +687,15 @@ test("encodeBinaryStl writes a standard binary STL that parseStl reads back", ()
   const bytes = encodeBinaryStl(rawParts);
   assert.ok(bytes instanceof Uint8Array);
   assert.equal(bytes.length, 84 + live.stats.triangles * 50);
-  assert.equal(new TextDecoder().decode(bytes.slice(0, 10)), "Binary STL");
-  assert.ok(bytes.slice(10, 80).every((byte) => byte === 0));
+  const header = "BiteFoundry CAD Binary STL; unit=mm";
+  assert.equal(new TextDecoder().decode(bytes.slice(0, header.length)), header);
+  assert.ok(bytes.slice(header.length, 80).every((byte) => byte === 0));
+  assert.equal(new TextDecoder().decode(encodeBinaryStl(rawParts, "in").slice(0, 80)).replace(/\0+$/, ""), "BiteFoundry CAD Binary STL; unit=in");
   const view = new DataView(bytes.buffer);
   assert.equal(view.getUint32(80, true), live.stats.triangles);
 
-  // Each record: the unit normal of its triangle, facing the way the triangle is wound, then a zero attribute count.
+  // Each record: the unit normal of its triangle, facing the way the triangle is wound, then the colour of its part
+  // as VisCAM packs it (#475569 is 8, 10 and 13 in 5 bits each), or zero for a part without one.
   let at = 0;
   for (const raw of rawParts) {
     for (let t = 0; t < raw.indices.length; t += 3, at++) {
@@ -704,12 +707,18 @@ test("encodeBinaryStl writes a standard binary STL that parseStl reads back", ()
       const w = c.map((v, k) => v - a[k]);
       const normal = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
       close(record.slice(0, 3), normal.map((v) => v / Math.hypot(...normal)), 1e-6);
-      assert.equal(view.getUint16(84 + at * 50 + 48, true), 0);
+      assert.equal(view.getUint16(84 + at * 50 + 48, true), raw === rawParts[0] ? 0xa14d : 0);
     }
   }
   assert.equal(at, live.stats.triangles);
 
+  // The Deck comes back as a part of its own, in the colour that 15 bits keep of it, and the rest as one part without one.
   const read = parseStl(bytes, "bridge.stl");
+  assert.deepEqual([read.unit, read.unitAssumed], ["mm", false]);
+  assert.deepEqual(read.parts.map((p) => [p.name, p.color, p.triangles]), [
+    ["Part 1", [8 / 31, 10 / 31, 13 / 31], live.parts[0].triangles],
+    ["Part 2", null, live.stats.triangles - live.parts[0].triangles],
+  ]);
   assert.equal(read.stats.triangles, live.stats.triangles);
   assert.equal(read.stats.isWatertight, true);
   assert.ok(relative(read.stats.volume, live.stats.volume) <= 1e-3);

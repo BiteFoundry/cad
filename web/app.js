@@ -1545,8 +1545,32 @@ function cadMove(tab, at) {
 }
 
 /**
+ * Read again what the page keeps of the drawing of `tab`, which the server has changed: its info, its layers as they
+ * now are, and no image of an entity that may be gone. The defects of the tab, saved or not, are not touched.
+ */
+async function rereadTab(tab) {
+  const before = tab.info.layers;
+  tab.info = await apiJson(`/api/info?${tabQuery(tab)}`);
+  // A layer the change deleted leaves the page. The others take what the drawing now says of them, and one that the user turned on or off here stays as they left it.
+  tab.layers = tab.layers.filter((l) => !before.some((b) => b.name === l.name) || tab.info.layers.some((n) => n.name === l.name));
+  for (const layer of tab.info.layers) {
+    const old = tab.layers.find((l) => l.name === layer.name);
+    if (old) Object.assign(old, layer, { on: old.on === old.visible ? layer.visible : old.on });
+    else tab.layers.push({ ...layer, on: layer.visible });
+  }
+  tab.underlays.clear();
+  if (cur() === tab) {
+    renderActiveTab();
+    requestPaint();
+    refresh(tab);
+  } else {
+    renderTabs();
+  }
+}
+
+/**
  * Send one edit, undo or redo of `tab` after those sent before it, as folders are sent. What the page keeps of the
- * drawing is then read again: its info, its layers as they now are, and no image of an entity that may be gone.
+ * drawing is then read again: see rereadTab.
  */
 function editTab(tab, step, ops) {
   const send = async () => {
@@ -1559,23 +1583,7 @@ function editTab(tab, step, ops) {
       tab.sel.delete(handle);
       tab.selProps.delete(handle);
     }
-    const before = tab.info.layers;
-    tab.info = await apiJson(`/api/info?${tabQuery(tab)}`);
-    // A layer the edit deleted leaves the page. The others take what the drawing now says of them, and one that the user turned on or off here stays as they left it.
-    tab.layers = tab.layers.filter((l) => !before.some((b) => b.name === l.name) || tab.info.layers.some((n) => n.name === l.name));
-    for (const layer of tab.info.layers) {
-      const old = tab.layers.find((l) => l.name === layer.name);
-      if (old) Object.assign(old, layer, { on: old.on === old.visible ? layer.visible : old.on });
-      else tab.layers.push({ ...layer, on: layer.visible });
-    }
-    tab.underlays.clear();
-    if (cur() === tab) {
-      renderActiveTab();
-      requestPaint();
-      refresh(tab);
-    } else {
-      renderTabs();
-    }
+    await rereadTab(tab);
     return summary;
   };
   return (tab.editQueue = tab.editQueue.then(send, send));
@@ -4072,7 +4080,7 @@ function renderAgentBtn() {
 
 const AGENT_GLIDE_MS = 280;
 const AGENT_QUEUE_MAX = 8;
-const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize", "cad_edit"]);
+const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize", "cad_edit", "cad_create_2d", "cad_create_3d"]);
 const isMutationEvent = (event) => Boolean(event?.mutated || event?.reload_markup || AGENT_MUTATE_TOOLS.has(event?.tool));
 /** What a step of the agent means, as its colour: a look, a change, findings, or a clean audit. A step that names none is a look or a change. */
 const AGENT_TONES = ["inspect", "edit", "warn", "pass"];
@@ -4141,10 +4149,17 @@ function setTabAgentFocus(tab, box, layout, event, pipQuad = null) {
   if (cur() === tab) paintOverlay();
 }
 
-/** The 3D tab an agent event speaks of: the one of the file it names, and without a name the one in front, else the last opened. */
+/**
+ * The 3D tab an agent event speaks of: the one of the file it names, and without a name the one in front, else the last opened.
+ * A model an agent made is known by its whole path under the root alone. One the user opened has only its file name.
+ */
 function agentTab3d(event) {
   const models = [...tabs3d.values()];
-  return (event.model_file ? models.find((model) => model.file === event.model_file) : cur3d() ?? models.at(-1)) ?? null;
+  const name = event.model_file;
+  if (!name) return cur3d() ?? models.at(-1) ?? null;
+  const made = models.find((model) => model.modelKey === name);
+  if (made || name.includes("/")) return made ?? null;
+  return models.find((model) => !model.generated && model.modelKey == null && model.file === name) ?? null;
 }
 
 /** Draw the frame a 3D agent event asks for on `captureCanvas`. False when this window has no model for it. */
@@ -4425,7 +4440,7 @@ function viewerState() {
     const tab = tabsMap.get(id);
     if (model) {
       const parts = model.parts.map((part) => ({ id: part.id, name: part.name, visible: part.visible !== false, bbox: part.bbox }));
-      return { id, file, kind, format: model.format, unit: model.unit, bbox: model.bbox, parts };
+      return { id, file: model.modelKey ?? model.file, kind, format: model.format, unit: model.unit, bbox: model.bbox, parts };
     }
     return tab ? { id, file, kind, unit: tab.info.unit, layout: tab.layout, bbox: spaceBbox(tab) ?? undefined } : { id, file, kind };
   });
@@ -4433,25 +4448,101 @@ function viewerState() {
 }
 
 let agentStateTimer;
-/** Tell the server what is open here, once the tabs have settled. The page without a server has no one to tell. */
-function pushAgentState() {
-  if (transport.mode !== "http") return;
+/**
+ * Tell the server what is open here, once the tabs have settled, or at once when `immediate`: the promise is then of
+ * the server having been told. The page without a server has no one to tell.
+ */
+function pushAgentState({ immediate = false } = {}) {
+  if (transport.mode !== "http") return Promise.resolve();
   clearTimeout(agentStateTimer);
-  agentStateTimer = setTimeout(() => {
-    // A server that is gone is told of by watchAgent.
-    api("/api/agent-state", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(viewerState()) }).catch(() => {});
-  }, 150);
+  // A server that is gone is told of by watchAgent.
+  const send = () => api("/api/agent-state", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(viewerState()) }).then(() => {}, () => {});
+  if (immediate) return send();
+  agentStateTimer = setTimeout(send, 150);
+  return Promise.resolve();
 }
 
-/** Take in what the agent just did: the frames it waits for, the log and the status bar always, its defects, and the place of its last step when it is watched. */
-async function heardAgent(events) {
-  // A frame is drawn and sent now, whatever this page shows and however the agent is watched. A window without the model leaves it to one that has it.
-  for (const event of events) {
-    if (!event.capture || !snapAgent(event)) continue;
-    // Another window may have answered first, or the agent has stopped waiting.
-    const send = (png) => api(`/api/agent-capture/${event.seq}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: png }).catch(() => {});
-    captureCanvas.toBlob(send, "image/png");
+/**
+ * cad_create_2d wrote the drawing of `event`: the server reads it again, and the page shows what it now holds. A tab
+ * with edits of the user's is left as it is, the drawing on disk opening beside it, and `event` is made to speak of
+ * the tab that holds what is on disk.
+ */
+async function reloadAgentDrawing(event) {
+  const opened = await apiJson("/api/agent-open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file: event.file, reload: true }),
+  });
+  event.tab_id = opened.tab_id;
+  applyWorkspace(opened.workspace);
+  const tab = tabsMap.get(opened.tab_id);
+  if (!opened.reloaded || !tab) {
+    await openTab(opened.tab_id);
+    return;
   }
+  // After the edits under way, as one of them: what was selected was read from the drawing that is gone.
+  const reread = () => {
+    tab.sel.clear();
+    tab.selProps.clear();
+    tab.picked = null;
+    return rereadTab(tab);
+  };
+  await (tab.editQueue = tab.editQueue.then(reread, reread));
+}
+
+/**
+ * cad_create_3d wrote the model of `event`: it is fetched as `[u32 length of meta][meta JSON][STL]` and shown in a tab
+ * of its own, which takes the place of the one this model had. A model that grew since the event is cut back to the
+ * triangles the event counts, so that each stage is seen as it was made.
+ */
+async function syncAgentModel(event) {
+  const key = event.model_file;
+  const body = new Uint8Array(await (await api(`/api/agent-model?file=${encodeURIComponent(key)}`)).arrayBuffer());
+  const metaLen = new DataView(body.buffer).getUint32(0, true);
+  const meta = metaLen ? JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + metaLen))) : null;
+  let stl = body.subarray(4 + metaLen);
+  const wanted = event.model_triangles;
+  // Only with the parts the server knows of: a file that someone else put there is shown whole.
+  if (meta && wanted > 0 && stl.length >= 84 && wanted < new DataView(stl.buffer, stl.byteOffset).getUint32(80, true)) {
+    stl = stl.slice(0, 84 + wanted * 50);
+    new DataView(stl.buffer).setUint32(80, wanted, true);
+    let sum = 0;
+    meta.parts = (meta.parts ?? []).filter((part) => (sum += Array.isArray(part) ? part[2] : part.triangles) <= wanted);
+  }
+  const title = key.split("/").at(-1);
+  const model = parseStl(stl, title, meta);
+  const old = [...tabs3d.values()].find((tab) => tab.modelKey === key);
+  // A tab of its own, never the id of the one replaced: what the viewer holds of that one is another model.
+  const id = `m${++modelSeq}`;
+  const entry = { id, kind: "3d", file: title, modelKey: key, ...model, tool: "orbit", edges: true, measurePts: [], selectedPartId: null };
+  const grew = event.model_update === "appended" && old;
+  if (grew && old.cam3d) {
+    // The model that grew is seen from where the last one was, from as far as fits it now.
+    const { clientWidth, clientHeight } = $("stage3d");
+    const { azimuth, elevation } = old.cam3d;
+    const { distance } = resolveCamera3d(entry, { azimuth, elevation }, clientWidth / clientHeight || 1);
+    entry.cam3d = { target: [0, 0, 0], distance, azimuth, elevation };
+  }
+  tabs3d.set(id, entry);
+  // A new model comes to the front, and one that grew stays where its tab was: in front or behind.
+  if (!old || old.id === activeTabId) await openTab(id);
+  if (old) {
+    viewer3d.disposeTab(old.id);
+    tabs3d.delete(old.id);
+  }
+  renderTabs();
+  renderScopes();
+  // The parts this call added come in one by one, and are not waited for: the agent may ask for a frame meanwhile.
+  const added = grew ? entry.parts.length - old.parts.length : 0;
+  if (added > 0 && choreoLive() && cur3d() === entry) viewer3d.startReveal(old.parts.length, Math.min(2400, Math.max(650, added * 95)));
+  await pushAgentState({ immediate: true });
+}
+
+/**
+ * Take in what the agent just did: the log and the status bar always, then each step in the order it was made, its
+ * drawing or model read again and its frame sent, then its defects, and the place of its last step when it is watched.
+ */
+async function heardAgent(events) {
   agentLog = [...agentLog, ...events].slice(-AGENT_LOG_MAX);
   renderAgentLog();
   agentTool = events.at(-1).tool;
@@ -4461,6 +4552,20 @@ async function heardAgent(events) {
     agentTool = null;
     renderAgentBtn();
   }, AGENT_PULSE_MS);
+  for (const event of events) {
+    // What goes wrong with one step is told, and the next is still taken in.
+    try {
+      if (event.reload_file && event.file) await reloadAgentDrawing(event);
+      if (event.model_update && event.model_file) await syncAgentModel(event);
+    } catch (e) {
+      toast(e.message);
+    }
+    // A frame is drawn and sent in its turn, after the model made before it, whatever this page shows and however the agent is watched. A window without the model leaves it to one that has it.
+    if (!event.capture || !snapAgent(event)) continue;
+    // Another window may have answered first, or the agent has stopped waiting.
+    const send = (png) => api(`/api/agent-capture/${event.seq}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: png }).catch(() => {});
+    captureCanvas.toBlob(send, "image/png");
+  }
   for (const id of new Set(events.filter((event) => event.reload_markup).map((event) => event.tab_id))) {
     const tab = tabsMap.get(id);
     if (!tab) continue;
@@ -4509,6 +4614,9 @@ async function watchAgent() {
     let { seq, events } = await apiJson("/api/agent-events");
     agentLog = events.slice(-AGENT_LOG_MAX);
     renderAgentLog();
+    // The model the agent last made is shown to a page that opened after it was. One that is gone since is no news.
+    const made = events.findLast((event) => event.model_update && event.model_file);
+    if (made && ![...tabs3d.values()].some((model) => model.modelKey === made.model_file)) await syncAgentModel(made).catch(() => {});
     for (;;) {
       ({ seq, events } = await apiJson(`/api/agent-events?since=${seq}`));
       // What goes wrong with one event is told, and the next is still heard.
@@ -4773,7 +4881,7 @@ async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, not
     event = { tool: "cad_focus", model_file: file, camera_3d, summary: note };
     const model = agentTab3d(event);
     if (!model) throw new Error(file ? `no open 3D model named ${file}` : "no 3D model is open");
-    event.model_file = model.file;
+    event.model_file = model.modelKey ?? model.file;
     if (capture && snapAgent(event)) png = captureCanvas.toDataURL("image/png").split(",")[1];
   } else {
     const box = normalizeByokBbox(bbox);
@@ -4892,11 +5000,11 @@ async function create3dByok(args) {
   }
   const { unit, rawParts } = built;
   const model = computeMeshMetrics(rawParts);
-  const blob = new Blob([cadGen.encodeBinaryStl(rawParts)], { type: "model/stl" });
+  const blob = new Blob([cadGen.encodeBinaryStl(rawParts, unit)], { type: "model/stl" });
   // A tab of its own, never the id of the one replaced: what the viewer holds of that one is another model.
   const id = `m${++modelSeq}`;
   const entry = {
-    id, kind: "3d", file: target, format: "stl", unit, ...model, tool: "orbit", edges: true, measurePts: [], selectedPartId: null,
+    id, kind: "3d", file: target, modelKey: target, format: "stl", unit, ...model, tool: "orbit", edges: true, measurePts: [], selectedPartId: null,
     generated: true, generatedBlob: blob, generatedSpec: spec,
   };
   if (args.append && old.cam3d) {
