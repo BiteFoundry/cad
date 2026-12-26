@@ -7,7 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use bitefoundry_runtime::{
-    PathScope, check_unlinked, hex_encode, write_atomic_config, write_atomic_no_follow,
+    PathScope, check_unlinked, hex_encode, strip_verbatim_prefix, write_atomic_config,
+    write_atomic_no_follow,
 };
 use serde::Serialize;
 #[cfg(not(target_arch = "wasm32"))]
@@ -246,11 +247,17 @@ pub fn save_with_backup(
         .map_err(Io)?;
     let new_sha256: [u8; 32] = Sha256::digest(new_bytes).into();
     Ok(SaveResult {
-        path: expected_canonical.display().to_string(),
-        backup_path: Some(backup.display().to_string()),
+        path: clean_display(expected_canonical),
+        backup_path: Some(clean_display(&backup)),
         bytes: new_bytes.len(),
         sha256_prefix: hex_encode(&new_sha256[..8]),
         new_sha256,
         dwg_diagnostics,
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clean_display(path: &Path) -> String {
+    let text = path.display().to_string();
+    strip_verbatim_prefix(&text).into_owned()
 }

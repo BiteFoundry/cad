@@ -385,8 +385,13 @@ fn repeated_save_backs_up_the_previous_bytes_and_reports_the_new_hash() {
         format!("{:x}", Sha256::digest(b"updated"))[..16]
     );
     assert_eq!(saved.bytes, 7);
-    assert_eq!(saved.path, path.display().to_string());
-    assert_eq!(saved.backup_path, Some(bak.display().to_string()));
+    let expected_path =
+        bitefoundry_runtime::strip_verbatim_prefix(&path.display().to_string()).into_owned();
+    let expected_bak =
+        bitefoundry_runtime::strip_verbatim_prefix(&bak.display().to_string()).into_owned();
+    assert_eq!(saved.path, expected_path);
+    assert_eq!(saved.backup_path, Some(expected_bak));
+    assert!(!saved.path.starts_with(r"\\?\"));
     let json = serde_json::to_value(&saved).unwrap();
     assert_eq!(json["dwg_diagnostics"], 2);
     assert!(json.get("new_sha256").is_none());
