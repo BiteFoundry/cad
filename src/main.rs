@@ -176,8 +176,8 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
-        /// Also offer cad_markup_add, cad_export, and cad_sanitize on HTTP /mcp. cad_export
-        /// replaces a file of the same extension inside --root.
+        /// Also offer cad_markup_add, cad_export, cad_sanitize, and cad_edit on HTTP /mcp.
+        /// cad_export replaces a file of the same extension inside --root; cad_edit writes a new .dxf.
         #[arg(long)]
         mcp_allow_write: bool,
         /// Plot style the viewer starts with: monochrome, grayscale, or the path of a .ctb table.
