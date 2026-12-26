@@ -10,6 +10,7 @@ export const BYOK_PROVIDERS = {
 };
 
 const fileOnly = () => ({ type: "object", properties: { file: { type: "string" } } });
+const point = () => ({ type: "array", items: { type: "number" }, description: "[x, y]" });
 
 /** The tools the model may call, as `{ name, description, parameters }` with a JSON Schema. */
 export const BYOK_TOOLS = [
@@ -224,7 +225,7 @@ export const BYOK_TOOLS = [
   },
   {
     name: "cad_edit",
-    description: "Draw into and modify the Model Space of an open drawing. operations run in order as one batch that applies entirely or not at all, and the user can undo it. Fields by op: add_line (x1,y1,x2,y2), add_polyline (points [[x,y],...], closed?), add_rect (x,y,w,h), add_circle (cx,cy,r), add_arc (cx,cy,r,start_deg,end_deg CCW), add_text (x,y,height,text,rotation_deg?), each with layer? (default 0, created when new); move and copy (handles,dx,dy), rotate (handles,cx,cy,angle_deg CCW), scale (handles,cx,cy,factor), mirror (handles,x1,y1,x2,y2,keep_source?), erase (handles), set_layer (handles,layer), edit_text (handle,text,height?), move_grip (handle,grip_index,x,y). handles are edit_handle values from cad_query. Send only the fields of each op.",
+    description: "Draw into and modify the Model Space of an open drawing. operations run in order as one batch that applies entirely or not at all, and the user can undo it. Fields by op: add_line (x1,y1,x2,y2), add_polyline (points [[x,y],...], closed?), add_rect (x,y,w,h), add_circle (cx,cy,r), add_arc (cx,cy,r,start_deg,end_deg CCW), add_text (x,y,height,text,rotation_deg?), each with layer? (default 0, created when new); move and copy (handles,dx,dy), rotate (handles,cx,cy,angle_deg CCW), scale (handles,cx,cy,factor), mirror (handles,x1,y1,x2,y2,keep_source?), erase (handles), set_layer (handles,layer), edit_text (handle,text,height?), move_grip (handle,grip_index,x,y); offset (handle,distance,side_point), trim (target,cutting_edges,pick_point) and extend (target,boundary_edges,pick_point) where an empty list of edges means every visible entity, fillet (first,second,radius,pick1,pick2; radius 0 for a sharp corner), chamfer (first,second,dist1,dist2,pick1,pick2), stretch (handles,crossing_box,dx,dy), join (handles,tol), break (handle,p1,p2), explode (handles), array_rect (handles,cols,rows,col_spacing,row_spacing), array_polar (handles,cx,cy,count,total_angle_deg,rotate_items); add_dim_linear (p1,p2,line_pos,angle_deg: 0 horizontal, 90 vertical), add_dim_aligned (p1,p2,line_pos), add_dim_radius (center,chord_point), add_dim_diameter (p1,p2), each with layer?, text_override? and text_height?; add_hatch (boundary [[x,y],...], solid, and when not solid pattern ANSI31, ANSI32, ANSI37, CROSS, NET or DOTS with scale? and angle_deg?, color?, layer?); set_properties (handles and any of layer,color,lineweight,linetype), upsert_layer (name and any of color,lineweight,linetype,on,frozen), delete_layer (name). A point is [x, y]. color is by_layer, by_block, aci:<1..255> or #RRGGBB; lineweight is by_layer, by_block, default or a standard width in mm such as 0.25. handles are edit_handle values from cad_query. Send only the fields of each op.",
     parameters: {
       type: "object",
       required: ["operations"],
@@ -242,6 +243,9 @@ export const BYOK_TOOLS = [
                 enum: [
                   "add_line", "add_polyline", "add_rect", "add_circle", "add_arc", "add_text",
                   "move", "copy", "rotate", "scale", "mirror", "erase", "set_layer", "edit_text", "move_grip",
+                  "offset", "trim", "extend", "fillet", "chamfer", "stretch", "join", "break", "explode", "array_rect", "array_polar",
+                  "add_dim_linear", "add_dim_aligned", "add_dim_radius", "add_dim_diameter", "add_hatch",
+                  "set_properties", "upsert_layer", "delete_layer",
                 ],
               },
               layer: { type: "string" },
@@ -261,6 +265,23 @@ export const BYOK_TOOLS = [
               factor: { type: "number" },
               keep_source: { type: "boolean" },
               grip_index: { type: "integer", minimum: 0 },
+              distance: { type: "number" }, side_point: point(),
+              target: { type: "string" }, pick_point: point(),
+              cutting_edges: { type: "array", items: { type: "string" } }, boundary_edges: { type: "array", items: { type: "string" } },
+              first: { type: "string" }, second: { type: "string" }, pick1: point(), pick2: point(),
+              radius: { type: "number" }, dist1: { type: "number" }, dist2: { type: "number" },
+              crossing_box: { type: "array", items: { type: "number" }, description: "[min_x, min_y, max_x, max_y]" },
+              tol: { type: "number" },
+              p1: point(), p2: point(),
+              cols: { type: "integer", minimum: 1 }, rows: { type: "integer", minimum: 1 },
+              col_spacing: { type: "number" }, row_spacing: { type: "number" },
+              count: { type: "integer", minimum: 1 }, total_angle_deg: { type: "number" }, rotate_items: { type: "boolean" },
+              line_pos: point(), center: point(), chord_point: point(),
+              text_override: { type: "string" }, text_height: { type: "number" },
+              boundary: { type: "array", items: { type: "array", items: { type: "number" } }, description: "For add_hatch: [[x, y], ...]" },
+              solid: { type: "boolean" }, pattern: { type: "string" }, scale: { type: "number" },
+              color: { type: "string" }, lineweight: { type: "string" }, linetype: { type: "string" },
+              name: { type: "string" }, on: { type: "boolean" }, frozen: { type: "boolean" },
             },
           },
         },

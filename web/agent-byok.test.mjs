@@ -85,11 +85,23 @@ const openaiCalls = (...calls) => ({
     ],
   },
 });
-/** The `op` tags of cad_edit: the 15 EditOp variants of src/edit.rs in snake_case, 6 that draw and 9 that modify. */
+/** The `op` tags of cad_edit: the 34 EditOp variants of src/edit.rs in snake_case, the 15 of v0.16 and the 19 of v0.17. */
 const EDIT_OPS = [
   "add_line", "add_polyline", "add_rect", "add_circle", "add_arc", "add_text",
   "move", "copy", "rotate", "scale", "mirror", "erase", "set_layer", "edit_text", "move_grip",
+  "offset", "trim", "extend", "fillet", "chamfer", "stretch", "join", "break", "explode", "array_rect", "array_polar",
+  "add_dim_linear", "add_dim_aligned", "add_dim_radius", "add_dim_diameter", "add_hatch",
+  "set_properties", "upsert_layer", "delete_layer",
 ];
+/** The fields the 19 ops of v0.17 add to the flat schema, by their type: a point is [x, y]. */
+const EDIT_FIELDS_V17 = {
+  number: ["distance", "radius", "dist1", "dist2", "tol", "col_spacing", "row_spacing", "total_angle_deg", "text_height", "scale"],
+  string: ["target", "first", "second", "text_override", "pattern", "color", "lineweight", "linetype", "name"],
+  boolean: ["rotate_items", "solid", "on", "frozen"],
+  count: ["cols", "rows", "count"],
+  point: ["side_point", "pick_point", "pick1", "pick2", "p1", "p2", "line_pos", "center", "chord_point"],
+  handles: ["cutting_edges", "boundary_edges"],
+};
 const openaiText = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
 const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
 const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
@@ -299,6 +311,14 @@ test("the providers and the thirteen tool schemas are the frozen contract", () =
                   ...Object.fromEntries(["dx", "dy", "angle_deg", "factor"].map((key) => [key, number])),
                   keep_source: { type: "boolean" },
                   grip_index: { type: "integer", minimum: 0 },
+                  ...Object.fromEntries(EDIT_FIELDS_V17.number.map((key) => [key, number])),
+                  ...Object.fromEntries(EDIT_FIELDS_V17.string.map((key) => [key, file])),
+                  ...Object.fromEntries(EDIT_FIELDS_V17.boolean.map((key) => [key, { type: "boolean" }])),
+                  ...Object.fromEntries(EDIT_FIELDS_V17.count.map((key) => [key, { type: "integer", minimum: 1 }])),
+                  ...Object.fromEntries(EDIT_FIELDS_V17.point.map((key) => [key, { type: "array", items: number, description: "[x, y]" }])),
+                  ...Object.fromEntries(EDIT_FIELDS_V17.handles.map((key) => [key, { type: "array", items: file }])),
+                  crossing_box: { type: "array", items: number, description: "[min_x, min_y, max_x, max_y]" },
+                  boundary: { type: "array", items: { type: "array", items: number }, description: "For add_hatch: [[x, y], ...]" },
                 },
               },
             },
@@ -540,17 +560,18 @@ test("Gemini: every schema node of the thirteen declarations holds only the keyw
   assert.throws(() => walk({ type: "array", items: { type: "number", exclusiveMinimum: 0 } }, "probe"), /probe\.items\.exclusiveMinimum/);
 });
 
-test("cad_edit is one flat schema over the fields of the 15 EditOps, with no union and no size on an optional array", () => {
+test("cad_edit is one flat schema over the fields of the 34 EditOps, with no union and no size on an optional array", () => {
   const { parameters } = BYOK_TOOLS.find(({ name }) => name === "cad_edit");
   const op = parameters.properties.operations.items;
   assert.deepEqual(op.properties.op.enum, EDIT_OPS);
-  assert.equal(EDIT_OPS.length, 15);
+  assert.equal(EDIT_OPS.length, 34);
   // Every field of every EditOp of src/edit.rs, and nothing else: serde reads the batch as it is sent.
   assert.deepEqual(
     Object.keys(op.properties).sort(),
     [
       "op", "layer", "x1", "y1", "x2", "y2", "points", "closed", "x", "y", "w", "h", "cx", "cy", "r", "start_deg", "end_deg",
       "height", "rotation_deg", "text", "handles", "dx", "dy", "angle_deg", "factor", "keep_source", "handle", "grip_index",
+      ...Object.values(EDIT_FIELDS_V17).flat(), "crossing_box", "boundary",
     ].sort(),
   );
   // Only the tag is required: which other fields an op needs depends on the op, which a flat schema cannot say.
@@ -560,6 +581,39 @@ test("cad_edit is one flat schema over the fields of the 15 EditOps, with no uni
   assert.equal(parameters.properties.operations.minItems, 1);
   assert.doesNotMatch(JSON.stringify(op), /minItems|maxItems/);
   assert.doesNotMatch(JSON.stringify(BYOK_TOOLS.find(({ name }) => name === "cad_query")), /oneOf|anyOf|additionalProperties|minItems|maxItems/);
+});
+
+test("Gemini: the cad_edit declaration as it is sent lists the 34 ops under the strict schema rules", async () => {
+  const { calls } = await run("gemini", [gemini({ text: "ok" })]);
+  // What goes over the wire: the request body as the JSON text Gemini parses.
+  const sent = JSON.parse(JSON.stringify(calls[0].body));
+  const declarations = sent.tools[0].functionDeclarations;
+  assert.equal(declarations.length, 13);
+  const edit = declarations.filter(({ name }) => name === "cad_edit");
+  assert.equal(edit.length, 1);
+  const op = edit[0].parameters.properties.operations.items;
+  assert.deepEqual(op.properties.op.enum, EDIT_OPS);
+  assert.equal(new Set(op.properties.op.enum).size, 34);
+  for (const name of EDIT_OPS.slice(15)) assert.match(edit[0].description, new RegExp(`\\b${name} \\(`), name);
+  // Every node has one type that Gemini knows, an array says what it holds, and no node is a union or closed off.
+  const types = new Set(["string", "number", "integer", "boolean", "array", "object"]);
+  let nodes = 0;
+  const strict = (schema, path) => {
+    nodes += 1;
+    assert.ok(types.has(schema.type), `${path}.type`);
+    assert.equal(schema.type === "array", "items" in schema, `${path}.items`);
+    assert.equal(schema.type === "object", "properties" in schema, `${path}.properties`);
+    for (const [name, child] of Object.entries(schema.properties ?? {})) strict(child, `${path}.properties.${name}`);
+    if (schema.items) strict(schema.items, `${path}.items`);
+  };
+  strict(edit[0].parameters, "cad_edit");
+  // The 28 fields of v0.16 and the 39 of v0.17, each of them walked.
+  assert.equal(Object.keys(op.properties).length, 67);
+  assert.ok(nodes > 67, String(nodes));
+  const text = JSON.stringify(edit[0].parameters);
+  assert.doesNotMatch(text, /oneOf|anyOf|allOf|additionalProperties|\$ref|"const"|"nullable"/);
+  assert.doesNotMatch(JSON.stringify(op), /minItems|maxItems/);
+  assert.deepEqual(op.required, ["op"]);
 });
 
 test("Gemini: assistant history is the model role, ids echo back, a list result goes under result", async () => {

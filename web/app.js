@@ -98,7 +98,7 @@ try {
 }
 /** Where and when the middle button last clicked. */
 let lastMidClick = null;
-/** The drafting command under way in CAD mode as `{ alias, pts, selecting }`, or null: see CAD. */
+/** The drafting command under way in CAD mode as `{ alias, pts, vals, selecting }`, or null: the points given, and the values typed and entities picked for its other steps. See CAD. */
 let cadCmd = null;
 /** What /api/snap last answered, `{ x, y, kind }` or null, and the pointer place it is asked for next while a request is out. */
 let cadSnap = null;
@@ -1110,6 +1110,8 @@ function setTool(next) {
   if (DEFECT_TOOLS.includes(next) && !canDrawMarkup(tab)) return;
   if (next === "cad" && !canCadEdit(tab)) return;
   tab.pickSeq += 1;
+  // The inspector is the Properties of the selection in CAD mode, and what it was outside it.
+  const cadTurn = (next === "cad") !== (tab.tool === "cad");
   tab.tool = next;
   cadCmd = null;
   draft = [];
@@ -1117,6 +1119,7 @@ function setTool(next) {
   snap = null;
   showCoords(tab);
   renderTools();
+  if (cadTurn) renderInspector();
   requestPaint();
 }
 
@@ -1143,6 +1146,7 @@ function renderTools() {
   $("draft-toggle").setAttribute("aria-pressed", inCad);
   $("draft-toggle").disabled = !canCadEdit(tab);
   $("cad-bar").hidden = !inCad;
+  $("layer-mgr-open").hidden = !inCad;
   for (const button of $("cad-bar").querySelectorAll("[data-cad]")) button.setAttribute("aria-pressed", button.dataset.cad === cadCmd?.alias);
   $("cad-undo").disabled = !tab?.canUndo;
   $("cad-redo").disabled = !tab?.canRedo;
@@ -1194,7 +1198,7 @@ function fitView() {
 }
 
 document.addEventListener("keydown", (e) => {
-  if ($("feedback-dialog")?.open) return;
+  if ($("feedback-dialog")?.open || $("layer-mgr").open) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     openPalette();
@@ -1202,7 +1206,9 @@ document.addEventListener("keydown", (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && e.key === "1") {
     e.preventDefault();
-    toggleInspector();
+    // In CAD mode the panel opens on the Properties of the selection; anywhere else it only shows and hides.
+    if (cur()?.tool === "cad" && !showingStart) showCadProps(true);
+    else toggleInspector();
     return;
   }
   // F3, F8 and F10 of CAD mode, from the command bar as well.
@@ -1288,6 +1294,13 @@ document.addEventListener("keydown", (e) => {
 const canCadEdit = (tab) => Boolean(tab && tab.layout === "Model" && !tab.info.diff_mode);
 const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
 const degOf = (a, b) => (Math.atan2(b[1] - a[1], b[0] - a[0]) / RAD + 360) % 360;
+/** How far `v` lies outside the span from `a` to `b`: 0 within it. */
+const beyond = (v, a, b) => Math.max(Math.min(a, b) - v, v - Math.max(a, b), 0);
+/** The point of a picked circle or arc on the ray from its center through the place it was picked at, or with `side` -1 the point opposite. */
+const rimPoint = ({ at, props: { geom: { cx, cy, r } } }, side) => {
+  const k = (side * r) / dist([cx, cy], at);
+  return [cx + k * (at[0] - cx), cy + k * (at[1] - cy)];
+};
 /** 49 points of the arc about a center with radius `r`, counter-clockwise from `from` to `to` degrees: all the way round when they are the same. */
 const arcPoints = ([cx, cy], r, from, to) => Array.from({ length: 49 }, (_, i) => {
   const a = (from + (((to - from + 360) % 360 || 360) * i) / 48) * RAD;
@@ -1298,11 +1311,16 @@ const arcPoints = ([cx, cy], r, from, to) => Array.from({ length: 49 }, (_, i) =
  * The drafting commands by their AutoCAD alias: the name shown in the prompt, the steps asked for in turn (the last
  * one repeats), and `op`, the EditOp of /api/edit once the points given and the value typed are enough for it.
  * A `modify` command works on the selected entities and asks for them first when there are none.
+ * A step of CAD_VALUES is typed and a step of CAD_PICKS is an entity clicked: both reach `op` in `vals`, in the order
+ * given. `again` is what a command keeps when it goes on after its edit, `enter` the edit that Enter sends, and
+ * `steps` may be a function of the command under way.
  */
 const CAD = {
-  L: { name: "LINE", steps: ["First", "Next"], op: ([a, b]) => b && { op: "add_line", x1: a[0], y1: a[1], x2: b[0], y2: b[1] } },
-  // A polyline is sent by Enter: see cadEnter.
-  PL: { name: "PLINE", steps: ["First", "Next"] },
+  L: {
+    name: "LINE", steps: ["First", "Next"], again: ({ pts }) => ({ pts: [pts[1]] }),
+    op: ([a, b]) => b && { op: "add_line", x1: a[0], y1: a[1], x2: b[0], y2: b[1] },
+  },
+  PL: { name: "PLINE", steps: ["First", "Next"], enter: ({ pts }) => pts.length > 1 && { op: "add_polyline", points: pts } },
   REC: {
     name: "RECTANG", steps: ["Corner", "Other"],
     op: ([a, b]) => b && { op: "add_rect", x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) },
@@ -1327,9 +1345,110 @@ const CAD = {
   },
   E: { name: "ERASE", modify: true, steps: [], op: (pts, v, { handles }) => ({ op: "erase", handles }) },
   ED: { name: "TEXTEDIT", modify: true, steps: ["Text"], op: (pts, v, { handles }) => v != null && { op: "edit_text", handle: handles[0], text: String(v) } },
+  O: {
+    name: "OFFSET", steps: ["Distance", "Object", "Side"], again: ({ vals }) => ({ vals: [vals[0]] }),
+    op: ([side], v, { vals: [distance, obj] }) => side && { op: "offset", handle: obj.handle, distance, side_point: side },
+  },
+  // Without edges of their own, TRIM and EXTEND cut at whatever is shown: see editTab.
+  TR: {
+    name: "TRIM", steps: ["TrimObj"], again: () => ({}),
+    op: (pts, v, { vals: [obj] }) => obj && { op: "trim", target: obj.handle, cutting_edges: [], pick_point: obj.at },
+  },
+  EX: {
+    name: "EXTEND", steps: ["ExtendObj"], again: () => ({}),
+    op: (pts, v, { vals: [obj] }) => obj && { op: "extend", target: obj.handle, boundary_edges: [], pick_point: obj.at },
+  },
+  F: {
+    name: "FILLET", steps: ["FilletR", "FirstObj", "SecondObj"],
+    op: (pts, v, { vals: [radius, a, b] }) => b && { op: "fillet", first: a.handle, second: b.handle, radius, pick1: a.at, pick2: b.at },
+  },
+  CHA: {
+    name: "CHAMFER", steps: ["Dist1", "Dist2", "FirstObj", "SecondObj"],
+    op: (pts, v, { vals: [dist1, dist2, a, b] }) => b && { op: "chamfer", first: a.handle, second: b.handle, dist1, dist2, pick1: a.at, pick2: b.at },
+  },
+  // `box`: the first two points are a crossing box, and what it crosses is what the command works on.
+  S: {
+    name: "STRETCH", box: true, steps: ["Corner", "Other", "Base", "Second"],
+    op: ([a, b, c, d], v, { handles }) => d && {
+      op: "stretch", handles, dx: d[0] - c[0], dy: d[1] - c[1],
+      crossing_box: [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])],
+    },
+  },
+  X: { name: "EXPLODE", modify: true, steps: [], op: (pts, v, { handles }) => ({ op: "explode", handles }) },
+  AR: {
+    name: "ARRAY", modify: true,
+    steps: ({ vals }) => (vals[0] === "P" ? ["ArrayType", "Center", "Count", "Fill"] : ["ArrayType", "Cols", "Rows", "ColGap", "RowGap"]),
+    op: ([c], v, { handles, vals: [type, a, b, colGap, rowGap] }) => (type === "P"
+      ? b != null && { op: "array_polar", handles, cx: c[0], cy: c[1], count: a, total_angle_deg: b, rotate_items: true }
+      : rowGap != null && { op: "array_rect", handles, cols: a, rows: b, col_spacing: colGap, row_spacing: rowGap }),
+  },
+  J: { name: "JOIN", modify: true, steps: [], op: (pts, v, { handles }) => ({ op: "join", handles, tol: 1e-6 }) },
+  // As in AutoCAD, the place the entity is picked at is the first end of the gap.
+  BR: { name: "BREAK", steps: ["Object", "Second"], op: ([p2], v, { vals: [obj] }) => p2 && { op: "break", handle: obj.handle, p1: obj.at, p2 } },
+  H: {
+    name: "HATCH", steps: ["Pattern", "First", "Next"],
+    enter: ({ pts, vals: [pattern] }) => pts.length > 2 && {
+      op: "add_hatch", layer: "0", boundary: pts, solid: pattern.name === "SOLID", ...(pattern.name !== "SOLID" && { pattern: pattern.name, scale: pattern.scale }),
+    },
+  },
+  // A dimension is written 14 px high at the zoom it is drawn at, as TEXT is.
+  DLI: {
+    name: "DIMLINEAR", steps: ["First", "Second", "DimLine"],
+    op: ([a, b, l], v, { height }) => l && {
+      op: "add_dim_linear", layer: "0", p1: a, p2: b, line_pos: l, text_height: height,
+      // Beside the two points the dimension is vertical, above or below them horizontal.
+      angle_deg: beyond(l[0], a[0], b[0]) > beyond(l[1], a[1], b[1]) ? 90 : 0,
+    },
+  },
+  DAL: {
+    name: "DIMALIGNED", steps: ["First", "Second", "DimLine"],
+    op: ([a, b, l], v, { height }) => l && { op: "add_dim_aligned", layer: "0", p1: a, p2: b, line_pos: l, text_height: height },
+  },
+  DRA: {
+    name: "DIMRADIUS", steps: ["Circle"],
+    op: (pts, v, { vals: [c], height }) => c && { op: "add_dim_radius", layer: "0", center: [c.props.geom.cx, c.props.geom.cy], chord_point: rimPoint(c, 1), text_height: height },
+  },
+  DDI: {
+    name: "DIMDIAMETER", steps: ["Circle"],
+    op: (pts, v, { vals: [c], height }) => c && { op: "add_dim_diameter", layer: "0", p1: rimPoint(c, -1), p2: rimPoint(c, 1), text_height: height },
+  },
+  MA: {
+    name: "MATCHPROP", steps: ["Source", "Target"], again: ({ vals }) => ({ vals: [vals[0]] }),
+    op: (pts, v, { vals: [source, target] }) => {
+      const { layer, color, lineweight, linetype } = source?.props ?? {};
+      return target && { op: "set_properties", handles: [target.handle], layer, color, lineweight, linetype };
+    },
+  },
 };
 /** Steps that only the command bar answers. */
 const CAD_TYPED = ["Text", "Scale"];
+/** A typed number that `ok` takes, or undefined. */
+const typedNumber = (ok) => (typed) => (Number.isFinite(Number(typed)) && ok(Number(typed)) ? Number(typed) : undefined);
+const typedCount = typedNumber((n) => Number.isInteger(n) && n > 0);
+/**
+ * The steps that are typed and kept in `vals`, each with what it reads from the command bar or undefined. A fillet
+ * radius and a chamfer distance may be 0, which parseCadInput takes for no distance at all.
+ */
+const CAD_VALUES = {
+  Distance: typedNumber((n) => n > 0),
+  FilletR: typedNumber((n) => n >= 0),
+  Dist1: typedNumber((n) => n >= 0),
+  Dist2: typedNumber((n) => n >= 0),
+  ArrayType: (typed) => (/^[rp]$/i.test(typed) ? typed.toUpperCase() : undefined),
+  Cols: typedCount,
+  Rows: typedCount,
+  Count: typedCount,
+  ColGap: typedNumber(() => true),
+  RowGap: typedNumber(() => true),
+  Fill: typedNumber(() => true),
+  // SOLID or a pattern the engine has, and after it the scale of the pattern when it is not 1.
+  Pattern: (typed) => {
+    const m = typed.match(/^(SOLID|ANSI3[127]|CROSS|NET|DOTS)(?:\s+(\d*\.?\d+))?$/i);
+    return m ? { name: m[1].toUpperCase(), scale: m[2] ? Number(m[2]) : undefined } : undefined;
+  },
+};
+/** The steps answered by a click on an entity, kept in `vals` as `{ handle, at, props }`: see cadPick. */
+const CAD_PICKS = new Set(["Object", "TrimObj", "ExtendObj", "FirstObj", "SecondObj", "Circle", "Source", "Target"]);
 const POLAR_STEPS = [0, 15, 30, 45, 90];
 const CAD_TOGGLES = {
   F3: () => (osnapOn = !osnapOn),
@@ -1350,7 +1469,11 @@ const BLANK_DXF = [
 ].join("\n");
 
 /** The step of the command under way that is asked for now. */
-const cadAsk = () => (cadCmd.selecting ? "Select" : CAD[cadCmd.alias].steps[Math.min(cadCmd.pts.length, CAD[cadCmd.alias].steps.length - 1)]);
+const cadAsk = () => {
+  const { steps } = CAD[cadCmd.alias];
+  const all = typeof steps === "function" ? steps(cadCmd) : steps;
+  return cadCmd.selecting ? "Select" : all[Math.min(cadCmd.pts.length + cadCmd.vals.length, all.length - 1)];
+};
 /** Whether the pointer gives a point: to the command under way, or to the grip it drags. */
 const cadGiving = () => Boolean(drag?.grip || (cadCmd && !cadCmd.selecting));
 /** The point Ortho, polar tracking and a perpendicular snap start from: where the dragged grip was, or the last point given. */
@@ -1361,7 +1484,10 @@ function cadParams(tab, values) {
   params.delete("mode");
   return params;
 }
-const selectEntity = (tab, { handle, grips }) => tab.sel.set(handle, grips.map((grip) => ({ ...grip, handle })));
+const selectEntity = (tab, { handle, grips, props }) => {
+  tab.sel.set(handle, grips.map((grip) => ({ ...grip, handle })));
+  tab.selProps.set(handle, props);
+};
 const gripsOf = (tab, handle) => apiJson(`/api/grips?${new URLSearchParams({ tab: tab.id, handle })}`);
 async function cadHit(tab, at) {
   const [x, y] = toWorld(at);
@@ -1420,16 +1546,27 @@ function cadMove(tab, at) {
 
 /**
  * Send one edit, undo or redo of `tab` after those sent before it, as folders are sent. What the page keeps of the
- * drawing is then read again: its info, the layers the edit made, shown, and no image of an entity that may be gone.
+ * drawing is then read again: its info, its layers as they now are, and no image of an entity that may be gone.
  */
 function editTab(tab, step, ops) {
   const send = async () => {
-    const body = ops ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ops }) } : {};
+    // TRIM and EXTEND without edges of their own cut at what is shown: the layers that are on, when the page shows others than the drawing does.
+    const visible_layers = tab.layers.some((l) => l.on !== l.visible) ? tab.layers.filter((l) => l.on).map((l) => l.name) : undefined;
+    const body = ops ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ops, visible_layers }) } : {};
     const summary = await apiJson(`/api/edit${step}?${tabQuery(tab)}`, { method: "POST", ...body });
     Object.assign(tab, { dirty: summary.dirty, canUndo: summary.can_undo, canRedo: summary.can_redo, generated: false, generatedBlob: null, picked: null });
+    for (const handle of summary.removed_handles) {
+      tab.sel.delete(handle);
+      tab.selProps.delete(handle);
+    }
+    const before = tab.info.layers;
     tab.info = await apiJson(`/api/info?${tabQuery(tab)}`);
+    // A layer the edit deleted leaves the page. The others take what the drawing now says of them, and one that the user turned on or off here stays as they left it.
+    tab.layers = tab.layers.filter((l) => !before.some((b) => b.name === l.name) || tab.info.layers.some((n) => n.name === l.name));
     for (const layer of tab.info.layers) {
-      if (!tab.layers.some((l) => l.name === layer.name)) tab.layers.push({ ...layer, on: true });
+      const old = tab.layers.find((l) => l.name === layer.name);
+      if (old) Object.assign(old, layer, { on: old.on === old.visible ? layer.visible : old.on });
+      else tab.layers.push({ ...layer, on: layer.visible });
     }
     tab.underlays.clear();
     if (cur() === tab) {
@@ -1444,17 +1581,24 @@ function editTab(tab, step, ops) {
   return (tab.editQueue = tab.editQueue.then(send, send));
 }
 
-/** Give the command under way its next point or typed value. With all it needs its edit is sent: LINE goes on from its last point, and any other command ends. */
+/** Give the command under way its next point or typed value. With all it needs its edit is sent: a command with `again` goes on from what that keeps, as LINE does from its last point, and any other command ends. */
 async function cadStep(tab, pt, value) {
-  const { alias, pts, selecting } = cadCmd;
+  const cmd = cadCmd;
+  const { alias, pts, vals, selecting } = cmd;
+  const def = CAD[alias];
   if (pt) pts.push(pt);
-  const given = { handles: [...tab.sel.keys()], height: Number((14 / tab.cam.scale).toPrecision(2)) };
-  const op = !selecting && CAD[alias].op?.(pts, value, given);
+  if (def.box && pt && pts.length === 2) {
+    await selectBox(tab, pts, 1, true);
+    if (cadCmd !== cmd) return;
+  }
+  const given = { handles: [...tab.sel.keys()], height: Number((14 / tab.cam.scale).toPrecision(2)), vals };
+  const op = !selecting && def.op?.(pts, value, given);
   if (op) {
-    cadCmd = alias === "L" ? { alias, pts: [pts[1]] } : null;
-    if (CAD[alias].modify) tab.sel.clear();
+    cadCmd = def.again ? { alias, pts: [], vals: [], ...def.again(cmd) } : null;
+    if (def.modify || def.box) tab.sel.clear();
   }
   renderTools();
+  renderInspector();
   requestPaint();
   if (op) await editTab(tab, "", [op]);
 }
@@ -1463,7 +1607,7 @@ async function cadStep(tab, pt, value) {
 function startCad(alias) {
   const tab = cur();
   if (tab.tool !== "cad") setTool("cad");
-  cadCmd = { alias, pts: [], selecting: Boolean(CAD[alias].modify) && !tab.sel.size };
+  cadCmd = { alias, pts: [], vals: [], selecting: Boolean(CAD[alias].modify) && !tab.sel.size };
   run(() => cadStep(tab));
 }
 
@@ -1474,7 +1618,7 @@ async function cadHistory(tab, step) {
   await editTab(tab, `/${step}`);
 }
 
-/** Enter in CAD mode: the entities are chosen, the polyline is done, or the command ends. */
+/** Enter in CAD mode: the entities are chosen, the polyline or the hatch is done, or the command ends. */
 function cadEnter(tab) {
   if (!cadCmd) return;
   if (cadCmd.selecting) {
@@ -1483,11 +1627,11 @@ function cadEnter(tab) {
     run(() => cadStep(tab));
     return;
   }
-  const points = cadCmd.alias === "PL" && cadCmd.pts.length > 1 ? cadCmd.pts : null;
+  const op = CAD[cadCmd.alias].enter?.(cadCmd);
   cadCmd = null;
   renderTools();
   requestPaint();
-  if (points) run(() => editTab(tab, "", [{ op: "add_polyline", points }]));
+  if (op) run(() => editTab(tab, "", [op]));
 }
 
 /** Escape in CAD mode: the command under way goes first, then the selection, then the mode itself. */
@@ -1499,6 +1643,7 @@ function cadEscape(tab) {
   if (cadCmd) cadCmd = null;
   else tab.sel.clear();
   renderTools();
+  renderInspector();
   requestPaint();
 }
 
@@ -1509,7 +1654,14 @@ function cadTyped(tab, typed) {
     return true;
   }
   const ask = cadAsk();
-  if (ask === "Select") return false;
+  if (ask === "Select" || CAD_PICKS.has(ask)) return false;
+  if (CAD_VALUES[ask]) {
+    const value = CAD_VALUES[ask](typed);
+    if (value === undefined) return false;
+    cadCmd.vals.push(value);
+    run(() => cadStep(tab));
+    return true;
+  }
   const number = Number(typed);
   const value = ask === "Text" ? typed : ["Radius", "Angle", "Scale"].includes(ask) && Number.isFinite(number) ? number : undefined;
   const base = cadCmd.pts.at(-1);
@@ -1520,11 +1672,37 @@ function cadTyped(tab, typed) {
   return true;
 }
 
-/** A left click or drag of CAD mode ended at `at`: a point of the command under way, a grip moved, a box of entities, or the entity under the click. */
+/** Select what the world box around `corners` holds, or with `crossing` also what it touches, among the layers shown: in place of the selection when `replace`. */
+async function selectBox(tab, corners, crossing, replace) {
+  const [xs, ys] = [corners.map((p) => p[0]), corners.map((p) => p[1])];
+  const box = { min_x: Math.min(...xs), min_y: Math.min(...ys), max_x: Math.max(...xs), max_y: Math.max(...ys), crossing };
+  const { handles, grips, props } = await apiJson(`/api/select-box?${cadParams(tab, box)}`);
+  if (replace) tab.sel.clear();
+  for (const handle of handles) selectEntity(tab, { handle, grips: grips[handle] ?? [], props: props?.[handle] });
+}
+
+/** A click on a step that asks for an entity: the one under it goes to the command with the place clicked and its properties. */
+async function cadPick(tab, at) {
+  const cmd = cadCmd;
+  const world = toWorld(at);
+  const hit = await cadHit(tab, at);
+  const entity = hit && (await gripsOf(tab, hit.edit_handle ?? hit.handle));
+  if (!entity || cadCmd !== cmd) return;
+  if (cadAsk() === "Circle" && !/^(circle|arc)$/.test(entity.props.geom?.kind)) {
+    toast(t("cadAskCircle"));
+    return;
+  }
+  cmd.vals.push({ handle: entity.handle, at: world, props: entity.props });
+  await cadStep(tab);
+}
+
+/** A left click or drag of CAD mode ended at `at`: a point or an entity of the command under way, a grip moved, a box of entities, or the entity under the click. */
 async function cadPointerUp(tab, ended, at, shift) {
   requestPaint();
   if (cadCmd && !cadCmd.selecting) {
-    if (!CAD_TYPED.includes(cadAsk())) await cadStep(tab, cadAim(at, cadCmd.pts.at(-1) ?? null).point);
+    const ask = cadAsk();
+    if (CAD_PICKS.has(ask)) await cadPick(tab, at);
+    else if (!CAD_TYPED.includes(ask) && !CAD_VALUES[ask]) await cadStep(tab, cadAim(at, cadCmd.pts.at(-1) ?? null).point);
     return;
   }
   const { grip } = ended;
@@ -1536,12 +1714,7 @@ async function cadPointerUp(tab, ended, at, shift) {
   } else if (ended.moved) {
     // The box on screen as the box of the world around it, whichever way the view is turned.
     const [x0, y0] = ended.start;
-    const corners = [[x0, y0], [at[0], y0], at, [x0, at[1]]].map(toWorld);
-    const [xs, ys] = [corners.map((p) => p[0]), corners.map((p) => p[1])];
-    const box = { min_x: Math.min(...xs), min_y: Math.min(...ys), max_x: Math.max(...xs), max_y: Math.max(...ys), crossing: at[0] < x0 ? 1 : 0 };
-    const { handles, grips } = await apiJson(`/api/select-box?${cadParams(tab, box)}`);
-    if (!shift && !cadCmd) tab.sel.clear();
-    for (const handle of handles) selectEntity(tab, { handle, grips: grips[handle] ?? [] });
+    await selectBox(tab, [[x0, y0], [at[0], y0], at, [x0, at[1]]].map(toWorld), at[0] < x0 ? 1 : 0, !shift && !cadCmd);
   } else {
     const hit = await cadHit(tab, at);
     const handle = hit && (hit.edit_handle ?? hit.handle);
@@ -1549,6 +1722,7 @@ async function cadPointerUp(tab, ended, at, shift) {
     if (handle && shift && tab.sel.has(handle)) tab.sel.delete(handle);
     else if (handle) selectEntity(tab, await gripsOf(tab, handle));
   }
+  renderInspector();
   requestPaint();
 }
 
@@ -1611,11 +1785,12 @@ function cadLayer(tab) {
   const p = aim.point;
   const [c, s] = hot ? [] : cadCmd.pts;
   const { alias } = hot ? {} : cadCmd;
+  const boxed = alias === "REC" || (CAD[alias]?.box && cadCmd.pts.length === 1);
   line(hot ? [base, p]
-    : alias === "REC" && c ? [c, [p[0], c[1]], p, [c[0], p[1]], c]
+    : boxed && c ? [c, [p[0], c[1]], p, [c[0], p[1]], c]
     : alias === "C" && c ? arcPoints(c, dist(c, p), 0, 360)
     : alias === "A" && s ? arcPoints(c, dist(c, s), degOf(c, s), degOf(c, p))
-    : [...cadCmd.pts, p], "cad-rubber");
+    : CAD[alias].enter ? [...cadCmd.pts, p] : [...cadCmd.pts.slice(-1), p], "cad-rubber");
   if (aim.guideAngleDeg !== null && base) {
     const far = (stage.clientWidth + stage.clientHeight) / tab.cam.scale;
     const angle = aim.guideAngleDeg * RAD;
@@ -1994,7 +2169,7 @@ const EXPORTS = {
   diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
   drawing_pdf: ".pdf", report_docx: "-report.docx", report_pdf: "-report.pdf",
   lint_xlsx: "-lint.xlsx", sheets_pdf: "-sheets.pdf", sheets_xlsx: "-sheets.xlsx",
-  tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx", modified_dxf: "-modified.dxf",
+  tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx", modified_dxf: "-modified.dxf", modified_dwg: "-modified.dwg",
 };
 
 async function exportFile(kind) {
@@ -2008,6 +2183,8 @@ async function exportFile(kind) {
     // Reports are made from the saved file.
     if (unsaved(tab) && !(await save(tab))) return;
   }
+  // The edited drawing is written with the edits that are still on their way, whether or not they succeed.
+  if (kind.startsWith("modified_")) await tab.editQueue.catch(() => {});
   // The drawing PDF is of the space in front.
   const layout = kind === "drawing_pdf" && tab.layout !== "Model" ? tab.layout : null;
   const plot = plotStyle ? `&plot_style=${encodeURIComponent(plotStyle)}` : "";
@@ -2015,6 +2192,9 @@ async function exportFile(kind) {
   const res = await api(`/api/export?${query}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
   download(await res.blob(), layout ? `${stem}-${layout.replace(/[<>:"/\\|?*]+/g, "_")}.pdf` : `${stem}${EXPORTS[kind]}`);
+  // A DWG is written even with table records that have no name, which the header counts.
+  const unnamed = Number(res.headers.get("X-Cad-Dwg-Diagnostics"));
+  if (unnamed > 0) toast(t("dwgDiagnostics", { n: num(unnamed, 0) }));
   track("app", `export:${kind}`);
 }
 
@@ -2157,7 +2337,7 @@ function renderInspector() {
     return;
   }
   const defect = canEditMarkup(tab) ? selectedDefect(tab) : undefined;
-  const content = defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
+  const content = tab.tool === "cad" ? cadProps(tab) : defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
   if (tab.restoreFailed) {
     content.push(
       hint(tab.markupBlocked),
@@ -2168,6 +2348,139 @@ function renderInspector() {
   }
   $("inspector").replaceChildren(...content);
   syncInspectorVisibility();
+}
+
+const LINEWEIGHTS = "0.00 0.05 0.09 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11".split(" ");
+/** The ACI colors 1 to 7 as the color well shows them. */
+const ACI_HEX = ["#ff0000", "#ffff00", "#00ff00", "#00ffff", "#0000ff", "#ff00ff", "#ffffff"];
+/** The geometry of one selected entity that the Properties take typed, by the `kind` of its `geom`. */
+const GEOM_FIELDS = { line: ["x1", "y1", "x2", "y2"], circle: ["cx", "cy", "r"], text: ["text", "height"], mtext: ["text", "height"] };
+/** The lineweights a DWG stores and the linetypes of the drawing as the options of `choice`: an entity may also take either from its layer or its block. */
+const lineweightOptions = (entity) => [
+  ...(entity ? [["by_layer", "ByLayer"], ["by_block", "ByBlock"]] : []), ["default", "Default"], ...LINEWEIGHTS.map((mm) => [mm, `${mm} mm`]),
+];
+const linetypeOptions = (tab, entity) =>
+  [...(entity ? ["ByLayer", "ByBlock"] : []), ...tab.info.linetypes.filter((name) => !/^by(layer|block)$/i.test(name))].map((name) => [name, name]);
+
+/**
+ * A select of `options`, each `[value, label]`, at `value`, whatever its case. A value that is not among them is
+ * listed as it is, and null, for entities that differ, reads *VARIES*. `onPick` gets what is chosen.
+ */
+function choice(options, value, onPick) {
+  const at = value === null ? "" : options.find(([v]) => v.toLowerCase() === value.toLowerCase())?.[0] ?? value;
+  const extra = value === null ? { value: "", textContent: "*VARIES*", hidden: true, disabled: true } : { value, textContent: value };
+  const select = el("select", {}, ...(options.some(([v]) => v === at) ? [] : [el("option", extra)]),
+    ...options.map(([v, textContent]) => el("option", { value: v, textContent })));
+  select.value = at;
+  select.addEventListener("change", () => onPick(select.value));
+  return select;
+}
+
+/** A color as a drawing stores it: the ACI colors 1 to 7 by name, any other from the well as #RRGGBB, and for an entity (`byLayer`) that of its layer or block. */
+function colorControl(value, onPick, byLayer) {
+  const aci = t("cadColors").split(",").map((name, i) => [`aci:${i + 1}`, `${i + 1} ${name}`]);
+  const hex = /^#[0-9a-f]{6}$/i.test(value) ? value : ACI_HEX[value?.slice(4) - 1] ?? "#000000";
+  const well = el("input", { type: "color", value: hex, title: t("cadColorCustom") });
+  well.addEventListener("change", () => onPick(well.value.toUpperCase()));
+  return el("div", { className: "color-pick" }, choice([...(byLayer ? [["by_layer", "ByLayer"], ["by_block", "ByBlock"]] : []), ...aci], value, onPick), well);
+}
+
+/** The edit that the typed geometry field `key` of the Properties stands for, with `v` reading the fields: a grip moved, or a text changed. */
+const geomOp = (key, v) =>
+  (key === "text" || key === "height" ? { op: "edit_text", text: v("text"), height: v("height") }
+    : key === "r" ? { op: "move_grip", grip_index: 1, x: v("cx") + v("r"), y: v("cy") }
+    : key[0] === "c" ? { op: "move_grip", grip_index: 0, x: v("cx"), y: v("cy") }
+    : { op: "move_grip", grip_index: key[1] - 1, x: v(`x${key[1]}`), y: v(`y${key[1]}`) });
+
+/**
+ * The Properties of CAD mode: the layer, color, lineweight and linetype of what is selected, each sent alone as it is
+ * changed, and for one entity the geometry or the text that can be typed.
+ */
+function cadProps(tab) {
+  const handles = [...tab.sel.keys()].filter((handle) => tab.selProps.get(handle));
+  const all = handles.map((handle) => tab.selProps.get(handle));
+  const field = (label, input) => el("label", { className: "field" }, el("span", { textContent: label }), input);
+  const nodes = [el("h2", { textContent: all.length ? t("cadPropsCount", { n: num(all.length, 0) }) : t("inspectorAria") })];
+  if (!all.length) return [el("section", { id: "cad-props" }, ...nodes, el("p", { className: "hint", textContent: t("cadPropsEmpty") }))];
+  const shared = (key) => (all.every((props) => props[key] === all[0][key]) ? all[0][key] : null);
+  // The panel is drawn again after an edit, and after one that was refused, with what the entities now have.
+  const sending = (edit) => run(async () => {
+    try {
+      await edit();
+    } finally {
+      renderInspector();
+      requestPaint();
+    }
+  });
+  const set = (key) => (value) => sending(async () => {
+    await editTab(tab, "", [{ op: "set_properties", handles, [key]: value }]);
+    for (const props of all) props[key] = value;
+  });
+  nodes.push(
+    field(t("propLayer"), choice(tab.info.layers.map(({ name }) => [name, name]), shared("layer"), set("layer"))),
+    field(t("propColor"), colorControl(shared("color"), set("color"), true)),
+    field(t("propLineweight"), choice(lineweightOptions(true), shared("lineweight"), set("lineweight"))),
+    field(t("propLinetype"), choice(linetypeOptions(tab, true), shared("linetype"), set("linetype"))),
+  );
+  const { geom } = all[0];
+  const keys = all.length === 1 && geom ? GEOM_FIELDS[geom.kind] : [];
+  // An arc is read here and reshaped by its grips.
+  if (!keys) nodes.push(rows(Object.entries(geom).filter(([key]) => key !== "kind").map(([key, value]) => [key, num(value)])));
+  const inputs = Object.fromEntries((keys ?? []).map((key) => [key, el("input", key === "text" ? { value: geom.text } : { type: "number", step: "any", value: geom[key] })]));
+  const v = (key) => (key === "text" ? inputs.text.value : Number(inputs[key].value));
+  for (const [key, input] of Object.entries(inputs)) {
+    // A field left empty goes back to what the entity has.
+    input.addEventListener("change", () => sending(async () => {
+      if (!input.value) return;
+      await editTab(tab, "", [{ handle: handles[0], ...geomOp(key, v) }]);
+      selectEntity(tab, await gripsOf(tab, handles[0]));
+    }));
+  }
+  const labels = { text: t("propText"), height: t("cadHeight") };
+  nodes.push(el("div", { className: "pair" }, ...Object.entries(inputs).map(([key, input]) => field(labels[key] ?? key, input))));
+  return [el("section", { id: "cad-props" }, ...nodes)];
+}
+
+/** PR opens the inspector on the Properties of CAD mode, and Ctrl+1 there shows or hides it. Once shown, its first field takes the keys. */
+function showCadProps(toggle) {
+  if (cur().tool !== "cad") setTool("cad");
+  if (toggle || document.body.classList.contains("inspector-hidden")) toggleInspector();
+  $("cad-props")?.querySelector("select, input")?.focus();
+}
+
+/** LA of CAD mode: the layers of the drawing itself, where the Layers panel only shows and hides them in this page. */
+function openLayerMgr() {
+  renderLayerMgr(cur());
+  $("layer-mgr").showModal();
+}
+
+/** Send one layer edit of the manager, which then lists the layers as the drawing has them, with why the edit was refused when it was. */
+async function layerEdit(tab, op) {
+  const error = await editTab(tab, "", [op]).then(() => "", (e) => e.message);
+  renderLayerMgr(tab);
+  $("layer-mgr-error").textContent = error;
+  $("layer-mgr-error").hidden = !error;
+}
+
+/** The rows of the Layer Properties Manager. On and Freeze here are the flags the drawing is saved with, not the boxes of the Layers panel. */
+function renderLayerMgr(tab) {
+  const upsert = (name, key) => (value) => layerEdit(tab, { op: "upsert_layer", name, [key]: value });
+  const flag = (checked, title, send) => {
+    const box = el("input", { type: "checkbox", checked, title });
+    box.addEventListener("change", () => send(box.checked));
+    return box;
+  };
+  const cell = (node) => el("td", {}, node);
+  $("layer-mgr-error").hidden = true;
+  $("layer-mgr-rows").replaceChildren(...tab.info.layers.map(({ name, doc_on, frozen, color, lineweight, linetype }) => el("tr", {},
+    cell(name),
+    cell(flag(doc_on, t("layerOn"), upsert(name, "on"))),
+    cell(flag(frozen, t("layerFreeze"), upsert(name, "frozen"))),
+    cell(colorControl(color, upsert(name, "color"), false)),
+    cell(choice(lineweightOptions(false), lineweight, upsert(name, "lineweight"))),
+    cell(choice(linetypeOptions(tab, false), linetype, upsert(name, "linetype"))),
+    cell(el("button", { className: "text-btn", textContent: t("layerDelete"), disabled: name === "0", onclick: () => layerEdit(tab, { op: "delete_layer", name }) })),
+  )));
 }
 
 /** What the inspector says of a 3D model, and of the part picked in it. */
@@ -2684,8 +2997,9 @@ function createTabState(id, info) {
     /** The decoded raster images of the drawing by their id in `info.images`: see underlay. */
     underlays: new Map(),
     pickSeq: 0,
-    /** CAD mode: the grips of the selected entities by their handle, the edits sent one after another, and what the last one answered. */
+    /** CAD mode: the grips of the selected entities by their handle and the properties they were read with, the edits sent one after another, and what the last one answered. */
     sel: new Map(),
+    selProps: new Map(),
     editQueue: Promise.resolve(),
     dirty: false,
     canUndo: false,
@@ -3551,11 +3865,20 @@ function populateKinds() {
   $("kind").value = selected;
 }
 
+/** The commands that the bar of CAD mode keeps in its two menus, under a first entry that names the menu. */
+function populateCadMenus() {
+  for (const menu of $("cad-bar").querySelectorAll("select")) {
+    menu.replaceChildren(el("option", { value: "", textContent: t(menu.dataset.label) }),
+      ...menu.dataset.cadMenu.split(" ").map((alias) => el("option", { value: alias, textContent: `${alias}  ${t(`cad${alias}`)}` })));
+  }
+}
+
 function toggleLang() {
   setLang(getLang() === "ko" ? "en" : "ko");
   track("app", `lang:${getLang()}`);
   syncThemeLabels();
   populateKinds();
+  populateCadMenus();
   renderPlotStyles();
   renderActiveTab();
   renderAttrs();
@@ -3653,7 +3976,8 @@ const COMMANDS = [
   { alias: "ROT0", labelKey: "cmdROT0", mode: "2d", run: () => rotateBy(-cur().cam.rot) },
   { alias: "MODEL", labelKey: "cmdMODEL", mode: "model", run: () => setLayout(cur(), "Model") },
   { alias: "LAYOUT", labelKey: "cmdLAYOUT", mode: "layout", run: nextLayout },
-  { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { openWorkflow("layers"); } },
+  // In CAD mode LA is the Layer Properties Manager of the drawing; anywhere else it stays the Layers panel.
+  { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { if (cur()?.tool === "cad" && !showingStart) openLayerMgr(); else openWorkflow("layers"); } },
   { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
   { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { openWorkflow("lint"); } },
   { alias: "SHEETS", labelKey: "cmdSHEETS", mode: "2d", run: () => { openWorkflow("attrs"); $("sidebar").scrollTop = 0; } },
@@ -3677,6 +4001,7 @@ const COMMANDS = [
   ...Object.keys(CAD).map((alias) => ({ alias, labelKey: `cad${alias}`, mode: "cad", run: () => startCad(alias) })),
   { alias: "U", labelKey: "cadU", mode: "cad", run: () => run(() => cadHistory(cur(), "undo")) },
   { alias: "REDO", labelKey: "cadREDO", mode: "cad", run: () => run(() => cadHistory(cur(), "redo")) },
+  { alias: "PR", labelKey: "cadPR", mode: "cad", run: () => showCadProps(false) },
 ];
 const COMMAND_READY = {
   any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc, not3d: () => !cur3d(),
@@ -4656,6 +4981,7 @@ async function start() {
 applyI18n();
 syncThemeLabels();
 populateKinds();
+populateCadMenus();
 renderPlotStyles();
 // A narrow page starts with all of its height for the drawing: the navigation panel opens from its button.
 if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar();
@@ -4674,7 +5000,22 @@ $("cad-bar").addEventListener("click", (e) => {
   const { cad: alias, cadToggle: key } = e.target.closest("button")?.dataset ?? {};
   if (key) cadToggle(key);
   else if (alias === "U" || alias === "REDO") run(() => cadHistory(cur(), alias === "U" ? "undo" : "redo"));
+  else if (alias === "PR") showCadProps(false);
+  else if (alias === "LA") openLayerMgr();
   else if (alias) startCad(alias);
+});
+$("cad-bar").addEventListener("change", (e) => {
+  if (!e.target.value) return;
+  startCad(e.target.value);
+  e.target.value = "";
+  // What the command asks for next is typed into the command bar, not into the menu.
+  $("cmd-bar-input").focus();
+});
+$("layer-mgr-open").addEventListener("click", openLayerMgr);
+$("layer-new").addEventListener("submit", (e) => {
+  e.preventDefault();
+  run(() => layerEdit(cur(), { op: "upsert_layer", name: $("layer-new-name").value.trim() }));
+  $("layer-new-name").value = "";
 });
 $("new-blank").addEventListener("click", () => run(newBlank));
 $("toggle-sidebar").addEventListener("click", toggleSidebar);
@@ -4877,7 +5218,7 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
     const { kind } = item.dataset;
     item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode
       : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount
-      : kind === "tables_xlsx" ? tab?.info.tables?.length : kind === "modified_dxf" ? tab?.dirty : tab);
+      : kind === "tables_xlsx" ? tab?.info.tables?.length : kind.startsWith("modified_") ? tab?.dirty : tab);
     if (kind === "sheets_pdf") item.textContent = t("expSheetsPdf") + (sheetCount ? ` (${num(sheetCount, 0)})` : "");
   }
   const editable = canEditMarkup(tab);

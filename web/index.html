@@ -128,6 +128,10 @@
         <button data-cad="SC" title="Scale" data-i18n-title="cadSC">SC</button>
         <button data-cad="MI" title="Mirror" data-i18n-title="cadMI">MI</button>
         <button data-cad="E" title="Erase" data-i18n-title="cadE">E</button>
+        <select id="cad-modify" data-cad-menu="O TR EX F CHA S X AR J BR MA" data-label="cadMenuModify" aria-label="Modify" data-i18n-aria="cadMenuModify"></select>
+        <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
+        <button data-cad="PR" title="Properties (Ctrl+1)" data-i18n-title="cadPR">PR</button>
+        <button data-cad="LA" title="Layer Properties Manager" data-i18n-title="layerMgr">LA</button>
         <span class="tool-sep" aria-hidden="true"></span>
         <button id="cad-undo" data-cad="U" title="Undo edit (Ctrl+Z)" data-i18n-title="cadU" data-i18n="cadUndo">Undo</button>
         <button id="cad-redo" data-cad="REDO" title="Redo edit (Ctrl+Y)" data-i18n-title="cadREDO" data-i18n="cadRedo">Redo</button>
@@ -210,7 +214,7 @@
       <div id="side-layers" class="side-pane">
         <div class="pane-head">
           <h2 id="layers-title" data-i18n="layers">Layers</h2>
-          <span class="actions"><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span>
+          <span class="actions"><button id="layer-mgr-open" class="text-btn" hidden data-i18n="layerMgrBtn">Manager</button><button id="layers-on" class="text-btn" data-i18n="layersOn">All On</button><button id="layers-off" class="text-btn" data-i18n="layersOff">All Off</button></span>
         </div>
         <div class="pane-body">
           <input id="layer-filter" type="search" placeholder="Filter" aria-label="Filter layers" data-i18n-placeholder="layerFilterPlaceholder" data-i18n-aria="layerFilterAria">
@@ -426,6 +430,7 @@
   <button role="menuitem" data-kind="tables_xlsx" data-i18n="expTablesXlsx">Tables Excel</button>
   <button role="menuitem" data-kind="drawing_pdf" data-i18n="expDrawingPdf">Vector Drawing PDF</button>
   <button role="menuitem" data-kind="modified_dxf" data-i18n="expModifiedDxf">Modified DXF</button>
+  <button role="menuitem" data-kind="modified_dwg" data-i18n="expModifiedDwg">Modified DWG</button>
   <button role="menuitem" data-kind="lint_xlsx" data-i18n="expLintXlsx">Lint Report Excel</button>
   <button role="menuitem" data-kind="sheets_pdf" data-i18n="expSheetsPdf">Split Sheets PDF</button>
   <button role="menuitem" data-kind="sheets_xlsx" data-i18n="expSheetsXlsx">Sheet Register Excel</button>
@@ -473,6 +478,28 @@
 <dialog id="cmd-palette" aria-label="Commands" data-i18n-aria="paletteAria">
   <input id="cmd-input" placeholder="Command or alias (ZE, DI, FIND …)" aria-label="Commands" data-i18n-placeholder="palettePlaceholder" data-i18n-aria="paletteAria" autocomplete="off">
   <ul id="cmd-list"></ul>
+</dialog>
+<dialog id="layer-mgr" aria-labelledby="layer-mgr-title">
+  <div class="feedback-head">
+    <h2 id="layer-mgr-title" data-i18n="layerMgr">Layer Properties Manager</h2>
+    <form method="dialog"><button class="icon-btn" aria-label="Close" data-i18n-aria="closeAria">×</button></form>
+  </div>
+  <p id="layer-mgr-error" class="feedback-error" role="alert" hidden></p>
+  <div class="layer-mgr-table">
+    <table>
+      <thead>
+        <tr>
+          <th data-i18n="propLayer">Layer</th><th data-i18n="layerOn">On</th><th data-i18n="layerFreeze">Freeze</th>
+          <th data-i18n="propColor">Color</th><th data-i18n="propLineweight">Lineweight</th><th data-i18n="propLinetype">Linetype</th><th></th>
+        </tr>
+      </thead>
+      <tbody id="layer-mgr-rows"></tbody>
+    </table>
+  </div>
+  <form id="layer-new">
+    <input id="layer-new-name" required placeholder="New layer name" aria-label="New layer name" data-i18n-placeholder="layerNewName" data-i18n-aria="layerNewName">
+    <button class="subtle-btn" data-i18n="layerAdd">Add layer</button>
+  </form>
 </dialog>
 <dialog id="feedback-dialog" aria-labelledby="feedback-title">
   <form id="feedback-form" novalidate>
