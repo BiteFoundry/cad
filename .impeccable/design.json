@@ -161,7 +161,7 @@
       },
       {
         "name": "menu-shadow",
-        "value": "0 12px 32px rgb(27 41 59 / 0.16)",
+        "value": "0 6px 16px rgb(27 41 59 / 0.13)",
         "purpose": "Overlay depth for Export menu, Command Palette, and Feedback dialog."
       }
     ],
@@ -199,7 +199,7 @@
       "refersTo": "workflow-tab-active",
       "description": "Centered header switcher exposing Layers, Diff, Takeoff, Attrs, Search, and Inspect.",
       "html": "<nav class=\"ds-wf-seg\"><button class=\"ds-wf-btn\">Layers</button><button class=\"ds-wf-btn is-active\">Diff <span class=\"ds-wf-cnt\">17</span></button><button class=\"ds-wf-btn\">Takeoff <span class=\"ds-wf-cnt\">96㎡</span></button><button class=\"ds-wf-btn\">Attrs</button></nav>",
-      "css": ".ds-wf-seg{display:inline-flex;gap:2px;padding:3px;border-radius:9px;background:rgb(9 15 24 / .36);border:1px solid rgb(255 255 255 / .11);font:500 11.5px/1 'Public Sans',system-ui,sans-serif}.ds-wf-btn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:#9eb3cc;cursor:pointer}.ds-wf-btn:hover{background:rgb(255 255 255 / .08);color:#fff}.ds-wf-btn.is-active{background:#fff;color:#1b293b;font-weight:600;box-shadow:0 1px 3px rgb(0 0 0 / .22)}.ds-wf-cnt{font:600 11px/1 ui-monospace,monospace;padding:2px 5px;border-radius:4px;background:rgb(27 41 59 / .11)}"
+      "css": ".ds-wf-seg{display:inline-flex;gap:1px;padding:2px;border-radius:8px;background:rgb(9 15 24 / .36);font:500 11.5px/1 'Public Sans',system-ui,sans-serif}.ds-wf-btn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:#9eb3cc;cursor:pointer}.ds-wf-btn:hover{background:rgb(255 255 255 / .08);color:#fff}.ds-wf-btn.is-active{background:#fff;color:#1b293b;font-weight:600;box-shadow:0 1px 3px rgb(0 0 0 / .22)}.ds-wf-cnt{font:600 11px/1 ui-monospace,monospace;padding:2px 5px;border-radius:4px;background:rgb(27 41 59 / .11)}"
     },
     {
       "name": "Docked CAD Tool Button",
@@ -215,7 +215,7 @@
       "refersTo": "panel-card",
       "description": "Ledger item pairing a circular numbered badge with a canvas diff callout pin.",
       "html": "<button class=\"ds-jump is-selected\"><span class=\"ds-jump-num\">1</span><span class=\"ds-jump-body\"><span class=\"ds-jump-meta\">TXT A-ANNO</span><span class=\"ds-jump-val\">SLAB REBAR: D13@200 → D13@150 (REV.B)</span></span></button>",
-      "css": ".ds-jump{display:flex;align-items:flex-start;gap:9px;width:270px;padding:8px 9px;border-radius:7px;border:1px solid rgb(194 89 10 / .28);background:rgb(194 89 10 / .08);text-align:left;cursor:pointer;font-family:'Public Sans',system-ui,sans-serif}.ds-jump-num{flex:none;width:21px;height:21px;border-radius:50%;background:#c2590a;color:#fff;font:600 11px/1 ui-monospace,monospace;display:grid;place-items:center}.ds-jump-body{display:flex;flex-direction:column;gap:3px}.ds-jump-meta{font:600 11px/1.2 ui-monospace,monospace;color:#5a6676}.ds-jump-val{font-size:12px;font-weight:500;color:#17202a}"
+      "css": ".ds-jump{display:flex;align-items:flex-start;gap:9px;width:270px;padding:9px 13px;border:0;border-radius:0;background:rgb(194 89 10 / .08);text-align:left;cursor:pointer;font-family:'Public Sans',system-ui,sans-serif}.ds-jump-num{flex:none;width:21px;height:21px;border-radius:50%;background:#c2590a;color:#fff;font:600 11px/1 ui-monospace,monospace;display:grid;place-items:center}.ds-jump-body{display:flex;flex-direction:column;gap:3px}.ds-jump-meta{font:600 11px/1.2 ui-monospace,monospace;color:#5a6676}.ds-jump-val{font-size:12px;font-weight:500;color:#17202a}"
     },
     {
       "name": "Docked AutoCAD Command Bar",
@@ -239,7 +239,7 @@
       "refersTo": "cta-export",
       "description": "High-contrast light CTA in the satin slate-indigo header launching PDF, Excel, and DOCX exports.",
       "html": "<button class=\"ds-export\">Export</button>",
-      "css": ".ds-export{height:28px;padding:0 11px;border:0;border-radius:7px;background:#f8fafc;color:#1b293b;font:600 11.5px/1 'Public Sans',system-ui,sans-serif;cursor:pointer}.ds-export:hover{background:#fff;color:#101926}"
+      "css": ".ds-export{height:28px;padding:0 11px;border:0;border-radius:6px;background:#f8fafc;color:#1b293b;font:600 11.5px/1 'Public Sans',system-ui,sans-serif;cursor:pointer}.ds-export:hover{background:#fff;color:#101926}"
     }
   ],
   "narrative": {

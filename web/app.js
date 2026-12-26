@@ -54,7 +54,7 @@ const AGENT_FOCUS_MS = 3000;
 const AGENT_PULSE_MS = 10000;
 /** How long the agent's 3D camera takes to turn to where it was sent. */
 const AGENT_ORBIT_MS = 450;
-const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff";
+const DEFAULT_TITLE = "BiteFoundry CAD — Browser DWG, DXF, STL & STEP: View, Edit, Diff & AI-Draft";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -375,7 +375,7 @@ function paintGrid() {
   const tab = cur();
   const { cam } = tab;
   $("rot-pill").hidden = cam.rot === 0;
-  setText("rot-pill", `${num((cam.rot * 180) / Math.PI, 1)}° ×`);
+  setText("rot-label", `${num((cam.rot * 180) / Math.PI, 1)}°`);
   $("compass-dial").style.transform = `rotate(${cam.rot}rad)`;
   $("compass").classList.toggle("is-turned", cam.rot !== 0);
   const dpr = window.devicePixelRatio;
@@ -1119,11 +1119,13 @@ async function pickAt(tab, [x, y]) {
   requestPaint();
 }
 
-function chevronIcon() {
-  const icon = svg("svg", { viewBox: "0 0 16 16", class: "chevron", "aria-hidden": "true" });
-  icon.append(svg("path", { d: "M6 3.5 10.5 8 6 12.5" }));
+function strokeIcon(className, d) {
+  const icon = svg("svg", { viewBox: "0 0 16 16", class: className, "aria-hidden": "true" });
+  icon.append(svg("path", { d }));
   return icon;
 }
+const chevronIcon = () => strokeIcon("chevron", "M6 3.5 10.5 8 6 12.5");
+const closeIcon = () => strokeIcon("icon", "M4.5 4.5l7 7M11.5 4.5l-7 7");
 
 function setTool(next) {
   if (cur3d()) {
@@ -4003,7 +4005,7 @@ function renderTabs() {
         el("span", { className: "dirty", title: t("tabDirtyTitle") }),
         el("span", { className: "name", textContent: file }),
         ...(tag ? [el("span", { className: "tag", textContent: tag })] : [])),
-      el("button", { className: "tab-close", disabled: busy, ariaLabel: t("tabCloseAria", { file }), textContent: "×", onclick: () => run(() => closeTab(id)) }));
+      el("button", { className: "tab-close", disabled: busy, ariaLabel: t("tabCloseAria", { file }), onclick: () => run(() => closeTab(id)) }, closeIcon()));
   }));
   $("tabs").querySelector(".tab.is-active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
   pushAgentState();

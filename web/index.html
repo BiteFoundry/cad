@@ -4,18 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="cad-token" content="__CAD_TOKEN__">
-<meta name="description" content="Open DWG and DXF drawings and STL, STEP and IGES 3D models locally in your browser with WebAssembly: revision diff, quantity takeoff, block attributes, defect markup, 3D orbit and measure, and PDF/DOCX/Excel export. Zero server upload.">
+<meta name="description" content="View, edit, diff, and AI-draft DWG, DXF, STL, STEP, IGES and vector PDF locally in your browser with WebAssembly: AutoCAD drafting commands, revision diff and revclouds, KS/AIA/ISO lint, quantity takeoff, 3D orbit, and PDF/DOCX/Excel export. Zero server upload.">
 <link rel="canonical" href="https://bitefoundry.dev/cad/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="BiteFoundry">
-<meta property="og:title" content="BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff">
-<meta property="og:description" content="100% local browser-side DWG, DXF, STL and STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit and measure. No server upload.">
+<meta property="og:title" content="BiteFoundry CAD — Browser DWG, DXF, STL &amp; STEP: View, Edit, Diff &amp; AI-Draft">
+<meta property="og:description" content="100% local browser CAD for DWG, DXF, STL, STEP, IGES and PDF: AutoCAD drafting &amp; edit, revision diff &amp; revclouds, KS/AIA/ISO lint, quantity takeoff, AI agent (BYOK/MCP), and 3D inspect. Zero server upload.">
 <meta property="og:url" content="https://bitefoundry.dev/cad/">
 <meta property="og:image" content="https://bitefoundry.dev/assets/og-bitefoundry.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff">
-<meta name="twitter:description" content="100% local browser-side DWG, DXF, STL and STEP viewer: revision diff, quantity takeoff, block attributes, inspection reports, and 3D orbit and measure. No server upload.">
-<title>BiteFoundry CAD — Browser DWG, DXF, STL and STEP Viewer, Diff and Takeoff</title>
+<meta name="twitter:title" content="BiteFoundry CAD — Browser DWG, DXF, STL &amp; STEP: View, Edit, Diff &amp; AI-Draft">
+<meta name="twitter:description" content="100% local browser CAD for DWG, DXF, STL, STEP, IGES and PDF: AutoCAD drafting &amp; edit, revision diff &amp; revclouds, KS/AIA/ISO lint, quantity takeoff, AI agent (BYOK/MCP), and 3D inspect. Zero server upload.">
+<title>BiteFoundry CAD — Browser DWG, DXF, STL &amp; STEP: View, Edit, Diff &amp; AI-Draft</title>
 <link rel="icon" type="image/svg+xml" href="./favicon.svg">
 <link rel="stylesheet" href="./styles.css">
 <script type="module" src="./app.js"></script>
@@ -123,32 +123,40 @@
         <button id="finish" class="primary" hidden data-i18n="finish">Done</button>
       </div>
       <div id="cad-bar" class="defect-inline" hidden>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button data-cad="L" title="Line" data-i18n-title="cadL">L</button>
-        <button data-cad="PL" title="Polyline" data-i18n-title="cadPL">PL</button>
-        <button data-cad="REC" title="Rectangle" data-i18n-title="cadREC">REC</button>
-        <button data-cad="C" title="Circle" data-i18n-title="cadC">C</button>
-        <button data-cad="A" title="Arc: center, start, end" data-i18n-title="cadA">A</button>
-        <button data-cad="T" title="Text" data-i18n-title="cadT">T</button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button data-cad="M" title="Move" data-i18n-title="cadM">M</button>
-        <button data-cad="CO" title="Copy" data-i18n-title="cadCO">CO</button>
-        <button data-cad="RO" title="Rotate entities" data-i18n-title="cadRO">RO</button>
-        <button data-cad="SC" title="Scale" data-i18n-title="cadSC">SC</button>
-        <button data-cad="MI" title="Mirror" data-i18n-title="cadMI">MI</button>
-        <button data-cad="E" title="Erase" data-i18n-title="cadE">E</button>
-        <select id="cad-modify" data-cad-menu="O TR EX F CHA S X AR J BR MA AL QSELECT" data-label="cadMenuModify" aria-label="Modify" data-i18n-aria="cadMenuModify"></select>
-        <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI DAN REVCLOUD" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
-        <select data-cad-menu="B I ATTEDIT WBLOCK PU AUDIT" data-label="cadBlocks" aria-label="Blocks" data-i18n-aria="cadBlocks"></select>
-        <button data-cad="PR" title="Properties (Ctrl+1)" data-i18n-title="cadPR">PR</button>
-        <button data-cad="LA" title="Layer Properties Manager" data-i18n-title="layerMgr">LA</button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button id="cad-undo" data-cad="U" title="Undo edit (Ctrl+Z)" data-i18n-title="cadU" data-i18n="cadUndo">Undo</button>
-        <button id="cad-redo" data-cad="REDO" title="Redo edit (Ctrl+Y)" data-i18n-title="cadREDO" data-i18n="cadRedo">Redo</button>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <button id="cad-osnap" data-cad-toggle="F3" aria-pressed="true" title="Object snap (F3)" data-i18n-title="cadOsnap">F3 OSNAP</button>
-        <button id="cad-ortho" data-cad-toggle="F8" aria-pressed="false" title="Ortho (F8)" data-i18n-title="cadOrtho">F8 ORTHO</button>
-        <button id="cad-polar" data-cad-toggle="F10" aria-pressed="false" title="Polar tracking (F10): 15°, 30°, 45°, 90°" data-i18n-title="cadPolar">F10 POLAR</button>
+        <div class="cad-grp" role="group" aria-label="Draw" data-i18n-aria="cadGroupDraw">
+          <button data-cad="L" title="Line" data-i18n-title="cadL"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3"/></svg><span class="cad-alias">L</span></button>
+          <button data-cad="PL" title="Polyline" data-i18n-title="cadPL"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 12.5 6 5l4 5.5 3.5-7"/></svg><span class="cad-alias">PL</span></button>
+          <button data-cad="REC" title="Rectangle" data-i18n-title="cadREC"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11v7h-11z"/></svg><span class="cad-alias">REC</span></button>
+          <button data-cad="C" title="Circle" data-i18n-title="cadC"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.25"/></svg><span class="cad-alias">C</span></button>
+          <button data-cad="A" title="Arc: center, start, end" data-i18n-title="cadA"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.75 12a7.6 7.6 0 0 1 10.5 0"/></svg><span class="cad-alias">A</span></button>
+          <button data-cad="T" title="Text" data-i18n-title="cadT"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5v-1h9v1M8 3.5v9M6.25 12.5h3.5"/></svg><span class="cad-alias">T</span></button>
+        </div>
+        <div class="cad-grp" role="group" aria-label="Modify" data-i18n-aria="cadMenuModify">
+          <button data-cad="M" title="Move" data-i18n-title="cadM"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12M6.25 3.75 8 2l1.75 1.75M6.25 12.25 8 14l1.75-1.75M3.75 6.25 2 8l1.75 1.75M12.25 6.25 14 8l-1.75 1.75"/></svg><span class="cad-alias">M</span></button>
+          <button data-cad="CO" title="Copy" data-i18n-title="cadCO"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3"/></svg><span class="cad-alias">CO</span></button>
+          <button data-cad="RO" title="Rotate entities" data-i18n-title="cadRO"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3"/></svg><span class="cad-alias">RO</span></button>
+          <button data-cad="SC" title="Scale" data-i18n-title="cadSC"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.5h5v5h-5zM5 5.5v-3h8.5V11h-3M8.5 7.5l2.5-2.5M8.75 5H11v2.25"/></svg><span class="cad-alias">SC</span></button>
+          <button data-cad="MI" title="Mirror" data-i18n-title="cadMI"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M5.5 4.5v7l-3.5 0zM10.5 4.5v7l3.5 0z"/></svg><span class="cad-alias">MI</span></button>
+          <button data-cad="E" title="Erase" data-i18n-title="cadE"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 13 2.75 9.75l6.5-6.5 4 4L7.5 13zM6 6.5l4 4M7.5 13h6"/></svg><span class="cad-alias">E</span></button>
+        </div>
+        <div class="cad-menus">
+          <select id="cad-modify" data-cad-menu="O TR EX F CHA S X AR J BR MA AL QSELECT" data-label="cadMenuModify" aria-label="Modify" data-i18n-aria="cadMenuModify"></select>
+          <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI DAN REVCLOUD" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
+          <select data-cad-menu="B I ATTEDIT WBLOCK PU AUDIT" data-label="cadBlocks" aria-label="Blocks" data-i18n-aria="cadBlocks"></select>
+        </div>
+        <div class="cad-grp" role="group" aria-label="Properties" data-i18n-aria="inspectorAria">
+          <button data-cad="PR" title="Properties (Ctrl+1)" data-i18n-title="cadPR"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h5M10.5 4.5h3M2.5 11.5h3M8.5 11.5h5"/><circle cx="9" cy="4.5" r="1.5"/><circle cx="7" cy="11.5" r="1.5"/></svg><span class="cad-alias">PR</span></button>
+          <button data-cad="LA" title="Layer Properties Manager" data-i18n-title="layerMgr"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 14 6 8 9.5 2 6zM2.5 9.25 8 12.5l5.5-3.25"/></svg><span class="cad-alias">LA</span></button>
+        </div>
+        <div class="cad-grp" role="group" aria-label="Edit history" data-i18n-aria="cadGroupHistory">
+          <button id="cad-undo" data-cad="U" title="Undo edit (Ctrl+Z)" data-i18n-title="cadU"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3 2.5 6l3 3M2.5 6H10a3.5 3.5 0 0 1 0 7H6"/></svg><span class="sr-only" data-i18n="cadUndo">Undo</span></button>
+          <button id="cad-redo" data-cad="REDO" title="Redo edit (Ctrl+Y)" data-i18n-title="cadREDO"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3l3 3-3 3M13.5 6H6a3.5 3.5 0 0 0 0 7h4"/></svg><span class="sr-only" data-i18n="cadRedo">Redo</span></button>
+        </div>
+        <div class="cad-grp" role="group" aria-label="Drafting aids" data-i18n-aria="cadGroupAids">
+          <button id="cad-osnap" data-cad-toggle="F3" aria-pressed="true" title="Object snap (F3)" data-i18n-title="cadOsnap">F3 OSNAP</button>
+          <button id="cad-ortho" data-cad-toggle="F8" aria-pressed="false" title="Ortho (F8)" data-i18n-title="cadOrtho">F8 ORTHO</button>
+          <button id="cad-polar" data-cad-toggle="F10" aria-pressed="false" title="Polar tracking (F10): 15°, 30°, 45°, 90°" data-i18n-title="cadPolar">F10 POLAR</button>
+        </div>
       </div>
       <div id="dock-3d" class="tool-grp" hidden>
         <button class="tool-btn" data-tool="orbit" aria-pressed="true" aria-label="Orbit, Shift+drag pans" title="Orbit, Shift+drag pans" data-i18n-aria="toolOrbit" data-i18n-title="toolOrbit">
@@ -186,7 +194,7 @@
       </div>
     </div>
     <div class="tool-right">
-      <span id="tool-hint" hidden data-i18n="measureHint">Click points (OSNAP active) — Enter to finish</span>
+      <span id="tool-hint" hidden data-i18n="measureHint">Click points with OSNAP, then Enter to finish</span>
       <div class="diff-ctx" id="diff-group" hidden>
         <span id="diff-counts"></span>
         <button id="diff-toggle" class="chip-btn" aria-pressed="true" data-i18n="diffToggle">Diff</button>
@@ -317,21 +325,21 @@
         <header>
           <span class="agent-dot"></span><b data-i18n="agentViewTitle">Agent View</b><output id="agent-pip-hud"></output>
           <button id="agent-pip-pov" class="text-btn" data-agent-view="pov" title="Follow the agent in the main view" data-i18n-title="agentPovTitle">POV</button>
-          <button id="agent-pip-close" class="text-btn" data-agent-view="off" aria-label="Hide Agent View" title="Hide Agent View" data-i18n-aria="agentPipClose" data-i18n-title="agentPipClose">×</button>
+          <button id="agent-pip-close" class="icon-btn" data-agent-view="off" aria-label="Hide Agent View" title="Hide Agent View" data-i18n-aria="agentPipClose" data-i18n-title="agentPipClose"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg></button>
         </header>
         <canvas id="agent-pip-canvas"></canvas>
         <p id="agent-pip-caption"></p>
       </aside>
       <div id="agent-pov" hidden><span data-i18n="agentPovBanner">Agent POV</span><button class="subtle-btn" data-agent-view="pip" data-i18n="agentBackToPip">Back to PiP</button></div>
       <aside id="byok-drawer" class="wasm-only" hidden aria-label="AI Agent (BYOK)" data-i18n-aria="byokTitle">
-        <header><b data-i18n="byokTitle">AI Agent (BYOK)</b><button id="byok-speed" type="button" class="text-btn" aria-pressed="true" data-i18n="byokSpeedLive">Live</button><button id="byok-close" class="text-btn" aria-label="Close" data-i18n-aria="closeAria">×</button></header>
+        <header><b data-i18n="byokTitle">AI Agent (BYOK)</b><button id="byok-speed" type="button" class="text-btn" aria-pressed="true" data-i18n="byokSpeedLive">Live</button><button id="byok-close" class="icon-btn" aria-label="Close" data-i18n-aria="closeAria"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg></button></header>
         <div class="byok-fields" id="byok-fields">
           <input id="byok-key" type="password" autocomplete="off" placeholder="Paste API key to load models" aria-label="API key" data-i18n-placeholder="byokKey" data-i18n-aria="byokKey">
           <select id="byok-provider" hidden aria-label="Provider" data-i18n-aria="byokProvider"></select>
           <select id="byok-model" hidden aria-label="Model" data-i18n-aria="byokModel"></select>
         </div>
         <p class="hint" id="byok-note" data-i18n="byokNote">Enter an API key to list callable models automatically. The key stays in this tab only.</p>
-        <button id="byok-to-mcp" type="button" class="quiet-link inline-btn byok-mcp-link" data-i18n="byokToMcp">Using Claude, Codex, or Cursor? Connect via MCP →</button>
+        <button id="byok-to-mcp" type="button" class="quiet-link inline-btn byok-mcp-link"><span data-i18n="byokToMcp">Using Claude, Codex, or Cursor? Connect via MCP</span><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg></button>
         <ol id="byok-log"></ol>
         <form id="byok-form">
           <input id="byok-prompt" type="text" autocomplete="off" placeholder="Ask about the open drawing or model" aria-label="Ask about the open drawing or model" data-i18n-placeholder="byokPrompt" data-i18n-aria="byokPrompt">
@@ -354,32 +362,28 @@
         <div class="start-grid">
           <div class="start-col">
             <h1 data-i18n="emptyTitle">Open a drawing or 3D model</h1>
-            <p class="start-sub" data-i18n="emptySubtitle">Inspect DWG, DXF, STL, STEP and IGES files locally with AutoCAD shortcuts, revision diff, quantity takeoff, and field reports.</p>
+            <p class="start-sub" data-i18n="emptySubtitle">View, edit, diff, and AI-draft DWG, DXF, STL, STEP, IGES and PDF files locally with AutoCAD commands, KS/AIA/ISO lint, revclouds, quantity takeoff, and field reports.</p>
             <div class="start-actions">
               <button class="start-action is-primary" data-open="file">
+                <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M9 2H4.5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V5.5zM9 2v3.5h3.5"/></svg>
                 <span class="sa-title" data-i18n="emptyOpen">Open drawing or 3D file</span>
-                <span class="sa-desc" data-i18n="startOpenDesc">DWG, DXF, STL, STEP, IGES, PDF, SCR — drop anywhere</span>
+                <span class="sa-desc" data-i18n="startOpenDesc">DWG, DXF, STL, STEP, IGES, PDF or SCR. Drop files anywhere.</span>
               </button>
               <button class="start-action" data-open="compare">
+                <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h7v9h-7zM11.5 4.5h2v9h-7v-2"/></svg>
                 <span class="sa-title" data-i18n="emptyCompare">Compare two drawings</span>
                 <span class="sa-desc" data-i18n="startCompareDesc">Geometric and text/dimension revision diff</span>
               </button>
               <button class="start-action" data-open="folder">
+                <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>
                 <span class="sa-title" data-i18n="emptyFolder">Open drawing folder</span>
                 <span class="sa-desc" data-i18n="startFolderDesc">Cross-sheet block attributes and text search</span>
               </button>
               <button class="start-action" id="new-blank">
+                <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h11v11h-11zM8 5.5v5M5.5 8h5"/></svg>
                 <span class="sa-title" data-i18n="startBlank">New blank drawing</span>
                 <span class="sa-desc" data-i18n="startBlankDesc">Draw with LINE, CIRCLE and object snap, then export DXF</span>
               </button>
-            </div>
-            <div class="empty-note wasm-only">
-              <span data-i18n="emptyNote">All files stay in your browser with zero server upload.</span>
-              <span class="empty-links"><a class="quiet-link" href="/" data-nav-home>BiteFoundry</a><button type="button" class="quiet-link inline-btn" data-open-feedback data-i18n="feedbackBtn">Feedback</button></span>
-            </div>
-            <div class="empty-legal">
-              <span data-i18n="trademarkDisclaimer">AutoCAD and DWG are trademarks of Autodesk, Inc. Not affiliated with Autodesk.</span>
-              <a class="quiet-link" href="./THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener" data-i18n="noticesLink">Licenses</a>
             </div>
           </div>
           <div class="start-col start-samples wasm-only">
@@ -387,7 +391,7 @@
             <div class="sample-list">
               <button class="sample-item" data-sample="diff">
                 <span class="si-top"><b data-i18n="sampleDiff">Revision diff</b><span class="si-fmt">DXF DIFF</span></span>
-                <span class="si-desc" data-i18n="sampleDiffDesc">2F office Rev.A to Rev.B — added door, moved wall, slab rebar changes</span>
+                <span class="si-desc" data-i18n="sampleDiffDesc">2F office, Rev.A to Rev.B: added door, moved wall, slab rebar changes</span>
               </button>
               <button class="sample-item" data-sample="bridge">
                 <span class="si-top"><b data-i18n="sampleBridge">Bridge inspection</b><span class="si-fmt">MARKUP</span></span>
@@ -399,16 +403,26 @@
               </button>
               <button class="sample-item" data-sample="sheets">
                 <span class="si-top"><b data-i18n="sampleSheets">Multi-sheet &amp; Lint</b><span class="si-fmt">SHEETS</span></span>
-                <span class="si-desc" data-i18n="sampleSheetsDesc">Three A1 frames in Model Space — sheet detection, split PDF, sheet register, and lint findings</span>
+                <span class="si-desc" data-i18n="sampleSheetsDesc">Three A1 frames in Model Space: sheet detection, split PDF, sheet register, and lint findings</span>
               </button>
               <button class="sample-item" data-sample="dwg">
                 <span class="si-top"><b data-i18n="sampleDwg">Real DWG</b><span class="si-fmt">AC1032</span></span>
-                <span class="si-desc" data-i18n="sampleDwgDesc">Ground.dwg — 26 layers, blocks, hatches, and layer takeoff</span>
+                <span class="si-desc" data-i18n="sampleDwgDesc">Ground.dwg with 26 layers, blocks, hatches, and layer takeoff</span>
               </button>
               <button class="sample-item" data-sample="step">
                 <span class="si-top"><b data-i18n="sampleStep">3D STEP model</b><span class="si-fmt">STEP 3D</span></span>
-                <span class="si-desc" data-i18n="sampleStepDesc">demo-bracket.step — WebGL2 orbit, crease edges, and 3D measurement</span>
+                <span class="si-desc" data-i18n="sampleStepDesc">demo-bracket.step with WebGL2 orbit, crease edges, and 3D measurement</span>
               </button>
+            </div>
+          </div>
+          <div class="start-foot">
+            <div class="empty-note wasm-only">
+              <span data-i18n="emptyNote">All files stay in your browser with zero server upload.</span>
+              <span class="empty-links"><a class="quiet-link" href="/" data-nav-home>BiteFoundry</a><button type="button" class="quiet-link inline-btn" data-open-feedback data-i18n="feedbackBtn">Feedback</button></span>
+            </div>
+            <div class="empty-legal">
+              <span data-i18n="trademarkDisclaimer">AutoCAD and DWG are trademarks of Autodesk, Inc. Not affiliated with Autodesk.</span>
+              <a class="quiet-link" href="./THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener" data-i18n="noticesLink">Licenses</a>
             </div>
           </div>
         </div>
@@ -427,7 +441,7 @@
     <output id="coords"></output>
     <button id="grid-pill" type="button" class="status-pill" hidden><span data-i18n="dockGrid">Grid</span> <b id="grid-step"></b></button>
     <span id="osnap-pill" class="status-pill is-on" hidden data-i18n="osnapStatus">OSNAP END/MID</span>
-    <button id="rot-pill" class="status-pill is-turn" hidden aria-label="Reset rotation" title="Reset rotation" data-i18n-aria="rotReset" data-i18n-title="rotReset"></button>
+    <button id="rot-pill" class="status-pill is-turn" hidden aria-label="Reset rotation" title="Reset rotation" data-i18n-aria="rotReset" data-i18n-title="rotReset"><span id="rot-label"></span><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg></button>
     <span id="iso-pill" class="status-pill" hidden><span data-i18n="isoLabel">Isolated</span> <b id="iso-name"></b><button id="iso-clear" class="text-btn" data-i18n="isoClear">Clear</button></span>
     <span id="folder-badge" hidden></span>
     <span class="status-right">
@@ -481,7 +495,7 @@
   </div>
   <div id="agent-connect">
     <p class="hint" id="mcp-connect-lead" data-i18n="mcpConnectLead">Auto-configure installed AI clients in one command, or pick a client:</p>
-    <p class="agent-row wasm-only"><code>npx -y @bitefoundry/cad setup</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
+    <p class="agent-row wasm-only"><code>npx -y @bitefoundry/cad@latest setup</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
     <nav id="mcp-clients" class="mcp-tabs" aria-label="AI client">
       <button type="button" data-mcp-client="claude-code" aria-pressed="true">Claude Code</button>
       <button type="button" data-mcp-client="codex" aria-pressed="false">Codex</button>
@@ -498,7 +512,7 @@
     </p>
     <p class="hint" id="mcp-extra-hint" hidden></p>
     <p class="hint wasm-only" data-i18n="mcpWatchHint">Or launch a live browser viewer so you can watch your AI inspect &amp; edit:</p>
-    <p class="agent-row wasm-only"><code>npx @bitefoundry/cad serve --open --mcp-allow-write</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
+    <p class="agent-row wasm-only"><code>npx -y @bitefoundry/cad@latest serve --open --mcp-allow-write</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
   </div>
   <button id="byok-open" class="subtle-btn wasm-only" data-i18n="byokOpen">Open AI Agent (BYOK)</button>
   <h2 data-i18n="agentRecent">Recent activity</h2>
@@ -514,7 +528,7 @@
 <dialog id="layer-mgr" aria-labelledby="layer-mgr-title">
   <div class="feedback-head">
     <h2 id="layer-mgr-title" data-i18n="layerMgr">Layer Properties Manager</h2>
-    <form method="dialog"><button class="icon-btn" aria-label="Close" data-i18n-aria="closeAria">×</button></form>
+    <form method="dialog"><button class="icon-btn" aria-label="Close" data-i18n-aria="closeAria"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg></button></form>
   </div>
   <p id="layer-mgr-error" class="feedback-error" role="alert" hidden></p>
   <div class="layer-mgr-table">
@@ -537,7 +551,7 @@
   <form id="feedback-form" novalidate>
     <div class="feedback-head">
       <h2 id="feedback-title" data-i18n="feedbackTitle">Send feedback</h2>
-      <button type="button" id="feedback-close" class="icon-btn" aria-label="Close" data-i18n-aria="closeAria">×</button>
+      <button type="button" id="feedback-close" class="icon-btn" aria-label="Close" data-i18n-aria="closeAria"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg></button>
     </div>
     <label class="field">
       <span data-i18n="feedbackCatLabel">Category</span>
