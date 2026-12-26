@@ -27,11 +27,11 @@ use smol_str::{SmolStr, format_smolstr};
 use crate::hatch_pat::HatchPatternLineDef;
 use crate::linetype::{LinetypeDef, effective_ltscale};
 use crate::model::{
-    AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EmbeddedImage,
-    EntityKind, HatchEdge, HatchLoop, HatchStyle, InfiniteLine, LayerDef, LayoutSpace,
-    LayoutViewport, LineTypeSpec, LineWeightSpec, LinetypeId, NativeTable, PlotStyleBinding,
-    RawStyle, ResolvedLineType, Rgba, TableCell, TableMerge, TextAlign, TextStyleDef, Unit,
-    UnresolvedXref,
+    AttDefInfo, AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle,
+    EmbeddedImage, EntityKind, HatchEdge, HatchLoop, HatchStyle, InfiniteLine, LayerDef,
+    LayoutSpace, LayoutViewport, LineTypeSpec, LineWeightSpec, LinetypeId, NativeTable,
+    PlotStyleBinding, RawStyle, ResolvedLineType, Rgba, TableCell, TableMerge, TextAlign,
+    TextStyleDef, Unit, UnresolvedXref,
 };
 use crate::spatial::{Aabb, Affine2d, InsertGrid, Point, resolve_effective_style};
 
@@ -131,6 +131,15 @@ pub fn translate_document(
         prefix: "",
         host: &mut host,
     };
+    for entity in doc.model_space_entities() {
+        if let EntityType::Insert(i) = entity {
+            drawing.attribute_owners.extend(
+                i.attributes
+                    .iter()
+                    .map(|a| (a.common.handle.value(), i.common.handle.value())),
+            );
+        }
+    }
     let model = translator.block_entities(MODEL_SPACE);
     let model_attrs = model.attrs;
     drawing.entities = model.entities;
@@ -167,7 +176,9 @@ pub fn translate_document(
             let viewports = doc
                 .entities_in_block(&b.name)
                 .filter_map(|e| match e {
-                    EntityType::Viewport(vp) => translator.viewport(vp, &layer_names),
+                    EntityType::Viewport(vp) => {
+                        translator.viewport(vp, &layer_names, &space.entities)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -181,6 +192,15 @@ pub fn translate_document(
                 viewports,
                 plot_style_sheet: sheet.filter(|s| !s.is_empty()).map(SmolStr::new),
                 paper_units_inches,
+                paper_bbox: tab.and_then(|l| {
+                    let ((x, y), (u, v)) = (l.min_limits, l.max_limits);
+                    if u > x && v > y {
+                        Some(Aabb::new(x, y, u, v))
+                    } else {
+                        (l.paper_width > 0. && l.paper_height > 0.)
+                            .then(|| Aabb::new(0., 0., l.paper_width, l.paper_height))
+                    }
+                }),
                 has_draworder: space.has_draworder,
                 infinite_entities: space.infinite,
                 ..LayoutSpace::default()
@@ -365,6 +385,7 @@ impl Host<'_> {
                     LineWeight::Value(v) => f32::from(v) / 100.0,
                     _ => DEFAULT_LINEWEIGHT_MM,
                 },
+                linetype_name: Some(scoped(prefix, &l.line_type.to_ascii_uppercase())),
                 linetype: resolve_linetype(&l.line_type),
                 linetype_id,
                 plot_style: plot_style.cloned(),
@@ -396,6 +417,22 @@ impl Host<'_> {
             self.blocks.push(BlockDef {
                 name: scoped(prefix, &b.name),
                 base_point: xy(b.base_point),
+                is_xref: !prefix.is_empty()
+                    || b.flags.is_xref
+                    || b.flags.is_xref_overlay
+                    || !b.xref_path.is_empty(),
+                attdefs: doc
+                    .entities_in_block(&b.name)
+                    .filter_map(|e| match e {
+                        EntityType::AttributeDefinition(a) => Some(AttDefInfo {
+                            tag: a.tag.clone(),
+                            prompt: a.prompt.clone(),
+                            default_value: a.default_value.clone(),
+                            invisible: a.flags.invisible,
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
                 ..BlockDef::default()
             });
             self.block_attrs.push(Vec::new());
@@ -943,6 +980,7 @@ impl Translator<'_, '_> {
         &self,
         vp: &Viewport,
         layer_names: &BTreeMap<Handle, SmolStr>,
+        paper: &[CadEntity],
     ) -> Option<LayoutViewport> {
         let is_positive = |v: f64| v.is_finite() && v > 0.0;
         let is_finite = |p: Point| p.x.is_finite() && p.y.is_finite();
@@ -960,16 +998,43 @@ impl Translator<'_, '_> {
             && is_finite(target)
             && vp.twist_angle.is_finite();
         let scale = vp.height / vp.view_height;
+        let clip_polygon = (vp.status.non_rectangular_clipping
+            && !vp.clip_boundary_handle.is_null())
+        .then(|| {
+            let e = paper
+                .iter()
+                .find(|e| e.handle == vp.clip_boundary_handle.value())?;
+            let (mut points, _) = crate::render::flatten_curve(
+                &e.kind,
+                Affine2d::IDENTITY,
+                vp.height * 0.0005,
+                &mut vec![],
+            )?;
+            if points.len() > 1 && points[0].dist(points[points.len() - 1]) <= vp.height * 1e-10 {
+                points.pop();
+            }
+            (points.len() >= 3).then_some(points)
+        })
+        .flatten();
         Some(LayoutViewport {
+            view_center,
+            view_height: vp.view_height,
+            scale,
+            twist_deg: vp.twist_angle.to_degrees(),
+            locked: vp.status.locked,
             handle: vp.common.handle.value(),
             style: self.style(&vp.common),
             visible: !vp.common.invisible,
-            clip_rect: Aabb::new(
-                center.x - half_w,
-                center.y - half_h,
-                center.x + half_w,
-                center.y + half_h,
-            ),
+            clip_rect: clip_polygon
+                .as_ref()
+                .and_then(|p| Aabb::from_points(p.iter().copied()))
+                .unwrap_or(Aabb::new(
+                    center.x - half_w,
+                    center.y - half_h,
+                    center.x + half_w,
+                    center.y + half_h,
+                )),
+            clip_polygon,
             // WCS to DCS (about the target, twisted), then DCS to the paper.
             model_to_paper: Affine2d::from_insert(Point::ZERO, target, 1.0, 1.0, vp.twist_angle)
                 .then(Affine2d::from_insert(
@@ -1020,6 +1085,8 @@ impl Translator<'_, '_> {
                 LineWeight::Value(v) => LineWeightSpec::Mm(f32::from(v) / 100.0),
             },
             linetype,
+            linetype_name: matches!(linetype, LineTypeSpec::Resolved(_))
+                .then(|| scoped(self.prefix, &common.linetype.to_ascii_uppercase())),
             linetype_id,
             linetype_scale: effective_ltscale(self.host.ltscale, common.linetype_scale),
             plot_style: match (common.plotstyle_flags, common.plotstyle_handle) {

@@ -89,6 +89,7 @@ fn layer(d: &mut Drawing, name: &str, color: Rgba, on: bool) {
         linetype: ResolvedLineType::Center,
         on,
         frozen: false,
+        linetype_name: None,
         linetype_id: None,
         plot_style: None,
     };
@@ -750,6 +751,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
         aci: None,
         lineweight: LineWeightSpec::ByBlock,
         linetype: LineTypeSpec::ByBlock,
+        linetype_name: None,
         linetype_id: None,
         linetype_scale: 1.0,
         plot_style: PlotStyleBinding::ByBlock,
@@ -798,6 +800,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                     aci: Some(1),
                     lineweight: LineWeightSpec::Mm(0.7),
                     linetype: LineTypeSpec::Resolved(ResolvedLineType::Hidden),
+                    linetype_name: None,
                     linetype_id: None,
                     linetype_scale: 1.0,
                     plot_style: PlotStyleBinding::Named("Heavy".into()),
@@ -823,6 +826,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                 lineweight_mm,
                 linetype,
                 visible,
+                linetype_name: None,
                 linetype_id: None,
                 linetype_scale: 1.0,
                 plot_style: plot.map(Into::into),
@@ -861,6 +865,14 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                 (true, None)
             ),
         ]
+    );
+    d.layers.get_mut("WALL").unwrap().linetype_name = Some("DASH-CENTER".into());
+    d.entities[0].style.linetype_name = Some("HIDDEN2".into());
+    let leaves = all_leaves(&d);
+    assert_eq!(leaves[0].style.linetype_name.as_deref(), Some("HIDDEN2"));
+    assert_eq!(
+        leaves[1].style.linetype_name.as_deref(),
+        Some("DASH-CENTER")
     );
     // Hiding the outer INSERT's layer hides everything below it.
     d.layers.get_mut("WALL").unwrap().frozen = true;

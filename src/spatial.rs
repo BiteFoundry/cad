@@ -701,6 +701,11 @@ pub fn resolve_effective_style(
             LineWeightSpec::ByBlock => parent.map_or(DEFAULT_LINEWEIGHT_MM, |p| p.lineweight_mm),
         },
         linetype,
+        linetype_name: match raw.linetype {
+            LineTypeSpec::Resolved(_) => raw.linetype_name.clone(),
+            LineTypeSpec::ByLayer => def.and_then(|l| l.linetype_name.clone()),
+            LineTypeSpec::ByBlock => parent.and_then(|p| p.linetype_name.clone()),
+        },
         linetype_id,
         linetype_scale: raw.linetype_scale,
         plot_style: match &raw.plot_style {

@@ -432,6 +432,7 @@ fn leaf(kind: EntityKind, linetype: ResolvedLineType) -> DiffLeaf {
             lineweight_mm: 0.25,
             linetype,
             visible: true,
+            linetype_name: None,
             linetype_id: None,
             linetype_scale: 1.0,
             plot_style: None,

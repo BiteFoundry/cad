@@ -95,6 +95,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
             linetype: ResolvedLineType::Solid,
             on,
             frozen: false,
+            linetype_name: None,
             linetype_id: None,
             plot_style: None,
         };
@@ -111,6 +112,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
                 aci: None,
                 lineweight: LineWeightSpec::Mm(1.0),
                 linetype: LineTypeSpec::Resolved(ResolvedLineType::Solid),
+                linetype_name: None,
                 linetype_id: None,
                 linetype_scale: 1.0,
                 ..RawStyle::default()
@@ -139,6 +141,7 @@ fn diff_leaf(layer: &str, kind: EntityKind) -> DiffLeaf {
             lineweight_mm: 1.0,
             linetype: ResolvedLineType::Solid,
             visible: true,
+            linetype_name: None,
             linetype_id: None,
             linetype_scale: 1.0,
             plot_style: None,
@@ -803,6 +806,12 @@ fn cadv_layout_cuts_model_space_at_its_viewport_below_the_sheet() {
     // Model Space at 1:2 from the paper point (100, 100), seen through x 110..140, y 95..130.
     let frame = Aabb::new(110.0, 95.0, 140.0, 130.0);
     let viewport = LayoutViewport {
+        clip_polygon: None,
+        view_center: Point::ZERO,
+        view_height: 1.,
+        scale: 1.,
+        twist_deg: 0.,
+        locked: false,
         handle: 0x90,
         style: RawStyle {
             layer: SmolStr::new("VP"),
@@ -962,6 +971,12 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
         name: SmolStr::new("Sheet"),
         tab_order: 1,
         viewports: vec![LayoutViewport {
+            clip_polygon: None,
+            view_center: Point::ZERO,
+            view_height: 1.,
+            scale: 1.,
+            twist_deg: 0.,
+            locked: false,
             handle: 10,
             style: RawStyle {
                 layer: SmolStr::new("VP"),

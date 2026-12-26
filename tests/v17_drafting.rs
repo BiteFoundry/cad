@@ -676,7 +676,7 @@ fn cad_edit_writes_a_new_dwg_file_and_replaces_none() {
         .unwrap();
     let ops = &tool["inputSchema"]["properties"]["operations"];
     let named = ops["items"]["properties"]["op"]["enum"].as_array().unwrap();
-    assert_eq!(named.len(), 34, "{named:?}");
+    assert_eq!(named.len(), 48, "{named:?}");
     let described = ops["description"].as_str().unwrap();
     for op in [
         "offset",
@@ -698,6 +698,20 @@ fn cad_edit_writes_a_new_dwg_file_and_replaces_none() {
         "set_properties",
         "upsert_layer",
         "delete_layer",
+        "create_block",
+        "insert_block",
+        "edit_attributes",
+        "add_dim_angular",
+        "align",
+        "purge",
+        "audit",
+        "add_layout",
+        "copy_layout",
+        "rename_layout",
+        "delete_layout",
+        "add_viewport",
+        "edit_viewport",
+        "set_viewport_layers",
     ] {
         assert!(named.contains(&json!(op)), "{op}");
         assert!(described.contains(&format!("{op}{{")), "{op}");

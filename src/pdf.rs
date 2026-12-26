@@ -240,7 +240,14 @@ pub(crate) fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Shee
         passes: vec![Pass {
             clip: None,
             clip_pad_pt: 0.0,
-            rays: rays(drawing, space, bbox, Affine2d::IDENTITY, &opts.plot_style),
+            rays: rays(
+                drawing,
+                space,
+                bbox,
+                Affine2d::IDENTITY,
+                &opts.plot_style,
+                None,
+            ),
             shapes,
             frame: None,
         }],
@@ -285,10 +292,17 @@ pub(crate) fn clipped_model_sheet<'a>(
         unit: drawing.unit,
         bbox: clip,
         passes: vec![Pass {
-            clip: Some(clip),
+            clip: Some(ClipRegion::Rect(clip)),
             // The border stroke is centered on the frame: its outer half stays.
             clip_pad_pt: 0.5,
-            rays: rays(drawing, space, clip, Affine2d::IDENTITY, &opts.plot_style),
+            rays: rays(
+                drawing,
+                space,
+                clip,
+                Affine2d::IDENTITY,
+                &opts.plot_style,
+                None,
+            ),
             shapes,
             frame: None,
         }],
@@ -317,9 +331,12 @@ fn rays(
     bounds: Aabb,
     to_sheet: Affine2d,
     plot_style: &PlotStyleSpec,
+    vp: Option<&crate::model::LayoutViewport>,
 ) -> Vec<((Point, Point), Pen)> {
     let lines = infinite_lines(drawing, entities, lines, bounds);
-    let seen = lines.iter().filter(|(_, style)| style.visible);
+    let seen = lines
+        .iter()
+        .filter(|(_, style)| style.visible && vp.is_none_or(|v| !v.is_layer_frozen(&style.layer)));
     seen.filter_map(|(kind, style)| match kind {
         EntityKind::Line { a, b } => Some((
             (to_sheet.apply(*a), to_sheet.apply(*b)),
@@ -428,14 +445,19 @@ pub(crate) fn layout_sheet<'a>(
                 model_view,
                 vp.model_to_paper,
                 &opts.plot_style,
+                Some(vp),
             );
         }
         let style = spatial::resolve_effective_style(drawing, &vp.style, None);
-        let frame = (vp.visible && style.visible)
+        let frame = (vp.clip_polygon.is_none() && vp.visible && style.visible)
             .then(|| (vp.clip_rect, plot_pen(&style, &opts.plot_style)));
         if !shapes.is_empty() || !model_rays.is_empty() || frame.is_some() {
             passes.push(Pass {
-                clip: vp.active.then_some(vp.clip_rect),
+                clip: vp.active.then(|| {
+                    vp.clip_polygon
+                        .clone()
+                        .map_or(ClipRegion::Rect(vp.clip_rect), ClipRegion::Polygon)
+                }),
                 clip_pad_pt: 0.0,
                 rays: model_rays,
                 shapes,
@@ -456,7 +478,14 @@ pub(crate) fn layout_sheet<'a>(
     passes.push(Pass {
         clip: None,
         clip_pad_pt: 0.0,
-        rays: rays(drawing, space, bounds, Affine2d::IDENTITY, &opts.plot_style),
+        rays: rays(
+            drawing,
+            space,
+            bounds,
+            Affine2d::IDENTITY,
+            &opts.plot_style,
+            None,
+        ),
         shapes,
         frame: None,
     });
@@ -737,10 +766,23 @@ impl Field {
     }
 }
 
-/// Shapes drawn together, inside the rectangle `clip` when there is one, with an optional
+enum ClipRegion {
+    Rect(Aabb),
+    Polygon(Vec<Point>),
+}
+impl ClipRegion {
+    fn bounds(&self) -> Aabb {
+        match self {
+            Self::Rect(r) => *r,
+            Self::Polygon(p) => Aabb::from_points(p.iter().copied()).unwrap_or(Aabb::EMPTY),
+        }
+    }
+}
+
+/// Shapes drawn together, inside the `clip` when there is one, with an optional
 /// viewport border stroked right after the clipped pass (under direct Paper Space entities).
 struct Pass<'a> {
-    clip: Option<Aabb>,
+    clip: Option<ClipRegion>,
     /// Widens `clip` on the page, in points.
     clip_pad_pt: f64,
     /// The XLINEs and RAYs of the pass, cut where they are printed up to, under its `shapes`.
@@ -853,7 +895,7 @@ impl Sheet<'_> {
                     let on_page = |clip| to_page.apply_aabb(clip).expand(pass.clip_pad_pt);
                     let view = View {
                         to_page,
-                        clip: pass.clip,
+                        clip: pass.clip.as_ref().map(ClipRegion::bounds),
                         ordered: self.ordered,
                     };
                     let mut draw = |surface: &mut Surface| {
@@ -863,10 +905,23 @@ impl Sheet<'_> {
                         }
                         draw_shapes(surface, text, &pass.shapes, view);
                     };
-                    match pass.clip.map(|clip| rect_path(on_page(clip))) {
+                    match pass.clip.as_ref().map(|region| match region {
+                        ClipRegion::Rect(r) => rect_path(on_page(*r)),
+                        ClipRegion::Polygon(p) => {
+                            let mut path = PathBuilder::new();
+                            let pts: Vec<_> = p.iter().map(|&p| to_page.apply(p)).collect();
+                            add_contour(&mut path, &pts, true);
+                            path.finish()
+                        }
+                    }) {
                         None => draw(&mut surface),
                         Some(Some(clip)) => {
-                            surface.push_clip_path(&clip, &FillRule::NonZero);
+                            let rule = if matches!(pass.clip, Some(ClipRegion::Polygon(_))) {
+                                FillRule::EvenOdd
+                            } else {
+                                FillRule::NonZero
+                            };
+                            surface.push_clip_path(&clip, &rule);
                             draw(&mut surface);
                             surface.pop();
                         }
@@ -1517,6 +1572,12 @@ mod tests {
         }];
         let frame = Aabb::new(10.0, 10.0, 60.0, 40.0);
         let viewport = LayoutViewport {
+            clip_polygon: None,
+            view_center: Point::ZERO,
+            view_height: 1.,
+            scale: 1.,
+            twist_deg: 0.,
+            locked: false,
             handle: 2,
             style: RawStyle::default(),
             visible: true,
@@ -1542,7 +1603,13 @@ mod tests {
         let passes: Vec<_> = sheet
             .passes
             .iter()
-            .map(|p| (p.clip, p.shapes.len(), p.frame.is_some()))
+            .map(|p| {
+                (
+                    p.clip.as_ref().map(ClipRegion::bounds),
+                    p.shapes.len(),
+                    p.frame.is_some(),
+                )
+            })
             .collect();
         assert_eq!(passes, [(Some(frame), 1, true), (None, 0, false)]);
         assert_eq!(sheet.fields[1].value, "A1");
@@ -1566,7 +1633,14 @@ mod tests {
         let passes: Vec<_> = sheet
             .passes
             .iter()
-            .map(|p| (p.clip, p.clip_pad_pt, p.shapes.len(), p.frame.is_some()))
+            .map(|p| {
+                (
+                    p.clip.as_ref().map(ClipRegion::bounds),
+                    p.clip_pad_pt,
+                    p.shapes.len(),
+                    p.frame.is_some(),
+                )
+            })
             .collect();
         assert_eq!(passes, [(Some(pier.bbox), 0.5, 18, false)]);
         assert_eq!(labels(sheet).0, ["FILE", "SHEET", "UNIT", "SCALE"]);

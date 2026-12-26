@@ -55,8 +55,8 @@ use crate::workspace::{EntityQuery, query_entities, table_page_json};
 const DEFAULT_LIMIT: usize = 50;
 /// Rows per detail list of `cad_diff`, largest changes first, so the lists fit one response together.
 const DIFF_ROWS: usize = 20;
-const LEAF_TYPES: [&str; 9] = [
-    "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
+const LEAF_TYPES: [&str; 10] = [
+    "INSERT", "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
 ];
 /// The `op` of each [`EditOp`].
 const EDIT_OPS: &[&str] = &[
@@ -94,6 +94,20 @@ const EDIT_OPS: &[&str] = &[
     "set_properties",
     "upsert_layer",
     "delete_layer",
+    "create_block",
+    "insert_block",
+    "edit_attributes",
+    "add_dim_angular",
+    "align",
+    "purge",
+    "audit",
+    "add_layout",
+    "copy_layout",
+    "rename_layout",
+    "delete_layout",
+    "add_viewport",
+    "edit_viewport",
+    "set_viewport_layers",
 ];
 
 /// The `type` of each entity of `cad_create_2d`.
@@ -448,6 +462,8 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 &["file"],
                 json!({
                     "file": file(), "input_unit": unit(), "layer": text("Layer name"),
+                    "block_name":text("Top-level block"),"color_aci":{"type":"integer","minimum":1,"maximum":255},
+                    "linetype":text("Effective linetype"),"attr_tag":text("Attribute tag"),"attr_value":text("Attribute value"),
                     "entity_type": { "type": "string", "enum": LEAF_TYPES },
                     "text_contains": text("Case-insensitive text to find in TEXT and MTEXT"),
                     "bbox": bbox(), "limit": count(1), "offset": count(0),
@@ -596,7 +612,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "cad_export",
-            "Write a PDF, XLSX, DOCX, PNG, or SVG generated from a drawing, replacing an earlier \
+            "Write a standalone block to a new DXF or DWG, or produce PDF, XLSX, DOCX, PNG, or SVG, replacing an earlier \
              export at the same path. The drawing itself is never changed.",
             schema(
                 &["kind", "file", "output"],
@@ -604,6 +620,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                     "kind": {
                         "type": "string",
                         "enum": [
+                            "publish_pdf","wblock_dxf","wblock_dwg",
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
                             "report_docx", "report_pdf", "png", "svg",
                             "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx",
@@ -614,6 +631,10 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                                       diff_docx, and makes png show the changes"),
                     "output": text("Output path inside the server root, with the extension of kind"),
                     "input_unit": unit(), "out_unit": unit(), "tol": tol(),
+                    "layouts":{"type":"array","items":{"type":"string"}},"scale":text("fit or 1:N"),
+                    "plot_style":text("auto, none, monochrome, grayscale or a plot table beside the drawing"),
+                    "handles":{"type":"array","items":{"type":"string"}},"block":text("Block name"),
+                    "base_point":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
                     "fit": text("PDF page: a4, a3, letter (:landscape or :portrait), or WxHmm"),
                     "width": count(1), "height": count(1), "theme": theme(),
                     "title": text("PDF or report title"),
@@ -645,7 +666,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "cad_edit",
-            "Draw in and modify the Model Space of a drawing, and write the result as a new DXF \
+            "Edit Model Space, layouts, and viewports, and write the result as a new DXF \
              or DWG file, as the extension of output says. The drawing itself is never changed. \
              The operations are applied in order, all or none. A modify operation names entities \
              by the edit_handle of cad_query.",
@@ -685,6 +706,20 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                             (pattern: ANSI31, ANSI32, ANSI37, CROSS, NET, or DOTS) \
                             set_properties{handles,layer,color,lineweight,linetype} \
                             upsert_layer{name,color,lineweight,linetype,on,frozen} \
+                            create_block{name,base_point,handles,attdefs,keep_source} \
+                            insert_block{name,layer,pos,scale_x,scale_y,rotation_deg,attr_values} \
+                            edit_attributes{handle,attr_values} \
+                            add_dim_angular{layer,vertex,p1,p2,arc_point,text_override,text_height} \
+                            align{handles,src1,dst1,src2,dst2,scale_to_fit} \
+                            purge{} \
+                            audit{fix} \
+                            add_layout{name,paper_mm,plot_style_sheet} \
+                            copy_layout{source,new_name} \
+                            rename_layout{old_name,new_name} \
+                            delete_layout{name} \
+                            add_viewport{layout,layer,center,width,height,view_center,scale,view_height,twist_deg,locked,frozen_layers,clip_polygon,clip_circle} \
+                            edit_viewport{layout,handle,center,width,height,view_center,scale,view_height,twist_deg,locked,active,clip_polygon,clip_circle,clear_clip} \
+                            set_viewport_layers{layout,handle,freeze,thaw} \
                             delete_layer{name}. color is by_layer, by_block, aci:<1..255>, or \
                             #RRGGBB; lineweight is by_layer, by_block, default, or a standard \
                             width in mm such as 0.25",
@@ -1016,6 +1051,11 @@ fn query(call: &Call) -> McpResult<Value> {
     })?;
     let (limit, offset) = call.page()?;
     let filter = EntityQuery {
+        block_name: call.optional("block_name")?,
+        color_aci: call.optional("color_aci")?,
+        linetype: call.optional("linetype")?,
+        attr_tag: call.optional("attr_tag")?,
+        attr_value: call.optional("attr_value")?,
         layer: call.args.optional_str("layer")?,
         kind: entity_type.map(str::to_owned),
         text: call.args.optional_str("text_contains")?,
@@ -1400,6 +1440,9 @@ fn markup_add(call: &Call) -> McpResult<Value> {
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ExportKind {
+    PublishPdf,
+    WblockDxf,
+    WblockDwg,
     DiffPdf,
     DrawingPdf,
     TakeoffXlsx,
@@ -1418,7 +1461,13 @@ enum ExportKind {
 impl ExportKind {
     const fn extension(self) -> &'static str {
         match self {
-            Self::DiffPdf | Self::DrawingPdf | Self::ReportPdf | Self::SheetsPdf => "pdf",
+            Self::WblockDxf => "dxf",
+            Self::WblockDwg => "dwg",
+            Self::PublishPdf
+            | Self::DiffPdf
+            | Self::DrawingPdf
+            | Self::ReportPdf
+            | Self::SheetsPdf => "pdf",
             Self::TakeoffXlsx
             | Self::DiffXlsx
             | Self::LintXlsx
@@ -1453,6 +1502,35 @@ fn export(call: &Call) -> McpResult<Value> {
             output.display()
         )));
     }
+    if matches!(kind, ExportKind::WblockDxf | ExportKind::WblockDwg) {
+        let req = crate::workspace::WblockRequest {
+            handles: call.optional("handles")?.unwrap_or_default(),
+            block: call.optional("block")?,
+            base_point: call.optional("base_point")?.unwrap_or_default(),
+            format: Some(extension.to_owned()),
+        };
+        let session = EditSession::from_bytes(
+            &file.to_string_lossy(),
+            &std::fs::read(&file).map_err(|e| failed(e.into()))?,
+        )
+        .map_err(failed)?;
+        let (bytes, n) = req.bytes(&session).map_err(failed)?;
+        use std::io::Write;
+        std::fs::File::create_new(&output)
+            .and_then(|mut f| f.write_all(&bytes))
+            .map_err(|e| failed(e.into()))?;
+        let mut result = json!({"output":output,"bytes":bytes.len()});
+        if kind == ExportKind::WblockDwg {
+            result["dwg_diagnostics"] = json!(n);
+        }
+        call.saw(
+            Some(&file),
+            "",
+            None,
+            format!("exported {}", output.display()),
+        );
+        return Ok(result);
+    }
     let title = call.args.optional_str("title")?;
     let page = PdfOptions {
         fit: match call.args.optional_str("fit")? {
@@ -1478,10 +1556,43 @@ fn export(call: &Call) -> McpResult<Value> {
         call.confine_sidecar(&file)?;
     }
 
-    let d = call.load(&file)?;
+    let d = if kind == ExportKind::PublishPdf {
+        crate::workspace::load_drawing_in_scope(&file, call.unit("input_unit")?, call.scope)
+            .map_err(failed)?
+    } else {
+        call.load(&file)?
+    };
     let old = old_file.map(|path| call.load(&path)).transpose()?;
     let markup = || load_markup(&file, d.unit).map(|m| m.file);
     let written = match (kind, &old) {
+        (ExportKind::WblockDxf | ExportKind::WblockDwg, _) => unreachable!(),
+        (ExportKind::PublishPdf, _) => {
+            let req = crate::workspace::PublishRequest {
+                layouts: call.optional("layouts")?,
+                fit: call.optional("fit")?,
+                scale: call.optional("scale")?,
+                plot_style: call.optional("plot_style")?,
+                ..Default::default()
+            };
+            let mut styles = std::collections::HashMap::new();
+            for name in d
+                .layouts
+                .iter()
+                .filter_map(|l| l.plot_style_sheet.as_deref())
+                .chain(req.plot_style.as_deref())
+            {
+                if let Some(dir) = file.parent()
+                    && let Ok(p) = call.confine(&dir.join(name))
+                    && crate::workspace::is_plot_style_name(name)
+                    && let Ok(bytes) = std::fs::read(p)
+                    && let Ok(style) = crate::plot_style::load_plot_style_bytes(name, &bytes)
+                {
+                    styles.insert(name.to_owned(), style);
+                }
+            }
+            req.pdf([&d], &styles)
+                .and_then(|pdf| Ok(write_atomic_no_follow(&output, &pdf)?))
+        }
         (ExportKind::DiffPdf | ExportKind::DiffXlsx | ExportKind::DiffDocx, None) => {
             return Err(missing("old_file"));
         }
@@ -1592,6 +1703,12 @@ fn edit(call: &Call) -> McpResult<Value> {
     // The table records the DWG writer warns of, which another program may refuse.
     if let Some(warned) = dwg_diagnostics {
         edited["dwg_diagnostics"] = json!(warned);
+    }
+    if let Some(report) = summary.audit {
+        edited["audit"] = json!(report);
+    }
+    if let Some(report) = summary.purge {
+        edited["purge"] = json!(report);
     }
     Ok(edited)
 }

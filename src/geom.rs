@@ -1256,13 +1256,21 @@ pub fn clip_infinite(
     (from.is_finite() && to.is_finite()).then(|| (at(from), at(to)))
 }
 
-/// True when the center of `bbox` lies inside (or on the boundary of) `clip`.
+/// Minimum distance to the closed viewport boundary.
+pub(crate) fn boundary_distance(p: Point, poly: &[Point]) -> f64 {
+    poly.iter()
+        .zip(poly.iter().cycle().skip(1))
+        .map(|(&a, &b)| Seg::Line(a, b).distance(p))
+        .fold(f64::INFINITY, f64::min)
+}
+
+pub(crate) fn midpoint(r: Aabb) -> Point {
+    Point::new((r.min_x + r.max_x) * 0.5, (r.min_y + r.max_y) * 0.5)
+}
+
 /// Shared by viewport `CADV` packing and viewport picking so both agree on which texts show.
 pub(crate) fn bbox_center_in(bbox: Aabb, clip: Aabb) -> bool {
-    let middle = Point::new(
-        (bbox.min_x + bbox.max_x) / 2.0,
-        (bbox.min_y + bbox.max_y) / 2.0,
-    );
+    let middle = midpoint(bbox);
     clip.intersects(Aabb::from_point(middle))
 }
 

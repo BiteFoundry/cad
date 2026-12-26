@@ -1043,7 +1043,8 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
     assert_eq!(info["paper_space_only"], false);
     let bbox = json!({ "min_x": 30.0, "min_y": 30.0, "max_x": 70.0, "max_y": 70.0 });
     let layers = info["layouts"][0]["layers"].clone();
-    let layouts = json!([{ "name": "Sheet", "bbox": bbox, "layers": layers }]);
+    let layouts = json!([{ "name": "Sheet", "bbox": bbox, "layers": layers, "has_content":true,
+    "viewports":[{"handle":"51","center":[50.,50.],"width":40.,"height":40.,"view_center":[50.,0.],"view_height":80.,"scale":0.5,"twist_deg":0.,"locked":false,"active":true,"non_rectangular":false,"frozen_layers":[]}]}]);
     assert_eq!(info["layouts"], layouts);
     let undeclared: Vec<&str> = layers
         .as_array()

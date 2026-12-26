@@ -58,13 +58,14 @@ use crate::report::{ReportLang, ReportOptions};
 use crate::shx;
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
-    BoxParams, EditBody, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS,
-    TabCore, Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name,
-    edit_session, edited_tab_core, export_tab_bytes, file_name, folder_sidecar_name,
-    folder_upload_name, grips_json, is_cad_name, load_drawing_in_scope, modified_dwg_bytes,
-    pick_entity, query_entities, read_dir_sidecars, register_sidecar, resolve_folder_asset,
-    resolve_layout, resolve_plot_style, sanitize_name, scope_resolver, select_box_json, snap_json,
-    table_page_json, viewport_cadv,
+    AuditRequest, BoxParams, EditBody, EntityQuery, ExportError, ExportKind, PublishRequest,
+    SavedRevision, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore, Visibility, WblockRequest,
+    add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
+    edited_tab_core, export_tab_bytes, file_name, folder_sidecar_name, folder_upload_name,
+    grips_json, is_cad_name, load_drawing_in_scope, modified_dwg_bytes, pick_entity,
+    query_entities, read_dir_sidecars, register_sidecar, resolve_folder_asset, resolve_layout,
+    resolve_plot_style, sanitize_name, scope_resolver, select_box_json, snap_json, table_page_json,
+    viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -311,6 +312,11 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/table", get(get_table))
         .route("/api/viewport", get(get_viewport))
         .route("/api/pick", get(get_pick))
+        .route("/api/save", post(post_save))
+        .route("/api/mark-saved", post(post_mark_saved))
+        .route("/api/audit", post(post_audit))
+        .route("/api/wblock", post(post_wblock))
+        .route("/api/publish", post(post_publish))
         .route("/api/edit", post(post_edit))
         .route("/api/edit/undo", post(post_edit_undo))
         .route("/api/edit/redo", post(post_edit_redo))
@@ -357,6 +363,7 @@ struct Workspace {
     viewer_state: RwLock<Option<Value>>,
     session_tmp: SessionTempDir,
     state: RwLock<WorkspaceState>,
+    tab_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -382,7 +389,10 @@ struct ModelMeta {
     parts: Vec<PartSlice>,
 }
 
+#[derive(Clone)]
 struct TabEntry {
+    raw_path: PathBuf,
+    disk_sha256: Option<[u8; 32]>,
     /// `t1`, `t2`, ... given by [`WorkspaceState::insert`].
     id: String,
     path: PathBuf,
@@ -403,6 +413,13 @@ struct TabEntry {
 }
 
 impl TabEntry {
+    fn savable(&self, scope: &PathScope) -> bool {
+        !self.core.uploaded
+            && self.old_path.is_none()
+            && self.disk_sha256.is_some()
+            && scope.resolve(&self.raw_path, false).is_ok()
+    }
+
     /// The edit session of this tab: see [`edit_session`].
     fn session(&self) -> Result<EditSession> {
         let read =
@@ -428,7 +445,10 @@ impl TabEntry {
             }
         };
         core.info["tab_id"] = json!(self.id);
+        core.info["savable"] = json!(self.savable(scope));
         Self {
+            raw_path: self.raw_path.clone(),
+            disk_sha256: self.disk_sha256,
             id: self.id.clone(),
             path: self.path.clone(),
             canonical_path: self.canonical_path.clone(),
@@ -557,6 +577,18 @@ impl Drop for SessionTempDir {
 }
 
 impl Workspace {
+    async fn lock_tab(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut locks = self
+                .tab_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            locks.retain(|_, gate| Arc::strong_count(gate) > 1);
+            locks.entry(id.to_owned()).or_default().clone()
+        };
+        gate.lock_owned().await
+    }
+
     fn load(args: &ServeArgs) -> Result<Self> {
         let mut state = WorkspaceState::default();
         let scope = PathScope::new(&args.root, true)?;
@@ -584,6 +616,7 @@ impl Workspace {
             viewer_state: RwLock::default(),
             session_tmp: SessionTempDir::default(),
             state: RwLock::new(state),
+            tab_locks: Mutex::default(),
         })
     }
 
@@ -1034,9 +1067,28 @@ fn load_tab(
             anyhow!(format!("{e:#}").replace(&path.display().to_string(), &file_name(path)))
         })
     };
-    let drawing = load(path)?;
+    let parsed = OnceLock::new();
+    let mut disk_sha256 = None;
+    let drawing = if uploaded {
+        load(path)?
+    } else {
+        let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        disk_sha256 = Some(Sha256::digest(&bytes).into());
+        let edit = EditSession::from_bytes(&path.to_string_lossy(), &bytes)?;
+        let mut drawing = crate::load::translate_document(
+            edit.doc(),
+            path.to_owned(),
+            input_unit,
+            &mut scope_resolver(path, scope),
+        );
+        crate::spatial::index_drawing(&mut drawing);
+        parsed.get_or_init(|| edit);
+        drawing
+    };
     let old = old_path.map(load).transpose()?;
-    Ok(TabEntry {
+    let mut tab = TabEntry {
+        raw_path: std::path::absolute(path)?,
+        disk_sha256,
         id: String::new(),
         path: path.to_path_buf(),
         canonical_path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
@@ -1048,8 +1100,10 @@ fn load_tab(
         },
         folder,
         core: build_tab_core(drawing, old, uploaded),
-        parsed: OnceLock::new(),
-    })
+        parsed,
+    };
+    tab.core.info["savable"] = json!(tab.savable(scope));
+    Ok(tab)
 }
 
 /// The drawings below `dir`. Links that lead out of it are not followed. What a drawing names
@@ -1267,6 +1321,7 @@ async fn delete_tab(
     State(ws): State<Arc<Workspace>>,
     UrlPath(id): UrlPath<String>,
 ) -> Api<Json<Value>> {
+    let _gate = ws.lock_tab(&id).await;
     let mut state = ws.write();
     let Some(at) = state.tabs.iter().position(|tab| tab.id == id) else {
         return Err(ApiError::not_found(format!("no tab {id}")));
@@ -1280,6 +1335,7 @@ async fn post_swap(
     State(ws): State<Arc<Workspace>>,
     UrlPath(id): UrlPath<String>,
 ) -> Api<Json<Value>> {
+    let _gate = ws.lock_tab(&id).await;
     let original = ws.tab(Some(&id))?;
     let Some(old_path) = original.old_path.clone() else {
         return Err(ApiError::bad_request(
@@ -1313,6 +1369,7 @@ async fn post_unit(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<Value>,
 ) -> Api<Json<Value>> {
+    let _gate = ws.lock_tab(&id).await;
     let Some(unit) = body["unit"].as_str().and_then(Unit::from_cli_str) else {
         return Err(ApiError::bad_request("unit must be mm, cm, m, in, or ft"));
     };
@@ -1325,7 +1382,11 @@ async fn post_unit(
             return Ok(tab.edited(edit.clone(), Some(unit), &loader.scope));
         }
         let (uploaded, folder) = (tab.core.uploaded, tab.folder.clone());
-        load_tab(&tab.path, old, uploaded, Some(unit), &loader.scope, folder).map_err(bad_request)
+        let mut fresh = load_tab(&tab.path, old, uploaded, Some(unit), &loader.scope, folder)
+            .map_err(bad_request)?;
+        fresh.raw_path.clone_from(&tab.raw_path);
+        fresh.core.info["savable"] = json!(fresh.savable(&loader.scope));
+        Ok(fresh)
     })
     .await?;
     let mut state = ws.write();
@@ -1457,34 +1518,51 @@ async fn post_agent_open(
     Json(FolderOpen { file, reload }): Json<FolderOpen>,
 ) -> Api<Json<Value>> {
     let loader = ws.clone();
-    // `Err` is the answer naming the tab that already shows the drawing.
-    let loaded = blocking(move || {
-        let path = loader.scope.resolve(Path::new(&file), true);
-        let path = path.map_err(|e| ApiError::forbidden(format!("{file}: {e}")))?;
+    let raw = ws
+        .scope
+        .root()
+        .map_or_else(|| PathBuf::from(&file), |root| root.join(&file));
+    let path = blocking(move || {
         if !is_cad_name(&file) {
-            let message = format!("{file} is not a .dwg or .dxf drawing");
-            return Err(ApiError::bad_request(message));
+            return Err(ApiError::bad_request(format!(
+                "{file} is not a .dwg or .dxf drawing"
+            )));
         }
-        if !reload {
-            let state = loader.read();
-            if let Some(open) = state.shown(&path) {
-                let reply = json!({ "tab_id": open.id, "workspace": workspace_json(&state) });
-                return Ok(Err(reply));
-            }
-        }
-        let unit = loader.input_unit;
-        let tab = load_tab(&path, None, false, unit, &loader.scope, None).map_err(bad_request)?;
-        Ok(Ok(tab))
+        loader
+            .scope
+            .resolve(Path::new(&file), true)
+            .map_err(|e| ApiError::forbidden(format!("{file}: {e}")))
     })
     .await?;
-    let tab = match loaded {
-        Ok(tab) => tab,
-        Err(reply) => return Ok(Json(reply)),
+    let candidate = {
+        let state = ws.read();
+        if !reload && let Some(open) = state.shown(&path) {
+            return Ok(Json(
+                json!({"tab_id":open.id,"workspace":workspace_json(&state)}),
+            ));
+        }
+        state.reloadable(&path).map(|at| state.tabs[at].id.clone())
     };
+    let _gate = match &candidate {
+        Some(id) => Some(ws.lock_tab(id).await),
+        None => None,
+    };
+    let loader = ws.clone();
+    let tab = blocking(move || {
+        let mut tab = load_tab(&path, None, false, loader.input_unit, &loader.scope, None)
+            .map_err(bad_request)?;
+        tab.raw_path = raw;
+        tab.core.info["savable"] = json!(tab.savable(&loader.scope));
+        Ok(tab)
+    })
+    .await?;
     let mut state = ws.write();
     if reload {
         // Looked for under the lock the tab is replaced under, after the file was read.
-        let (tab_id, reloaded) = match state.reloadable(&tab.canonical_path) {
+        let (tab_id, reloaded) = match state
+            .reloadable(&tab.canonical_path)
+            .filter(|&at| Some(&state.tabs[at].id) == candidate.as_ref())
+        {
             Some(at) => (state.reload(at, tab), true),
             None => {
                 let end = state.tabs.len();
@@ -1563,7 +1641,10 @@ async fn get_info(
     State(ws): State<Arc<Workspace>>,
     Query(TabParam { tab }): Query<TabParam>,
 ) -> Api<Json<Value>> {
-    Ok(Json(ws.tab(tab.as_deref())?.core.info.clone()))
+    let tab = ws.tab(tab.as_deref())?;
+    let mut info = tab.core.info.clone();
+    info["savable"] = json!(tab.savable(&ws.scope));
+    Ok(Json(info))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1649,14 +1730,23 @@ async fn edit_tab(
     ws: Arc<Workspace>,
     target: EditTarget,
     step: impl FnOnce(&mut EditSession) -> Result<EditSummary> + Send + 'static,
-) -> Api<Json<EditSummary>> {
-    let original = ws.editable(&target)?;
-    let (id, loader) = (original.id.clone(), ws.clone());
+) -> Api<(EditSummary, Arc<TabEntry>)> {
+    let id = ws.tab(target.tab.as_deref())?.id.clone();
+    let _gate = ws.lock_tab(&id).await;
+    let original = ws.tab(Some(&id))?;
+    check_editable(&original.core, target.layout.as_deref()).map_err(ApiError::bad_request)?;
+    let loader = ws.clone();
     let expected = Arc::clone(&original);
     let (tab, summary) = blocking(move || {
         let mut edit = original.session().map_err(bad_request)?;
+        let before = edit.current_rev_id();
         let summary = step(&mut edit).map_err(bad_request)?;
-        Ok((original.edited(edit, original.unit, &loader.scope), summary))
+        let tab = if edit.current_rev_id() == before {
+            original
+        } else {
+            Arc::new(original.edited(edit, original.unit, &loader.scope))
+        };
+        Ok((tab, summary))
     })
     .await?;
     let mut state = ws.write();
@@ -1668,8 +1758,8 @@ async fn edit_tab(
     if !Arc::ptr_eq(&state.tabs[at], &expected) {
         return Err(ApiError::conflict("tab changed during edit"));
     }
-    state.tabs[at] = Arc::new(tab);
-    Ok(Json(summary))
+    state.tabs[at] = tab.clone();
+    Ok((summary, tab))
 }
 
 /// Apply the `ops` of the JSON body to the Model Space of a tab as one undo step, or none of them.
@@ -1679,21 +1769,31 @@ async fn post_edit(
     Query(target): Query<EditTarget>,
     Json(body): Json<EditBody>,
 ) -> Api<Json<EditSummary>> {
-    edit_tab(ws, target, move |edit| body.apply(edit)).await
+    let mut target = target;
+    if body.allows_paper() {
+        target.layout = None;
+    }
+    edit_tab(ws, target, move |edit| body.apply(edit))
+        .await
+        .map(|(summary, _)| Json(summary))
 }
 
 async fn post_edit_undo(
     State(ws): State<Arc<Workspace>>,
     Query(target): Query<EditTarget>,
 ) -> Api<Json<EditSummary>> {
-    edit_tab(ws, target, EditSession::undo).await
+    edit_tab(ws, target, EditSession::undo)
+        .await
+        .map(|(summary, _)| Json(summary))
 }
 
 async fn post_edit_redo(
     State(ws): State<Arc<Workspace>>,
     Query(target): Query<EditTarget>,
 ) -> Api<Json<EditSummary>> {
-    edit_tab(ws, target, EditSession::redo).await
+    edit_tab(ws, target, EditSession::redo)
+        .await
+        .map(|(summary, _)| Json(summary))
 }
 
 /// The object snap of a cursor in Model Space, or `null`.
@@ -2081,6 +2181,12 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
     let plot_style = resolve_plot_style(plot_style.as_deref(), &ws.read().plot_styles);
     let plot_style = plot_style.map_err(ApiError::bad_request)?;
     let (extension, content_type) = kind.file_type();
+    let rev = match &exported {
+        Exported::Tab(t) if matches!(kind, ExportKind::ModifiedDwg | ExportKind::ModifiedDxf) => {
+            t.core.edit.as_ref().map(EditSession::current_rev_id)
+        }
+        _ => None,
+    };
     let (bytes, dwg_diagnostics) = blocking(move || match &exported {
         Exported::FolderAttrs(report) => {
             let bytes = attrs_xlsx_bytes_with_lang(report, lang).map_err(internal)?;
@@ -2111,6 +2217,22 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
         }
     })
     .await?;
+    let mut response = download_response(bytes, download, extension, content_type, dwg_diagnostics);
+    if let Some(rev) = rev {
+        response
+            .headers_mut()
+            .insert("x-cad-edit-rev", HeaderValue::from(rev));
+    }
+    Ok(response)
+}
+
+fn download_response(
+    bytes: Vec<u8>,
+    download: &str,
+    extension: &str,
+    content_type: &str,
+    dwg_diagnostics: Option<usize>,
+) -> Response {
     let disposition = format!("attachment; filename=\"{download}.{extension}\"");
     let headers = [
         (header::CONTENT_TYPE, content_type.to_string()),
@@ -2121,5 +2243,202 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
         let headers = response.headers_mut();
         headers.insert("x-cad-dwg-diagnostics", HeaderValue::from(warned));
     }
-    Ok(response)
+    response
+}
+
+#[derive(Deserialize)]
+struct RequiredTab {
+    tab: String,
+}
+
+async fn post_save(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<RequiredTab>,
+) -> Api<Json<crate::publish::SaveResult>> {
+    let gate = ws.lock_tab(&q.tab).await;
+    blocking(move || {
+        use crate::publish::SaveError::*;
+        let _gate = gate;
+        let tab = ws.tab(Some(&q.tab))?;
+        let Some(edit) = tab
+            .core
+            .edit
+            .as_ref()
+            .filter(|e| e.dirty() && tab.savable(&ws.scope))
+        else {
+            return Err(ApiError::bad_request(
+                "save requires a local drawing with unsaved edits",
+            ));
+        };
+        let (bytes, warned) = if tab
+            .raw_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dwg"))
+        {
+            let (bytes, w) = edit.export_dwg_bytes().map_err(bad_request)?;
+            (bytes, Some(w))
+        } else {
+            (edit.export_dxf_bytes().map_err(bad_request)?, None)
+        };
+        let _lock = crate::cad_gen::PathLock::on(&tab.canonical_path)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let saved = crate::publish::save_with_backup(
+            &ws.scope,
+            &tab.raw_path,
+            &tab.canonical_path,
+            &tab.disk_sha256.unwrap(),
+            &bytes,
+            warned,
+        )
+        .map_err(|e| match e {
+            Conflict(s) => ApiError::conflict(s),
+            BadRequest(s) => ApiError::bad_request(s),
+            Io(e) => internal(e),
+        })?;
+        drop(tab);
+        let mut state = ws.write();
+        let tab = state.mut_tab(&q.tab)?;
+        tab.core.edit.as_mut().unwrap().mark_saved();
+        tab.core.info["dirty"] = json!(false);
+        tab.disk_sha256 = Some(saved.new_sha256);
+        Ok(Json(saved))
+    })
+    .await
+}
+
+impl WorkspaceState {
+    fn mut_tab(&mut self, id: &str) -> Api<&mut TabEntry> {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| ApiError::not_found(format!("no tab {id}")))
+    }
+}
+
+async fn post_mark_saved(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<RequiredTab>,
+    Json(body): Json<SavedRevision>,
+) -> Api<Json<Value>> {
+    let _gate = ws.lock_tab(&q.tab).await;
+    let mut state = ws.write();
+    let tab = state.mut_tab(&q.tab)?;
+    if !tab.core.uploaded {
+        return Err(ApiError::bad_request("mark-saved requires an upload"));
+    }
+    tab.core
+        .mark_saved_rev(body.rev_id)
+        .map(Json)
+        .map_err(bad_request)
+}
+
+async fn post_audit(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<RequiredTab>,
+    Json(body): Json<AuditRequest>,
+) -> Api<Json<Value>> {
+    let op = crate::edit::EditOp::Audit { fix: body.fix };
+    if !body.fix {
+        let tab = ws.tab(Some(&q.tab))?;
+        return blocking(move || {
+            let summary = tab
+                .session()
+                .and_then(|mut e| e.apply_batch(&[op]))
+                .map_err(bad_request)?;
+            Ok(Json(json!({"report":summary.audit})))
+        })
+        .await;
+    }
+    let target = EditTarget {
+        tab: Some(q.tab),
+        layout: None,
+    };
+    let (summary, tab) = edit_tab(ws, target, move |e| e.apply_batch(&[op])).await?;
+    Ok(Json(
+        json!({"report":summary.audit,"info":tab.core.info,"edit":summary}),
+    ))
+}
+
+async fn post_wblock(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<RequiredTab>,
+    Json(body): Json<WblockRequest>,
+) -> Api<Response> {
+    let tab = ws.tab(Some(&q.tab))?;
+    blocking(move || {
+        let dwg = body.format.as_deref() == Some("dwg");
+        let (bytes, n) = tab
+            .session()
+            .and_then(|edit| body.bytes(&edit))
+            .map_err(bad_request)?;
+        let (ext, mime) = if dwg {
+            ExportKind::ModifiedDwg
+        } else {
+            ExportKind::ModifiedDxf
+        }
+        .file_type();
+        Ok(download_response(
+            bytes,
+            "wblock",
+            ext,
+            mime,
+            dwg.then_some(n),
+        ))
+    })
+    .await
+}
+
+async fn post_publish(
+    State(ws): State<Arc<Workspace>>,
+    Json(body): Json<PublishRequest>,
+) -> Api<Response> {
+    blocking(move || {
+        let (tabs, folder, styles) = {
+            let state = ws.read();
+            (
+                state.tabs.clone(),
+                state.folder.clone(),
+                state.plot_styles.clone(),
+            )
+        };
+        let bytes = if body.scope == Scope::Folder {
+            let folder = folder.ok_or_else(|| ApiError::bad_request("no folder is open"))?;
+            let mut files: Vec<_> = folder.files.iter().collect();
+            files.sort_by_key(|f| &f.name);
+            let drawings = files
+                .into_iter()
+                .map(|f| {
+                    let canonical = (!folder.uploaded)
+                        .then(|| fs::canonicalize(&f.path).ok())
+                        .flatten();
+                    if let Some(t) = tabs.iter().find(|t| {
+                        t.core.edit.is_some()
+                            && (t.path == f.path || Some(&t.canonical_path) == canonical.as_ref())
+                    }) {
+                        return Ok(std::borrow::Cow::Borrowed(&t.core.drawing));
+                    }
+                    let d = if folder.uploaded {
+                        folder.load(&f.path, &f.name, ws.input_unit)
+                    } else {
+                        load_drawing_in_scope(&f.path, ws.input_unit, &ws.scope)
+                    };
+                    d.map(std::borrow::Cow::Owned)
+                        .map_err(|e| ApiError::bad_request(format!("{}: {e}", f.name)))
+                })
+                .collect::<Api<Vec<_>>>()?;
+            body.pdf(drawings.iter().map(|d| d.as_ref()), &styles)
+        } else {
+            body.pdf([&ws.tab(body.tab.as_deref())?.core.drawing], &styles)
+        }
+        .map_err(bad_request)?;
+        Ok(download_response(
+            bytes,
+            "cad-publish",
+            "pdf",
+            "application/pdf",
+            None,
+        ))
+    })
+    .await
 }

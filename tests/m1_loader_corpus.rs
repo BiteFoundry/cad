@@ -586,7 +586,10 @@ fn layout_viewports_are_the_windows_that_show_model_space() {
     let info = cad::workspace::build_tab_core(camera, None, true).info;
     assert_eq!(
         (&info["layouts"], &info["paper_space_only"]),
-        (&json!([]), &json!(false))
+        (
+            &json!([{"name":"Sheet","bbox":null,"layers":[],"has_content":false,"viewports":[]}]),
+            &json!(false)
+        )
     );
 }
 
@@ -662,7 +665,7 @@ fn layouts_follow_their_tab_order_with_their_own_attributes() {
 }
 
 #[test]
-fn info_lists_the_layouts_that_hold_something() {
+fn info_lists_layouts_and_distinguishes_empty_tabs() {
     let info = |rel: &str| {
         let mut d = load(rel);
         index_drawing(&mut d);
@@ -671,7 +674,7 @@ fn info_lists_the_layouts_that_hold_something() {
     // The title block is on a layer the drawing does not declare.
     let sheet = info("local/demo-sheets/A-101_1F.dxf");
     let bbox = json!({ "min_x": 710.0, "min_y": 18.25, "max_x": 810.0, "max_y": 45.0 });
-    let layouts = json!([{ "name": "A1-101", "bbox": bbox, "layers": ["A-TITLE"] }]);
+    let layouts = json!([{ "name": "A1-101", "bbox": bbox, "layers": ["A-TITLE"],"has_content":true,"viewports":[] }]);
     assert_eq!(sheet["layouts"], layouts);
     assert_eq!(sheet["paper_space_only"], false);
 
@@ -686,9 +689,21 @@ fn info_lists_the_layouts_that_hold_something() {
     let expected = ["Layout1", "Layout2", "MyLayout"].map(|name| (name, none.clone()));
     assert_eq!(names, expected);
 
-    // The empty layout a Model Space drawing carries is no tab.
+    // Empty layouts stay editable without counting as sheets.
     for rel in ["local/demo-office-rev2.dxf", "local/sample-bridge-pier.dxf"] {
-        assert_eq!(info(rel)["layouts"], none, "{rel}");
+        let tabs = info(rel);
+        assert!(
+            tabs["layouts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["has_content"] == false),
+            "{rel}"
+        );
+        assert_eq!(
+            tabs["layouts"].as_array().unwrap().len(),
+            load(rel).layouts.len()
+        );
     }
 }
 

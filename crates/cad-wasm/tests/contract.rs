@@ -152,8 +152,13 @@ fn seg_cnt(cadv: &[u8]) -> u32 {
     u32::from_le_bytes(cadv[28..32].try_into().unwrap())
 }
 
+// The SHX registry is process-wide. Keep registration separate from assertions
+// on the exact workspace JSON of a session with no sidecars under cargo test.
+static SHX_WORKSPACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn a_drawing_opens_as_a_tab_known_by_its_file_name() {
+    let _registry = SHX_WORKSPACE.lock().unwrap();
     let mut ws = MemWorkspace::default();
     assert_eq!(ws.workspace_json(), json!({ "tabs": [], "folder": null }));
     assert_eq!(status(ws.info_json(None)), 404);
@@ -349,6 +354,7 @@ fn the_content_key_is_the_same_for_an_upload_and_for_a_folder_entry() {
 
 #[test]
 fn a_folder_is_sent_file_by_file_and_keeps_each_drawing_apart() {
+    let _registry = SHX_WORKSPACE.lock().unwrap();
     let mut ws = MemWorkspace::default();
     let (plan, dwg) = (plan(), fixture(LEVEL_2));
     ws.begin_folder(Some("현장".to_owned()));
@@ -706,7 +712,7 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
     // point (70.23,70.23): both stay outside [30,70]^2 despite AABB overlap and dist < 0.6.
     let corner = pick_tol(69.9, 69.9, 0.6);
     assert!(
-        corner.is_null(),
+        corner["kind"] == "VIEWPORT" && corner["handle"] == "51",
         "off-viewport diagonal A3 / arc A4 must not be picked: {corner}"
     );
     // A5 circle centered at Model (50,0) R=50 maps to Paper (50,50) R=25 (partially clipped).
@@ -1063,6 +1069,7 @@ fn shapes_font() -> Vec<u8> {
 
 #[test]
 fn a_folder_brings_the_xrefs_fonts_and_plot_styles_its_drawings_name() {
+    let _registry = SHX_WORKSPACE.lock().unwrap();
     // The host names a drawing below its own folder, and one above the folder that was sent.
     let host = dxf("0 SECTION\n2 BLOCKS
         0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 refs\\A.dxf
@@ -1160,6 +1167,7 @@ fn a_folder_brings_the_xrefs_fonts_and_plot_styles_its_drawings_name() {
         registered,
         json!({ "name": "big", "shx_fonts": ["big", "txt"] })
     );
+    cad::shx::clear_shx_registry();
 }
 
 #[test]
@@ -1495,7 +1503,20 @@ fn a_tab_is_snapped_selected_and_edited_as_cad_serve_does() {
     let text = engine.snap_json(t1(), 80.3, 0.2, 1.0, None, Some(80.0), Some(50.0), None);
     assert_eq!(text.unwrap(), hit(80.0, 0.0, "perp").to_string());
     let line = Some("line".to_owned());
-    let text = engine.query_json(t1(), None, line, None, None, Some(1), None);
+    let text = engine.query_json(
+        t1(),
+        None,
+        line,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(1),
+        None,
+    );
     assert_eq!(text.unwrap(), page.to_string());
     let ops = json!({ "ops": [{ "op": "erase", "handles": ["B5"] }] }).to_string();
     let text = engine.edit_json(t1(), None, &ops).unwrap();
@@ -1820,4 +1841,51 @@ fn an_edited_folder_drawing_keeps_what_it_names_in_the_folder() {
     assert_eq!(info["images"].as_array().unwrap().len(), 1, "{info}");
     assert_eq!(info["unresolved_images"], json!([]));
     assert_eq!(ws.image(Some("t2"), 0).unwrap().0, "image/png");
+}
+
+#[test]
+fn v20_publish_restored_dwg_folder_tab_and_mark_exact_export() {
+    let mut ws = MemWorkspace::default();
+    ws.begin_folder(Some("site".to_owned()));
+    ws.push_folder_file("site/core.dwg", fixture(LEVEL_2));
+    ws.finish_folder().unwrap();
+    assert!(
+        ws.publish(r#"{"scope":"folder"}"#)
+            .unwrap()
+            .starts_with(b"%PDF")
+    );
+    ws.open_folder_file("site/core.dwg").unwrap();
+    let tab = Some("t1");
+    ws.set_tab_unit("t1", "cm").unwrap();
+    let original = ws.info_json(tab).unwrap();
+    assert_eq!(original["savable"], false);
+    let restored = ws.restore_draft(tab, &lines_dxf(&[("WALL", 5.)])).unwrap();
+    assert_eq!(restored["info"]["unit"], "cm");
+    assert_eq!(restored["info"]["content_key"], original["content_key"]);
+    assert_eq!(restored["dirty"], true);
+    let rev = ws.rev_id(tab).unwrap();
+    let body = json!({"ops":[{"op":"add_layout","name":"Draft"},{"op":"add_viewport","layout":"Draft","center":[50,50],"view_center":[50,5],"width":100,"height":100,"scale":1,"clip_circle":[50,50,50]}]});
+    ws.edit(tab, Some("Layout1"), &body.to_string()).unwrap();
+    let marked = ws
+        .mark_saved(tab, &json!({"rev_id":rev}).to_string())
+        .unwrap();
+    assert_eq!(marked["dirty"], true);
+    let current = ws.rev_id(tab).unwrap();
+    let marked = ws
+        .mark_saved(tab, &json!({"rev_id":current}).to_string())
+        .unwrap();
+    assert_eq!(marked["dirty"], false);
+    for scope in ["tab", "folder"] {
+        let body = json!({"scope":scope,"layouts":["Draft"]});
+        assert!(ws.publish(&body.to_string()).unwrap().starts_with(b"%PDF"));
+    }
+    let report = ws.audit(tab, "{}").unwrap();
+    assert!(report["report"]["checked_entities"].is_number());
+    assert_eq!(ws.rev_id(tab).unwrap(), current);
+    let fixed = ws.audit(tab, r#"{"fix":true}"#).unwrap();
+    assert_eq!(fixed["edit"]["dirty"], true);
+    let (bytes, _) = ws
+        .wblock(tab, r#"{"handles":["A5"],"format":"dwg"}"#)
+        .unwrap();
+    assert!(bytes.starts_with(b"AC"));
 }

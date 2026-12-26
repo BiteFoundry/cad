@@ -111,6 +111,24 @@ async function answer({ method, path, headers, body, parts }) {
     return json(engine.pick_json(tab, number("x"), number("y"), number("tol"), mode, layers, query.get("layout")));
   }
   const optional = (name) => (query.get(name) != null ? number(name) : undefined);
+  if (at === "POST /api/restore-draft") return json(engine.restore_draft(tab, new Uint8Array(body)));
+  if (at === "POST /api/mark-saved") return json(engine.mark_saved(tab, body));
+  if (at === "POST /api/audit") return json(engine.audit(tab, body ?? "{}"));
+  if (at === "POST /api/publish") {
+    await ensureFont();
+    return binary(engine.publish(body), "application/pdf", { "Content-Disposition": 'attachment; filename="cad-publish.pdf"' });
+  }
+  if (at === "POST /api/wblock") {
+    const result = engine.wblock(tab, body);
+    try {
+      const dwg = JSON.parse(body).format === "dwg";
+      const more = { "Content-Disposition": `attachment; filename="wblock.${dwg ? "dwg" : "dxf"}"` };
+      if (dwg) more["X-Cad-Dwg-Diagnostics"] = String(result.diagnostics);
+      return binary(result.bytes, dwg ? "application/acad" : "application/dxf", more);
+    } finally {
+      result.free();
+    }
+  }
   if (at === "POST /api/edit") return json(engine.edit_json(tab, query.get("layout"), body ?? ""));
   if (at === "POST /api/edit/undo") return json(engine.edit_undo(tab, query.get("layout")));
   if (at === "POST /api/edit/redo") return json(engine.edit_redo(tab, query.get("layout")));
@@ -127,7 +145,8 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "GET /api/grips") return json(engine.grips_json(tab, query.get("handle") ?? "", query.get("layout")));
   if (at === "GET /api/query") {
     const [layer, kind, text] = ["layer", "kind", "text"].map((name) => query.get(name));
-    return json(engine.query_json(tab, layer, kind, text, query.get("bbox"), optional("limit"), optional("offset")));
+    return json(engine.query_json(tab, layer, kind, text, query.get("block_name"), optional("color_aci"),
+      query.get("linetype"), query.get("attr_tag"), query.get("attr_value"), query.get("bbox"), optional("limit"), optional("offset")));
   }
   if (at === "GET /api/plot-style") {
     return json(JSON.stringify({ plot_styles: JSON.parse(engine.workspace_json()).plot_styles ?? [] }));
@@ -174,13 +193,15 @@ async function answer({ method, path, headers, body, parts }) {
       // No body, or one that is not JSON.
     }
     // A DWG comes with the count of table records its writer warns of, which is a header.
-    const dwg = kind === "modified_dwg" ? engine.export_modified_dwg(tab) : null;
-    const bytes = dwg?.bytes ?? engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"), plotStyle);
+    const modified = kind === "modified_dwg" ? engine.export_modified_dwg(tab)
+      : kind === "modified_dxf" ? engine.export_modified_dxf(tab) : null;
+    const bytes = modified?.bytes ?? engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"), plotStyle);
     const { extension, content_type: type } = JSON.parse(WasmEngine.export_file_type(kind));
     const more = { "Content-Disposition": `attachment; filename="cad-export.${extension}"` };
-    if (dwg) {
-      more["X-Cad-Dwg-Diagnostics"] = String(dwg.diagnostics);
-      dwg.free();
+    if (modified) {
+      more["X-Cad-Edit-Rev"] = String(modified.rev_id);
+      if (kind === "modified_dwg") more["X-Cad-Dwg-Diagnostics"] = String(modified.diagnostics);
+      modified.free();
     }
     return binary(bytes, type, more);
   }

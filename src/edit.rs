@@ -20,7 +20,6 @@ use crate::spatial::{Aabb, Point, VisitedLeaf, resolve_effective_style, walk_vie
 
 #[path = "edit_annot.rs"]
 mod edit_annot;
-#[cfg_attr(not(test), allow(dead_code))] // Wave 2 dispatches the block operations.
 #[path = "edit_block.rs"]
 pub(crate) mod edit_block;
 #[path = "edit_geom.rs"]
@@ -46,6 +45,10 @@ fn default_layer() -> String {
     "0".to_owned()
 }
 
+const fn default_one() -> f64 {
+    1.0
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -59,6 +62,117 @@ const fn default_join_tol() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditOp {
+    CreateBlock {
+        name: String,
+        base_point: [f64; 2],
+        handles: Vec<String>,
+        #[serde(default)]
+        attdefs: Vec<AttDefSpec>,
+        #[serde(default)]
+        keep_source: bool,
+    },
+    InsertBlock {
+        name: String,
+        #[serde(default = "default_layer")]
+        layer: String,
+        pos: [f64; 2],
+        #[serde(default = "default_one")]
+        scale_x: f64,
+        #[serde(default = "default_one")]
+        scale_y: f64,
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default)]
+        attr_values: Vec<AttrValueUpdate>,
+    },
+    EditAttributes {
+        handle: String,
+        attr_values: Vec<AttrValueUpdate>,
+    },
+    AddDimAngular {
+        #[serde(default = "default_layer")]
+        layer: String,
+        vertex: [f64; 2],
+        p1: [f64; 2],
+        p2: [f64; 2],
+        arc_point: [f64; 2],
+        text_override: Option<String>,
+        text_height: Option<f64>,
+    },
+    Align {
+        handles: Vec<String>,
+        src1: [f64; 2],
+        dst1: [f64; 2],
+        src2: [f64; 2],
+        dst2: [f64; 2],
+        #[serde(default)]
+        scale_to_fit: bool,
+    },
+    Purge {},
+    Audit {
+        #[serde(default)]
+        fix: bool,
+    },
+    AddLayout {
+        name: String,
+        paper_mm: Option<[f64; 2]>,
+        plot_style_sheet: Option<String>,
+    },
+    CopyLayout {
+        source: String,
+        new_name: String,
+    },
+    RenameLayout {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteLayout {
+        name: String,
+    },
+    AddViewport {
+        layout: String,
+        #[serde(default = "default_layer")]
+        layer: String,
+        center: [f64; 2],
+        width: f64,
+        height: f64,
+        view_center: [f64; 2],
+        scale: Option<f64>,
+        view_height: Option<f64>,
+        #[serde(default)]
+        twist_deg: f64,
+        #[serde(default)]
+        locked: bool,
+        #[serde(default)]
+        frozen_layers: Vec<String>,
+        clip_polygon: Option<Vec<[f64; 2]>>,
+        clip_circle: Option<[f64; 3]>,
+    },
+    EditViewport {
+        layout: String,
+        handle: String,
+        center: Option<[f64; 2]>,
+        width: Option<f64>,
+        height: Option<f64>,
+        view_center: Option<[f64; 2]>,
+        scale: Option<f64>,
+        view_height: Option<f64>,
+        twist_deg: Option<f64>,
+        locked: Option<bool>,
+        active: Option<bool>,
+        clip_polygon: Option<Vec<[f64; 2]>>,
+        clip_circle: Option<[f64; 3]>,
+        #[serde(default)]
+        clear_clip: bool,
+    },
+    SetViewportLayers {
+        layout: String,
+        handle: String,
+        #[serde(default)]
+        freeze: Vec<String>,
+        #[serde(default)]
+        thaw: Vec<String>,
+    },
     AddLine {
         #[serde(default = "default_layer")]
         layer: String,
@@ -303,6 +417,10 @@ pub enum EditOp {
 /// What a batch, an undo, or a redo left behind. Handles are uppercase hex.
 #[derive(Debug, Clone, Serialize)]
 pub struct EditSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purge: Option<PurgeSummary>,
     pub dirty: bool,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -318,6 +436,8 @@ pub struct EditSummary {
 /// Handles a batch touched, in the order its operations did.
 #[derive(Default)]
 struct Touched {
+    audit: Option<AuditReport>,
+    purge: Option<PurgeSummary>,
     created: Vec<Handle>,
     modified: Vec<Handle>,
     removed: Vec<Handle>,
@@ -374,6 +494,18 @@ impl EditSession {
         &self.current.doc
     }
 
+    pub fn restore_draft(&mut self, bytes: &[u8]) -> Result<()> {
+        self.current = Snapshot {
+            doc: Arc::new(read_document_bytes("draft.dxf", bytes)?),
+            rev_id: self.next_rev_id,
+        };
+        self.next_rev_id += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.saved_rev_id = None;
+        Ok(())
+    }
+
     pub fn current_rev_id(&self) -> u64 {
         self.current.rev_id
     }
@@ -416,6 +548,13 @@ impl EditSession {
         let mut touched = Touched::default();
         for op in ops {
             apply_op(&mut next, op, visible_layers, &mut touched)?;
+        }
+        if touched.audit.is_some()
+            && ops
+                .iter()
+                .all(|op| matches!(op, EditOp::Audit { fix: false }))
+        {
+            return Ok(self.summary(touched));
         }
         prune_removed(&mut next, &touched.removed);
         let next = Snapshot {
@@ -475,6 +614,8 @@ impl EditSession {
                 grips.chain(hatch_vertices(entity))
             });
         EditSummary {
+            audit: touched.audit,
+            purge: touched.purge,
             dirty: self.dirty(),
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
@@ -806,6 +947,181 @@ fn apply_op(
             let linetype = linetype.as_deref();
             edit_annot::apply_upsert_layer(doc, name, color, weight, linetype, *on, *frozen)?;
         }
+        EditOp::CreateBlock {
+            name,
+            base_point,
+            handles,
+            attdefs,
+            keep_source,
+        } => edit_block::create_block(
+            doc,
+            name,
+            *base_point,
+            handles,
+            attdefs,
+            *keep_source,
+            touched,
+        )?,
+        EditOp::InsertBlock {
+            name,
+            layer,
+            pos,
+            scale_x,
+            scale_y,
+            rotation_deg,
+            attr_values,
+        } => edit_block::insert_block(
+            doc,
+            name,
+            layer,
+            *pos,
+            *scale_x,
+            *scale_y,
+            *rotation_deg,
+            attr_values,
+            touched,
+        )?,
+        EditOp::EditAttributes {
+            handle,
+            attr_values,
+        } => edit_block::edit_attributes(doc, handle, attr_values, touched)?,
+        EditOp::AddDimAngular {
+            layer,
+            vertex,
+            p1,
+            p2,
+            arc_point,
+            text_override,
+            text_height,
+        } => edit_annot::add_dim_angular(
+            doc,
+            layer,
+            *vertex,
+            *p1,
+            *p2,
+            *arc_point,
+            text_override.as_deref(),
+            *text_height,
+            touched,
+        )?,
+        EditOp::Align {
+            handles,
+            src1,
+            src2,
+            dst1,
+            dst2,
+            scale_to_fit,
+        } => edit_block::align_entities(
+            doc,
+            handles,
+            *src1,
+            *dst1,
+            *src2,
+            *dst2,
+            *scale_to_fit,
+            touched,
+        )?,
+        EditOp::Purge {} => touched.purge = Some(purge_document(doc)),
+        EditOp::Audit { fix } => touched.audit = Some(audit_document(doc, *fix)),
+        EditOp::AddLayout {
+            name,
+            paper_mm,
+            plot_style_sheet,
+        } => touched.created.push(edit_layout::add_layout(
+            doc,
+            name,
+            *paper_mm,
+            plot_style_sheet.as_deref(),
+        )?),
+        EditOp::CopyLayout { source, new_name } => touched
+            .created
+            .push(edit_layout::copy_layout(doc, source, new_name)?),
+        EditOp::RenameLayout { old_name, new_name } => {
+            edit_layout::rename_layout(doc, old_name, new_name)?
+        }
+        EditOp::DeleteLayout { name } => touched
+            .removed
+            .extend(edit_layout::delete_layout(doc, name)?),
+        EditOp::SetViewportLayers {
+            layout,
+            handle,
+            freeze,
+            thaw,
+        } => {
+            edit_layout::set_viewport_layers(doc, layout, handle, freeze, thaw, touched)?;
+        }
+        EditOp::AddViewport {
+            layout,
+            layer,
+            center,
+            width,
+            height,
+            view_center,
+            scale,
+            view_height,
+            twist_deg,
+            locked,
+            frozen_layers,
+            clip_polygon,
+            clip_circle,
+        } => {
+            edit_layout::add_viewport(
+                doc,
+                edit_layout::AddViewportSpec {
+                    layout: layout.clone(),
+                    layer: layer.clone(),
+                    center: *center,
+                    width: *width,
+                    height: *height,
+                    view_center: *view_center,
+                    scale: *scale,
+                    view_height: *view_height,
+                    twist_deg: *twist_deg,
+                    locked: *locked,
+                    frozen_layers: frozen_layers.clone(),
+                    clip_polygon: clip_polygon.clone(),
+                    clip_circle: *clip_circle,
+                },
+                touched,
+            )?;
+        }
+        EditOp::EditViewport {
+            layout,
+            handle,
+            center,
+            width,
+            height,
+            view_center,
+            scale,
+            view_height,
+            twist_deg,
+            locked,
+            active,
+            clip_polygon,
+            clip_circle,
+            clear_clip,
+        } => {
+            edit_layout::edit_viewport(
+                doc,
+                edit_layout::EditViewportSpec {
+                    layout: layout.clone(),
+                    handle: handle.clone(),
+                    center: *center,
+                    width: *width,
+                    height: *height,
+                    view_center: *view_center,
+                    scale: *scale,
+                    view_height: *view_height,
+                    twist_deg: *twist_deg,
+                    locked: *locked,
+                    active: *active,
+                    clip_polygon: clip_polygon.clone(),
+                    clip_circle: *clip_circle,
+                    clear_clip: *clear_clip,
+                },
+                touched,
+            )?;
+        }
         EditOp::DeleteLayer { name } => edit_annot::apply_delete_layer(doc, name)?,
     }
     Ok(())
@@ -814,7 +1130,7 @@ fn apply_op(
 /// The Model Space entities an operation may change, in the order named and each once. An
 /// ATTRIB stands for its INSERT; anything inside a block definition or a layout is refused, so
 /// no operation reaches geometry that other INSERTs share.
-fn resolve_all(doc: &CadDocument, hexes: &[impl AsRef<str>]) -> Result<Vec<Handle>> {
+pub(crate) fn resolve_all(doc: &CadDocument, hexes: &[impl AsRef<str>]) -> Result<Vec<Handle>> {
     let model_space = doc.block_records.get("*Model_Space").map(|b| b.handle);
     // Attributes are kept inside their INSERT, outside the entity index: mapped on first need.
     let mut inline_owners: Option<HashMap<Handle, Handle>> = None;

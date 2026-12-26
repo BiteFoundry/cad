@@ -19,6 +19,7 @@ use tiny_skia::{
     Pattern, Pixmap, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
+use crate::clip_poly::{clip_even_odd_loops, clip_segment_polygon, point_in_polygon};
 use crate::diff::{DiffLeaf, DiffReport, DiffStatus};
 use crate::fonts;
 use crate::geom;
@@ -26,6 +27,7 @@ use crate::hatch_pat::clip_hatch_pattern;
 use crate::linetype::{
     LinetypeDef, polyline_ribbon_polygons, stroke_dashed_polyline, transform_ribbon_polygons,
 };
+use crate::model::LayoutViewport;
 use crate::model::{
     CadEntity, Drawing, EffectiveStyle, EmbeddedImage, EntityKind, InfiniteLine, LayoutSpace,
     ResolvedLineType, Rgba,
@@ -165,33 +167,134 @@ impl Default for PngOptions {
 
 /// Render an indexed drawing (or cropped `bbox` with optional defect overlays) to PNG bytes.
 pub fn render_drawing_png(drawing: &Drawing, opts: &PngOptions) -> Result<Vec<u8>> {
-    let mut canvas = Canvas::new(opts, drawing.world_bbox)?;
-    let view = canvas.world_view();
-    let points = PointStyle::new(drawing, view.height());
-    let shape = |kind, xform, style: &EffectiveStyle| {
-        // A plotted color is final: the theme does not adjust it again.
-        let (style, is_plot_styled) = apply_plot_style(style, &opts.plot_style, Rgba::WHITE);
-        let shape = if is_plot_styled {
-            Shape::plain(kind, xform, &style)
+    render_png(drawing, None, opts)
+}
+
+pub fn render_layout_png(
+    drawing: &Drawing,
+    layout: &LayoutSpace,
+    opts: &PngOptions,
+) -> Result<Vec<u8>> {
+    render_png(drawing, Some(layout), opts)
+}
+
+fn render_png(
+    drawing: &Drawing,
+    layout: Option<&LayoutSpace>,
+    opts: &PngOptions,
+) -> Result<Vec<u8>> {
+    let bbox = layout.map_or(drawing.world_bbox, |l| l.bbox.or(l.paper_bbox));
+    let mut canvas = Canvas::new(opts, bbox)?;
+    render_passes(drawing, layout, canvas.world_view(), opts, |vp, shapes| {
+        if let Some(vp) = vp {
+            let mut path = PathBuilder::new();
+            let pts: Vec<_> = vp
+                .boundary()
+                .iter()
+                .map(|&p| canvas.to_px.apply(p))
+                .collect();
+            add_contour(&mut path, &pts, true);
+            let Some(path) = path.finish() else {
+                return Ok(());
+            };
+            let mut mask = tiny_skia::Mask::new(opts.width, opts.height)
+                .ok_or_else(|| anyhow!("invalid viewport mask size"))?;
+            mask.fill_path(&path, FillRule::EvenOdd, true, Transform::identity());
+            let mut background = canvas.pixmap.clone();
+            canvas.draw_shapes(shapes, Some(drawing));
+            background.draw_pixmap(
+                0,
+                0,
+                canvas.pixmap.as_ref(),
+                &Default::default(),
+                Transform::identity(),
+                Some(&mask),
+            );
+            canvas.pixmap = background;
         } else {
-            Shape::themed(kind, xform, &style, opts.theme)
-        };
-        let shape = shape.with_shx(drawing).with_linetype(drawing, &style);
-        shape.with_points(points)
-    };
-    // XLINEs and RAYs reach the edges of the image, under everything else.
-    let lines = infinite_lines(drawing, &drawing.entities, &drawing.infinite_entities, view);
-    let lines = lines.iter().filter(|(_, style)| style.visible);
-    let mut shapes: Vec<Shape> =
-        (lines.map(|(kind, style)| shape(kind, Affine2d::IDENTITY, style))).collect();
-    spatial::walk_viewport(drawing, view, 0.0, &mut |leaf| {
-        if leaf.style.visible {
-            let parts = leaf.entity.kind.drawn().iter();
-            shapes.extend(parts.map(|kind| shape(kind, leaf.xform, &leaf.style)));
+            canvas.draw_shapes(shapes, Some(drawing));
         }
-    });
-    canvas.draw_shapes(&shapes, Some(drawing));
+        Ok(())
+    })?;
     canvas.finish(&opts.overlays)
+}
+
+fn frame_kind(vp: &LayoutViewport) -> EntityKind {
+    EntityKind::polyline(
+        vp.boundary().iter().map(|&p| (p, 0.)).collect::<Vec<_>>(),
+        true,
+    )
+}
+
+// Keep the projected rays, raster images, wipeouts and labels inside the same clipping pass.
+fn render_passes(
+    d: &Drawing,
+    layout: Option<&LayoutSpace>,
+    view: Aabb,
+    opts: &PngOptions,
+    mut draw: impl FnMut(Option<&LayoutViewport>, &mut [Shape]) -> Result<()>,
+) -> Result<()> {
+    let vps = layout.map_or(&[][..], |l| l.viewports.as_slice());
+    let frames: Vec<_> = vps
+        .iter()
+        .filter(|v| v.clip_polygon.is_none() && v.visible)
+        .map(|vp| {
+            (
+                frame_kind(vp),
+                spatial::resolve_effective_style(d, &vp.style, None),
+            )
+        })
+        .collect();
+    for vp in vps.iter().filter(|v| v.active).map(Some).chain([None]) {
+        let (m, bounds) = if let Some(v) = vp {
+            let Some(b) = spatial::intersect_aabb(v.clip_rect, view)
+                .and_then(|r| spatial::view_in(v.model_to_paper, r))
+            else {
+                continue;
+            };
+            (v.model_to_paper, b)
+        } else {
+            (Affine2d::IDENTITY, view)
+        };
+        let paper = layout.filter(|_| vp.is_none());
+        let (entities, lines) = paper.map_or((&d.entities, &d.infinite_entities), |l| {
+            (&l.entities, &l.infinite_entities)
+        });
+        let rays = infinite_lines(d, entities, lines, bounds);
+        let points = PointStyle::new(d, bounds.height());
+        let mut shapes = Vec::new();
+        let mut add = |kind, xform: Affine2d, style: &EffectiveStyle| {
+            if !style.visible || vp.is_some_and(|v| v.is_layer_frozen(&style.layer)) {
+                return;
+            }
+            let (style, plotted) = apply_plot_style(style, &opts.plot_style, Rgba::WHITE);
+            let matrix = xform.then(m);
+            let s = if plotted {
+                Shape::plain(kind, matrix, &style)
+            } else {
+                Shape::themed(kind, matrix, &style, opts.theme)
+            };
+            shapes.push(s.with_shx(d).with_linetype(d, &style).with_points(points));
+        };
+        for (kind, style) in rays.iter().chain(frames.iter().filter(|_| paper.is_some())) {
+            add(kind, Affine2d::IDENTITY, style);
+        }
+        fn visit<'a>(
+            leaf: spatial::VisitedLeaf<'a>,
+            add: &mut impl FnMut(&'a EntityKind, Affine2d, &EffectiveStyle),
+        ) {
+            for kind in leaf.entity.kind.drawn() {
+                add(kind, leaf.xform, &leaf.style);
+            }
+        }
+        if let Some(l) = paper {
+            spatial::walk_layout_viewport(d, l, bounds, 0., &mut |leaf| visit(leaf, &mut add));
+        } else {
+            spatial::walk_viewport(d, bounds, 0., &mut |leaf| visit(leaf, &mut add));
+        }
+        draw(vp, &mut shapes)?;
+    }
+    Ok(())
 }
 
 /// Render a [`DiffReport`] to PNG bytes (for MCP visual check or CLI export).
@@ -207,31 +310,53 @@ pub fn render_diff_png(report: &DiffReport, opts: &PngOptions) -> Result<Vec<u8>
 
 /// Stream a standalone layered SVG document (`dark` | `light` | `plotter`) into `w`.
 pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -> Result<()> {
+    write_svg(drawing, None, theme, w)
+}
+
+pub fn write_layout_svg(
+    drawing: &Drawing,
+    layout: &LayoutSpace,
+    theme: RenderTheme,
+    w: impl Write,
+) -> Result<()> {
+    write_svg(drawing, Some(layout), theme, w)
+}
+
+fn write_svg(
+    drawing: &Drawing,
+    layout: Option<&LayoutSpace>,
+    theme: RenderTheme,
+    w: impl Write,
+) -> Result<()> {
     /// Longest side of the drawing in SVG units; coordinates are local, so they stay exact in
     /// viewers that compute in `f32`.
     const LONG_SIDE: f64 = 1600.0;
     const MARGIN: f64 = 48.0;
-    const FLATNESS: f64 = 0.02;
 
     let mut bbox = Aabb::EMPTY;
+    let lines;
     let mut layers: BTreeMap<SmolStr, Vec<Shape>> = BTreeMap::new();
-    let points = PointStyle::new(drawing, drawing.world_bbox.map_or(0.0, Aabb::height));
-    spatial::walk_all_leaves(drawing, &mut |leaf| {
-        if leaf.style.visible {
-            bbox = bbox.union(leaf.world_bbox);
-            for kind in leaf.entity.kind.drawn() {
-                let shape = Shape::themed(kind, leaf.xform, &leaf.style, theme);
-                let shape = shape.with_shx(drawing).with_linetype(drawing, &leaf.style);
-                let layer = layers.entry(shape.layer.clone()).or_default();
-                layer.push(shape.with_points(points));
+    if let Some(l) = layout {
+        bbox = l.bbox.or(l.paper_bbox).unwrap_or(Aabb::EMPTY);
+    } else {
+        let points = PointStyle::new(drawing, drawing.world_bbox.map_or(0.0, Aabb::height));
+        spatial::walk_all_leaves(drawing, &mut |leaf| {
+            if leaf.style.visible {
+                bbox = bbox.union(leaf.world_bbox);
+                for kind in leaf.entity.kind.drawn() {
+                    let shape = Shape::themed(kind, leaf.xform, &leaf.style, theme);
+                    let shape = shape.with_shx(drawing).with_linetype(drawing, &leaf.style);
+                    let layer = layers.entry(shape.layer.clone()).or_default();
+                    layer.push(shape.with_points(points));
+                }
             }
+        });
+        // XLINEs and RAYs are drawn as far as the rest of the drawing reaches.
+        lines = infinite_lines(drawing, &drawing.entities, &drawing.infinite_entities, bbox);
+        for (kind, style) in lines.iter().filter(|(_, style)| style.visible) {
+            let shape = Shape::themed(kind, Affine2d::IDENTITY, style, theme);
+            layers.entry(shape.layer.clone()).or_default().push(shape);
         }
-    });
-    // XLINEs and RAYs are drawn as far as the rest of the drawing reaches.
-    let lines = infinite_lines(drawing, &drawing.entities, &drawing.infinite_entities, bbox);
-    for (kind, style) in lines.iter().filter(|(_, style)| style.visible) {
-        let shape = Shape::themed(kind, Affine2d::IDENTITY, style, theme);
-        layers.entry(shape.layer.clone()).or_default().push(shape);
     }
     let scale = match bbox.max_side() {
         0.0 => 1.0,
@@ -261,6 +386,75 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
         r#"<rect width="100%" height="100%" fill="{}"/>"#,
         hex(theme.background())
     )?;
+    if layout.is_some() {
+        use base64::Engine;
+        let opts = PngOptions {
+            theme,
+            ..Default::default()
+        };
+        let mut n = 0;
+        render_passes(drawing, layout, bbox, &opts, |vp, shapes| {
+            if let Some(v) = vp {
+                let points = v
+                    .boundary()
+                    .iter()
+                    .map(|&p| {
+                        let p = to_svg.apply(p);
+                        format!("{},{}", milli(p.x), milli(p.y))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                writeln!(
+                    w,
+                    r#"<clipPath id="vp{n}"><polygon points="{points}"/></clipPath><g clip-path="url(#vp{n})">"#
+                )?;
+                n += 1;
+            }
+            writeln!(w, r#"<g fill="none" stroke-linejoin="round">"#)?;
+            for s in shapes {
+                if let Some(p) = s.mask(to_svg) {
+                    write!(w, r#"<path fill="{}" d=""#, hex(theme.background()))?;
+                    write_path_data(&mut w, &[(p, true)])?;
+                    writeln!(w, r#""/>"#)?;
+                } else if let EntityKind::RasterImage {
+                    image_id,
+                    origin,
+                    u_vec,
+                    v_vec,
+                    size_px,
+                    ..
+                } = s.kind
+                {
+                    if let Some(img) = drawing.images.get(*image_id as usize) {
+                        let m = image_to_world(*origin, *u_vec, *v_vec, size_px.1 as f64)
+                            .then(s.xform)
+                            .then(to_svg);
+                        writeln!(
+                            w,
+                            r#"<image width="{}" height="{}" transform="matrix({} {} {} {} {} {})" href="data:{};base64,{}"/>"#,
+                            size_px.0,
+                            size_px.1,
+                            m.a,
+                            m.c,
+                            m.b,
+                            m.d,
+                            m.tx,
+                            m.ty,
+                            img.mime,
+                            base64::engine::general_purpose::STANDARD.encode(&img.bytes)
+                        )?;
+                    }
+                } else {
+                    svg_shapes(&mut w, std::slice::from_mut(s), to_svg)?;
+                }
+            }
+            writeln!(w, "</g>")?;
+            if vp.is_some() {
+                writeln!(w, "</g>")?;
+            }
+            Ok(())
+        })?;
+    }
     // Layers with hatches go below the others so that fills do not cover their linework.
     let mut layers: Vec<_> = layers.into_iter().collect();
     layers.sort_by_key(|(_, shapes)| !shapes.iter().any(Shape::is_hatch));
@@ -268,73 +462,79 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
         write!(w, r#"<g id="layer-"#)?;
         write_escaped(&mut w, layer)?;
         writeln!(w, r#"" fill="none" stroke-linejoin="round">"#)?;
-        for shape in shapes.iter().filter(|s| s.is_hatch() && !s.has_pattern()) {
-            write!(
-                w,
-                r#"<path fill="{}"{} fill-rule="evenodd" d=""#,
-                hex(shape.fill),
-                opacity_attr("fill-opacity", shape.fill)
-            )?;
-            write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
-            writeln!(w, r#""/>"#)?;
-        }
-        for shape in shapes.iter().filter(|s| s.kind.is_wide_polyline()) {
-            let Some(Detail::Ribbon(outlines)) = shape.detail(to_svg, None, FLATNESS, 1.0) else {
-                continue;
-            };
-            write!(
-                w,
-                r#"<path fill="{}"{} fill-rule="nonzero" d=""#,
-                hex(shape.pen.rgba),
-                opacity_attr("fill-opacity", shape.pen.rgba)
-            )?;
-            let outlines: Vec<_> = outlines.into_iter().map(|pts| (pts, true)).collect();
-            write_path_data(&mut w, &outlines)?;
-            writeln!(w, r#""/>"#)?;
-        }
-        shapes.sort_by_key(|s| s.pen.batch_key());
-        for batch in shapes.chunk_by(|a, b| a.pen.batch_key() == b.pen.batch_key()) {
-            if batch.iter().all(Shape::is_text) {
-                continue;
-            }
-            let pen = batch[0].pen;
-            write!(
-                w,
-                r#"<path stroke="{}"{} stroke-width="{}""#,
-                hex(pen.rgba),
-                opacity_attr("stroke-opacity", pen.rgba),
-                milli(f64::from(pen.width_px))
-            )?;
-            let dash = pen.dash_px();
-            if dash.is_empty() {
-                write!(w, r#" stroke-linecap="round""#)?;
-            } else {
-                let dash: Vec<String> = dash.iter().map(f32::to_string).collect();
-                write!(w, r#" stroke-dasharray="{}""#, dash.join(" "))?;
-            }
-            write!(w, r#" d=""#)?;
-            for shape in batch.iter().filter(|s| !s.kind.is_wide_polyline()) {
-                let lines = match shape.detail(to_svg, None, FLATNESS, 1.0) {
-                    Some(Detail::Strokes(lines)) => Some(lines),
-                    _ => None,
-                };
-                if shape.is_hatch() || lines.is_none() {
-                    write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
-                }
-                for (a, b) in lines.into_iter().flatten() {
-                    let (x0, y0, x1, y1) = (milli(a.x), milli(a.y), milli(b.x), milli(b.y));
-                    write!(w, "M{x0} {y0}L{x1} {y1}")?;
-                }
-            }
-            writeln!(w, r#""/>"#)?;
-        }
-        for shape in shapes.iter() {
-            write_svg_text(&mut w, shape, to_svg)?;
-        }
+        svg_shapes(&mut w, shapes, to_svg)?;
         writeln!(w, "</g>")?;
     }
     writeln!(w, "</svg>")?;
     w.flush()?;
+    Ok(())
+}
+
+fn svg_shapes(mut w: impl Write, shapes: &mut [Shape], to_svg: Affine2d) -> Result<()> {
+    const FLATNESS: f64 = 0.02;
+    for shape in shapes.iter().filter(|s| s.is_hatch() && !s.has_pattern()) {
+        write!(
+            w,
+            r#"<path fill="{}"{} fill-rule="evenodd" d=""#,
+            hex(shape.fill),
+            opacity_attr("fill-opacity", shape.fill)
+        )?;
+        write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+        writeln!(w, r#""/>"#)?;
+    }
+    for shape in shapes.iter().filter(|s| s.kind.is_wide_polyline()) {
+        let Some(Detail::Ribbon(outlines)) = shape.detail(to_svg, None, FLATNESS, 1.0) else {
+            continue;
+        };
+        write!(
+            w,
+            r#"<path fill="{}"{} fill-rule="nonzero" d=""#,
+            hex(shape.pen.rgba),
+            opacity_attr("fill-opacity", shape.pen.rgba)
+        )?;
+        let outlines: Vec<_> = outlines.into_iter().map(|pts| (pts, true)).collect();
+        write_path_data(&mut w, &outlines)?;
+        writeln!(w, r#""/>"#)?;
+    }
+    shapes.sort_by_key(|s| s.pen.batch_key());
+    for batch in shapes.chunk_by(|a, b| a.pen.batch_key() == b.pen.batch_key()) {
+        if batch.iter().all(Shape::is_text) {
+            continue;
+        }
+        let pen = batch[0].pen;
+        write!(
+            w,
+            r#"<path stroke="{}"{} stroke-width="{}""#,
+            hex(pen.rgba),
+            opacity_attr("stroke-opacity", pen.rgba),
+            milli(f64::from(pen.width_px))
+        )?;
+        let dash = pen.dash_px();
+        if dash.is_empty() {
+            write!(w, r#" stroke-linecap="round""#)?;
+        } else {
+            let dash: Vec<String> = dash.iter().map(f32::to_string).collect();
+            write!(w, r#" stroke-dasharray="{}""#, dash.join(" "))?;
+        }
+        write!(w, r#" d=""#)?;
+        for shape in batch.iter().filter(|s| !s.kind.is_wide_polyline()) {
+            let lines = match shape.detail(to_svg, None, FLATNESS, 1.0) {
+                Some(Detail::Strokes(lines)) => Some(lines),
+                _ => None,
+            };
+            if shape.is_hatch() || lines.is_none() {
+                write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+            }
+            for (a, b) in lines.into_iter().flatten() {
+                let (x0, y0, x1, y1) = (milli(a.x), milli(a.y), milli(b.x), milli(b.y));
+                write!(w, "M{x0} {y0}L{x1} {y1}")?;
+            }
+        }
+        writeln!(w, r#""/>"#)?;
+    }
+    for shape in shapes.iter() {
+        write_svg_text(&mut w, shape, to_svg)?;
+    }
     Ok(())
 }
 
@@ -415,6 +615,14 @@ pub fn pack_layout_viewport_cadv(
         let to_paper = vp.model_to_paper;
         let seen = spatial::intersect_aabb(vp.clip_rect, view).filter(|_| vp.active);
         if let Some(model_view) = seen.and_then(|seen| spatial::view_in(to_paper, seen)) {
+            let poly = vp.clip_polygon.as_ref().map(|poly| {
+                poly.iter()
+                    .map(|p| Point::new(p.x - packer.origin.x, p.y - packer.origin.y))
+                    .collect::<Vec<_>>()
+            });
+            let clip = poly
+                .as_deref()
+                .map_or(ClipRef::Rect(vp.clip_rect), ClipRef::Polygon);
             let model_extent = min_extent / to_paper.max_abs_row_sum();
             let is_seen =
                 |style: &EffectiveStyle| query.shows(style) && !vp.is_layer_frozen(&style.layer);
@@ -423,7 +631,7 @@ pub fn pack_layout_viewport_cadv(
             for (kind, style) in &infinite_lines(drawing, model, lines, model_view) {
                 if is_seen(style) {
                     let shape = query.plotted(drawing, kind, to_paper, style);
-                    packer.add_clipped(&shape, 0, Some(vp.clip_rect));
+                    packer.add_clipped(&shape, 0, Some(clip));
                 }
             }
             spatial::walk_viewport(drawing, model_view, model_extent, &mut |leaf| {
@@ -436,22 +644,15 @@ pub fn pack_layout_viewport_cadv(
                 {
                     let on_paper = leaf.xform.then(to_paper);
                     let shape = query.plotted(drawing, kind, on_paper, &leaf.style);
-                    packer.add_clipped(&shape, literal_flag(kind, &leaf.style), Some(vp.clip_rect));
+                    packer.add_clipped(&shape, literal_flag(kind, &leaf.style), Some(clip));
                 }
             });
             packer.next_layer();
         }
         // The frame is on the viewport's own layer, which hides it and not what it shows.
         let style = spatial::resolve_effective_style(drawing, &vp.style, None);
-        if vp.visible && query.shows(&style) {
-            let r = vp.clip_rect;
-            let corners = [
-                (r.min_x, r.min_y),
-                (r.max_x, r.min_y),
-                (r.max_x, r.max_y),
-                (r.min_x, r.max_y),
-            ];
-            let frame = EntityKind::polyline(corners.map(|(x, y)| (Point::new(x, y), 0.0)), true);
+        if vp.clip_polygon.is_none() && vp.visible && query.shows(&style) {
+            let frame = frame_kind(vp);
             let frame = query.plotted(drawing, &frame, Affine2d::IDENTITY, &style);
             packer.add(&frame, 0);
             packer.next_layer();
@@ -1823,6 +2024,13 @@ fn write_svg_text(w: &mut impl Write, shape: &Shape, to_svg: Affine2d) -> std::i
 
 // ── CADV v1 ─────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy)]
+enum ClipRef<'a> {
+    Rect(Aabb),
+    // Already translated to the CADV origin once per pass.
+    Polygon(&'a [Point]),
+}
+
 /// Collects the sections of one `CADV` payload (docs/PLAN.md 2.6).
 struct CadvPacker<'a> {
     /// Overscanned viewport.
@@ -1932,9 +2140,9 @@ impl<'a> CadvPacker<'a> {
         self.add_clipped(shape, diff_state, None);
     }
 
-    /// [`Self::add`] for what is inside the world rectangle `clip`, when there is one: lines and
+    /// [`Self::add`] for what is inside the viewport boundary `clip`, when there is one: lines and
     /// fills are cut at it, and a text is sent whole when the middle of its box is inside.
-    fn add_clipped(&mut self, shape: &Shape, diff_state: u8, clip: Option<Aabb>) {
+    fn add_clipped(&mut self, shape: &Shape, diff_state: u8, clip: Option<ClipRef<'_>>) {
         // Moving the origin inside f64 transforms keeps survey coordinates exact in f32.
         let to_local = Affine2d {
             tx: -self.origin.x,
@@ -1953,8 +2161,10 @@ impl<'a> CadvPacker<'a> {
         }
         if shape.is_text() {
             let is_inside = clip.is_none_or(|clip| {
-                geom::entity_bbox(shape.kind, shape.xform)
-                    .is_some_and(|b| geom::bbox_center_in(b, clip))
+                geom::entity_bbox(shape.kind, shape.xform).is_some_and(|b| match clip {
+                    ClipRef::Rect(r) => geom::bbox_center_in(b, r),
+                    ClipRef::Polygon(p) => point_in_polygon(to_local.apply(geom::midpoint(b)), p),
+                })
             });
             if is_inside {
                 self.add_text(shape, to_local, diff_state);
@@ -1975,10 +2185,13 @@ impl<'a> CadvPacker<'a> {
             self.passes.push(self.segs.len() as u32);
         }
         let flatness = (self.world_per_px * 0.5).max(1e-6);
-        let local_clip = clip.map(|clip| to_local.apply_aabb(clip));
-        let seen = clip.map_or(Some(self.view), |clip| {
-            spatial::intersect_aabb(clip, self.view)
-        });
+        let (local_clip, seen) = match clip {
+            Some(ClipRef::Rect(r)) => (
+                Some(ClipRef::Rect(to_local.apply_aabb(r))),
+                spatial::intersect_aabb(r, self.view),
+            ),
+            _ => (clip, Some(self.view)),
+        };
         let detail = match (seen, is_mask) {
             (Some(_), false) => shape.detail(to_local, seen, flatness, self.world_per_px),
             _ => None,
@@ -2028,20 +2241,27 @@ impl<'a> CadvPacker<'a> {
         }
         let style_id = self.style_id(shape, shape.pen.rgba, diff_state);
         let segs = &mut self.segs[style_id as usize];
-        for (pts, closed) in &contours {
-            let next = pts.iter().skip(1).chain(pts.first().filter(|_| *closed));
-            for (&a, &b) in pts.iter().zip(next) {
-                let seen = local_clip.map_or(Some((a, b)), |r| clip_segment(a, b, r));
-                let Some((a, b)) = seen else { continue };
-                put_point(segs, a);
-                put_point(segs, b);
-                put_u32(segs, style_id);
-            }
-        }
-        for (a, b) in lines.into_iter().flatten() {
+        let mut emit = |(a, b)| {
             put_point(segs, a);
             put_point(segs, b);
             put_u32(segs, style_id);
+        };
+        let strokes = contours.iter().flat_map(|(pts, closed)| {
+            let next = pts.iter().skip(1).chain(pts.first().filter(|_| *closed));
+            pts.iter().copied().zip(next.copied())
+        });
+        for (a, b) in strokes.chain(lines.into_iter().flatten()) {
+            match local_clip {
+                Some(ClipRef::Polygon(p)) => clip_segment_polygon(a, b, p)
+                    .into_iter()
+                    .for_each(&mut emit),
+                Some(ClipRef::Rect(r)) => {
+                    if let Some(line) = clip_segment(a, b, r) {
+                        emit(line)
+                    }
+                }
+                None => emit((a, b)),
+            }
         }
     }
 
@@ -2052,15 +2272,23 @@ impl<'a> CadvPacker<'a> {
         rgba: Rgba,
         state: u8,
         loops: impl IntoIterator<Item = &'p [Point]>,
-        clip: Option<Aabb>,
+        clip: Option<ClipRef<'_>>,
     ) {
-        let loops = loops.into_iter().map(|pts| match clip {
-            Some(r) => Cow::Owned(clip_polygon(pts, r)),
-            None => Cow::Borrowed(pts),
-        });
-        let loops: Vec<Cow<[Point]>> = loops
-            .filter(|pts| clip.is_none() || pts.len() >= 3)
-            .collect();
+        let loops: Vec<Cow<[Point]>> = match clip {
+            Some(ClipRef::Polygon(p)) => {
+                clip_even_odd_loops(&loops.into_iter().collect::<Vec<_>>(), p)
+                    .into_iter()
+                    .map(Cow::Owned)
+                    .collect()
+            }
+            Some(ClipRef::Rect(r)) => loops
+                .into_iter()
+                .map(|pts| clip_polygon(pts, r))
+                .filter(|pts| pts.len() >= 3)
+                .map(Cow::Owned)
+                .collect(),
+            None => loops.into_iter().map(Cow::Borrowed).collect(),
+        };
         if loops.is_empty() {
             return;
         }

@@ -37,6 +37,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print layouts of a drawing or folder to one PDF.
+    Publish {
+        path: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long,default_value="a3",value_parser=parse_page_fit)]
+        fit: PageFit,
+        #[arg(long, default_value = "fit")]
+        scale: String,
+        #[arg(long, value_delimiter = ',')]
+        layouts: Vec<String>,
+        #[arg(long)]
+        ctb: Option<String>,
+        #[arg(long,value_parser=parse_unit)]
+        input_unit: Option<Unit>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove unused definitions and write a new drawing.
+    Purge {
+        file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a drawing and optionally write repairs to a new file.
+    Audit {
+        file: PathBuf,
+        #[arg(long, requires = "out")]
+        fix: bool,
+        #[arg(long, requires = "fix")]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Summarize a DWG/DXF drawing: version, units, entities, blocks, layers, and extents.
     Info {
         file: PathBuf,
@@ -399,6 +435,85 @@ fn main() -> Result<()> {
         return run_serve(None, None, 0, true, None, None, false, None);
     };
     match cmd {
+        Command::Publish {
+            path,
+            out,
+            fit,
+            scale,
+            layouts,
+            ctb,
+            input_unit,
+            json,
+        } => {
+            use cad::publish::{
+                PlotScale, PublishOptions, PublishPlotStyle, expand_publish_targets,
+                write_publish_pdf,
+            };
+            let mut files = if path.is_dir() {
+                cad::batch::collect_cad_files(&path)?
+            } else {
+                vec![path]
+            };
+            files.sort();
+            check_output_collisions(
+                &files.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+                &[&out],
+            )?;
+            let style = match ctb.as_deref() {
+                None | Some("auto") => PublishPlotStyle::Auto,
+                Some("none") => PublishPlotStyle::None,
+                Some(name) => PublishPlotStyle::Explicit(cli_plot_style(name)?.1),
+            };
+            let drawings = files
+                .iter()
+                .map(|p| {
+                    load_with_sidecars(p, input_unit)
+                        .with_context(|| format!("reading {}", p.display()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut items = vec![];
+            for d in &drawings {
+                let dir = d
+                    .source_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let sidecars = cad::workspace::read_dir_sidecars(dir).into_iter().collect();
+                items.extend(expand_publish_targets(
+                    d,
+                    Some(&layouts),
+                    &sidecars,
+                    &style,
+                )?);
+            }
+            let opts = PublishOptions {
+                fit,
+                scale: PlotScale::parse(&scale)?,
+                lang: Default::default(),
+                title: None,
+            };
+            write_publish_pdf(&items, &opts, &out)?;
+            if json {
+                println!("{}", serde_json::json!({"output":out,"pages":items.len()}));
+            } else {
+                println!("Published {} pages to {}", items.len(), out.display());
+            }
+            Ok(())
+        }
+        Command::Purge { file, out, json } => {
+            maintain(&file, Some(&out), cad::edit::EditOp::Purge {}, json)
+        }
+        Command::Audit {
+            file,
+            fix,
+            out,
+            json,
+        } => maintain(
+            &file,
+            out.as_deref(),
+            cad::edit::EditOp::Audit { fix },
+            json,
+        ),
         Command::Info {
             file,
             input_unit,
@@ -590,6 +705,39 @@ fn main() -> Result<()> {
         }
         Command::Spike { fixtures } => cad::spike::run_spike(&fixtures),
     }
+}
+
+fn maintain(file: &Path, out: Option<&Path>, op: cad::edit::EditOp, json: bool) -> Result<()> {
+    use std::io::Write;
+    let mut edit =
+        cad::edit::EditSession::from_bytes(&file.to_string_lossy(), &std::fs::read(file)?)?;
+    let summary = edit.apply_batch(&[op])?;
+    let mut report = if let Some(audit) = summary.audit {
+        serde_json::json!(audit)
+    } else {
+        serde_json::json!(summary.purge)
+    };
+    if let Some(path) = out {
+        let bytes = match path.extension().and_then(|s| s.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("dwg") => {
+                let (bytes, n) = edit.export_dwg_bytes()?;
+                report["dwg_diagnostics"] = serde_json::json!(n);
+                bytes
+            }
+            Some(e) if e.eq_ignore_ascii_case("dxf") => edit.export_dxf_bytes()?,
+            _ => bail!("expected a .dxf or .dwg output"),
+        };
+        File::create_new(path)
+            .with_context(|| format!("creating {}", path.display()))?
+            .write_all(&bytes)?;
+        report["output"] = serde_json::json!(path);
+    }
+    if json {
+        println!("{report}");
+    } else {
+        println!("{}\n{report:#}", file.display());
+    }
+    Ok(())
 }
 
 /// What `--ctb` names: `monochrome`, `grayscale`, or the `.ctb` or `.stb` table at a path, under

@@ -21,11 +21,15 @@ use crate::geom;
 use crate::lint::{LintOptions, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
 use crate::load::{ResolveFile, translate_document};
 use crate::markup::{MarkupFile, OwnershipError};
+use crate::model::LayoutViewport;
 use crate::model::{
     Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, ResolvedLineType, Unit,
 };
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
 use crate::plot_style::{PlotStyleSpec, load_plot_style_bytes};
+use crate::publish::{
+    PlotScale, PublishOptions, PublishPlotStyle, expand_publish_targets, publish_pdf_bytes,
+};
 use crate::render::{
     ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
 };
@@ -79,6 +83,18 @@ pub fn resolve_plot_style(
             table.ok_or_else(|| format!("unknown plot style: {name}"))
         }
     }
+}
+
+fn viewport_info(vp: &LayoutViewport) -> Value {
+    let r = vp.clip_rect;
+    let c = geom::midpoint(r);
+    json!({
+        "handle": format!("{:X}",vp.handle), "center": [c.x,c.y],
+        "width": r.width(), "height": r.height(),
+        "view_center": [vp.view_center.x,vp.view_center.y], "view_height": vp.view_height,
+        "scale": vp.scale, "twist_deg": vp.twist_deg, "active": vp.active, "locked": vp.locked,
+        "non_rectangular": vp.clip_polygon.is_some(), "frozen_layers": vp.frozen_layers
+    })
 }
 
 impl Visibility {
@@ -167,6 +183,7 @@ pub enum ExportError {
 }
 
 /// An open drawing, with the older revision it is compared with in a Diff tab.
+#[derive(Clone)]
 pub struct TabCore {
     pub file_name: String,
     /// The older revision of a Diff tab.
@@ -187,6 +204,18 @@ pub struct TabCore {
 }
 
 impl TabCore {
+    pub fn mark_saved_rev(&mut self, rev_id: u64) -> Result<Value> {
+        let edit = self
+            .edit
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!(NO_EDITS))?;
+        edit.mark_saved_rev(rev_id);
+        self.info["dirty"] = json!(edit.dirty());
+        Ok(
+            json!({"dirty":edit.dirty(),"saved_rev_id":rev_id,"current_rev_id":edit.current_rev_id()}),
+        )
+    }
+
     /// The Diff report when `mode` asks for it and one is loaded.
     fn diff_for(&self, mode: Mode) -> Option<&DiffReport> {
         self.diff.as_ref().filter(|_| mode == Mode::Diff)
@@ -291,6 +320,7 @@ pub fn edited_tab_core(
             row["linetype"] = json!(linetype);
         }
     }
+    core.info["dirty"] = json!(edit.dirty());
     core.edit = Some(edit);
     core
 }
@@ -329,7 +359,7 @@ pub fn check_editable(tab: &TabCore, layout: Option<&str>) -> std::result::Resul
 /// `frozen`, which the layers a page hides for a while leave as they are, and its `lineweight`
 /// and `linetype`. Those two, and `linetypes`, are the width and the kind that draw and the
 /// presets until the tab is edited, and from then on the names of the document: see
-/// [`edited_tab_core`]. `layouts` are the Paper Space layouts that hold something, each with the
+/// [`edited_tab_core`]. `layouts` includes every Paper Space layout, each with the
 /// layers it uses that the drawing does not declare.
 pub fn info_json(
     drawing: &Drawing,
@@ -354,7 +384,7 @@ pub fn info_json(
             "doc_on": def.is_none_or(|l| l.on),
             "frozen": def.is_some_and(|l| l.frozen),
             "lineweight": lineweight.unwrap_or_else(|| "default".to_owned()),
-            "linetype": linetype,
+            "linetype": def.and_then(|l|l.linetype_name.as_deref()).unwrap_or(linetype),
         })
     };
     let layers = drawing
@@ -362,8 +392,13 @@ pub fn info_json(
         .iter()
         .map(|(name, def)| layer_row(name, Some(def)));
     let world_bbox = diff.map_or(drawing.world_bbox, |(_, report)| report.world_bbox);
-    let layouts = drawing.layouts.iter().filter(|l| l.has_content());
-    let layouts: Vec<Value> = layouts
+    let mut blocks: Vec<_> = drawing
+        .blocks
+        .iter()
+        .filter(|b| !b.name.starts_with('*') && !b.is_xref)
+        .collect();
+    blocks.sort_by_key(|b| &b.name);
+    let layouts: Vec<Value> = drawing.layouts.iter()
         .map(|layout| {
             let mut used: BTreeSet<SmolStr> = BTreeSet::new();
             walk_layout_leaves(drawing, layout, &mut |leaf| {
@@ -371,7 +406,8 @@ pub fn info_json(
             });
             used.extend(layout.viewports.iter().map(|vp| vp.style.layer.clone()));
             used.retain(|name| !drawing.layers.contains_key(name));
-            json!({ "name": layout.name, "bbox": layout.bbox.map(bbox_json), "layers": used })
+            json!({ "name": layout.name, "bbox": layout.bbox.or(layout.paper_bbox).map(bbox_json), "layers": used,
+                "has_content":layout.has_content(),"viewports":layout.viewports.iter().map(viewport_info).collect::<Vec<_>>() })
         })
         .collect();
     let mut info = json!({
@@ -382,7 +418,9 @@ pub fn info_json(
         "unit_to_m": drawing.unit.to_meters(),
         "unit_assumed": drawing.unit_assumed,
         "has_attrs": !drawing.attrs.is_empty(),
-        "paper_space_only": drawing.entities.is_empty() && !layouts.is_empty(),
+        "paper_space_only": drawing.entities.is_empty() && drawing.layouts.iter().any(LayoutSpace::has_content),
+        "savable":false,"dirty":false,
+        "blocks":blocks.iter().map(|b|json!({"name":b.name,"attdefs":b.attdefs})).collect::<Vec<_>>(),
         "layouts": layouts,
         "world_bbox": world_bbox.map(bbox_json),
         "layers": layers.collect::<Vec<_>>(),
@@ -422,7 +460,7 @@ fn default_plot_style(drawing: &Drawing) -> Option<&SmolStr> {
 }
 
 /// True for the name of a color-based (`.ctb`) or a named (`.stb`) plot style table.
-fn is_plot_style_name(name: &str) -> bool {
+pub(crate) fn is_plot_style_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".ctb") || lower.ends_with(".stb")
 }
@@ -622,8 +660,28 @@ pub fn pick_entity(
         None => style.visible,
     };
     let mut hits: Vec<Hit> = Vec::new();
+    let mut frame = None;
+    let mut closest = tol;
     if let Some(layout) = layout {
-        for vp in layout.viewports.iter().filter(|vp| vp.active) {
+        for vp in &layout.viewports {
+            let style = crate::spatial::resolve_effective_style(&tab.drawing, &vp.style, None);
+            if vp.visible && is_shown(&style) && near.intersects(vp.clip_rect) {
+                let distance = geom::boundary_distance(at, &vp.boundary());
+                if distance <= closest {
+                    closest = distance;
+                    frame = Some(
+                        json!({"kind":"VIEWPORT","type":"VIEWPORT","handle":format!("{:X}",vp.handle),"viewport":viewport_info(vp),"bbox":bbox_json(vp.clip_rect),"distance":distance,"layer":style.layer}),
+                    );
+                }
+            }
+            if !vp.active
+                || vp
+                    .clip_polygon
+                    .as_ref()
+                    .is_some_and(|p| !crate::clip_poly::point_in_polygon(at, p))
+            {
+                continue;
+            }
             let (r, to_paper) = (vp.clip_rect, vp.model_to_paper);
             let is_inside = r.min_x < at.x && at.x < r.max_x && r.min_y < at.y && at.y < r.max_y;
             let Some(model_near) = view_in(to_paper, near).filter(|_| is_inside) else {
@@ -632,6 +690,12 @@ pub fn pick_entity(
             walk_viewport(&tab.drawing, model_near, 0.0, &mut |leaf| {
                 let on_paper = leaf.xform.then(to_paper);
                 let bbox = geom::entity_bbox(&leaf.entity.kind, on_paper);
+                if matches!(leaf.entity.kind, EntityKind::Text { .. })
+                    && let (Some(b), Some(p)) = (bbox, &vp.clip_polygon)
+                    && !crate::clip_poly::point_in_polygon(geom::midpoint(b), p)
+                {
+                    return;
+                }
                 let bbox = bbox.and_then(|bbox| intersect_aabb(bbox, r));
                 let is_seen = is_shown(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer);
                 if let Some(bbox) = bbox.filter(|_| is_seen) {
@@ -677,7 +741,11 @@ pub fn pick_entity(
         .into_iter()
         .rev()
         .filter(|hit| hit.distance <= tol)
-        .min_by(|a, b| a.distance.total_cmp(&b.distance))?;
+        .min_by(|a, b| a.distance.total_cmp(&b.distance));
+    if frame.is_some() && hit.as_ref().is_none_or(|h| closest <= h.distance) {
+        return frame;
+    }
+    let hit = hit?;
     let mut json = json!({
         "handle": format!("{:X}", hit.handle),
         "type": hit.kind.type_name(),
@@ -693,7 +761,14 @@ pub fn pick_entity(
     }
     // In Model Space, where the hit can be edited: a hit inside a block names its INSERT.
     if let Some(handle) = hit.edit_handle.filter(|_| layout.is_none()) {
-        json["edit_handle"] = json!(format!("{handle:X}"));
+        if hit.instance_path.is_empty()
+            && let Some(owner) = tab.drawing.attribute_owners.get(&handle)
+        {
+            json["handle"] = json!(format!("{owner:X}"));
+            json["edit_handle"] = json["handle"].clone();
+        } else {
+            json["edit_handle"] = json!(format!("{handle:X}"));
+        }
     }
     // What the dynamic block shows for the INSERT the hit is under: the outermost one, whose
     // handle is the drawing's own even where the hit is inside an XREF.
@@ -819,7 +894,101 @@ pub fn select_box_json(
 pub fn grips_json(edit: &EditSession, handle: &str) -> std::result::Result<Value, String> {
     let grips = grips_for_entity(edit.doc(), handle).map_err(|e| format!("{e:#}"))?;
     let props = entity_props(edit.doc(), handle).map_err(|e| format!("{e:#}"))?;
-    Ok(json!({ "handle": handle, "grips": grips, "props": props }))
+    let h = crate::edit::resolve_all(edit.doc(), &[handle]).map_err(|e| e.to_string())?[0];
+    let attributes: Vec<_> = crate::edit::edit_block::insert_attributes(edit.doc(), h)
+        .into_iter()
+        .map(|(tag, value, invisible)| json!({ "tag":tag,"value":value,"invisible":invisible }))
+        .collect();
+    let mut result = json!({ "handle":handle,"grips":grips,"props":props });
+    if !attributes.is_empty() {
+        result["attributes"] = json!(attributes);
+    }
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+pub struct SavedRevision {
+    pub rev_id: u64,
+}
+
+#[derive(Deserialize)]
+pub struct AuditRequest {
+    #[serde(default)]
+    pub fix: bool,
+}
+
+#[derive(Default, Deserialize)]
+pub struct PublishRequest {
+    #[serde(default)]
+    pub scope: Scope,
+    pub tab: Option<String>,
+    pub layouts: Option<Vec<String>>,
+    pub fit: Option<String>,
+    pub scale: Option<String>,
+    pub plot_style: Option<String>,
+    #[serde(default)]
+    pub lang: crate::report::ReportLang,
+}
+
+impl PublishRequest {
+    pub fn pdf<'a>(
+        &self,
+        drawings: impl IntoIterator<Item = &'a Drawing>,
+        sidecars: &HashMap<String, PlotStyleSpec>,
+    ) -> Result<Vec<u8>> {
+        let style = match self.plot_style.as_deref() {
+            None | Some("auto") => PublishPlotStyle::Auto,
+            Some("none") => PublishPlotStyle::None,
+            name => PublishPlotStyle::Explicit(
+                resolve_plot_style(name, sidecars).map_err(anyhow::Error::msg)?,
+            ),
+        };
+        let mut items = vec![];
+        for drawing in drawings {
+            items.extend(expand_publish_targets(
+                drawing,
+                self.layouts.as_deref(),
+                sidecars,
+                &style,
+            )?);
+        }
+        publish_pdf_bytes(
+            &items,
+            &PublishOptions {
+                fit: crate::pdf::PageFit::parse(self.fit.as_deref().unwrap_or("a3"))?,
+                scale: PlotScale::parse(self.scale.as_deref().unwrap_or("fit"))?,
+                lang: self.lang,
+                title: None,
+            },
+        )
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WblockRequest {
+    #[serde(default)]
+    pub handles: Vec<String>,
+    pub block: Option<String>,
+    #[serde(default)]
+    pub base_point: [f64; 2],
+    pub format: Option<String>,
+}
+impl WblockRequest {
+    pub fn bytes(&self, edit: &EditSession) -> Result<(Vec<u8>, usize)> {
+        let dwg = match self.format.as_deref() {
+            None | Some("dxf") => false,
+            Some("dwg") => true,
+            _ => anyhow::bail!("expected dxf or dwg"),
+        };
+        let handles = crate::edit::resolve_all(edit.doc(), &self.handles)?;
+        crate::edit::wblock_bytes(
+            edit.doc(),
+            &handles,
+            self.block.as_deref(),
+            self.base_point,
+            dwg,
+        )
+    }
 }
 
 /// The JSON body of `POST /api/edit`.
@@ -833,6 +1002,22 @@ pub struct EditBody {
 }
 
 impl EditBody {
+    pub fn allows_paper(&self) -> bool {
+        self.ops.iter().all(|op| {
+            matches!(
+                op,
+                EditOp::Purge {}
+                    | EditOp::Audit { .. }
+                    | EditOp::AddLayout { .. }
+                    | EditOp::CopyLayout { .. }
+                    | EditOp::RenameLayout { .. }
+                    | EditOp::DeleteLayout { .. }
+                    | EditOp::AddViewport { .. }
+                    | EditOp::EditViewport { .. }
+                    | EditOp::SetViewportLayers { .. }
+            )
+        })
+    }
     /// Apply the operations to `edit` as one undo step, or none of them.
     pub fn apply(&self, edit: &mut EditSession) -> Result<EditSummary> {
         edit.apply_batch_with_visibility(&self.ops, self.visible_layers.as_ref())
@@ -843,6 +1028,11 @@ impl EditBody {
 /// name them.
 #[derive(Debug, Default, Deserialize)]
 pub struct EntityQuery {
+    pub block_name: Option<String>,
+    pub color_aci: Option<u8>,
+    pub linetype: Option<String>,
+    pub attr_tag: Option<String>,
+    pub attr_value: Option<String>,
     /// A layer name, in any letter case.
     pub layer: Option<String>,
     /// An [`EntityKind::type_name`], in any letter case.
@@ -886,6 +1076,12 @@ pub fn query_entities(drawing: &Drawing, filter: &EntityQuery) -> Value {
     let (limit, offset) = (filter.limit.unwrap_or(100), filter.offset.unwrap_or(0));
     let mut total = 0;
     let mut entities = Vec::new();
+    let (name, tag, value, line) = (
+        given(&filter.block_name),
+        given(&filter.attr_tag),
+        given(&filter.attr_value),
+        given(&filter.linetype),
+    );
     let mut visit = |leaf: VisitedLeaf| {
         let kind = &leaf.entity.kind;
         let text = match kind.logical() {
@@ -897,6 +1093,16 @@ pub fn query_entities(drawing: &Drawing, filter: &EntityQuery) -> Value {
         let has_text = |needle: &String| text.is_some_and(|t| t.to_lowercase().contains(needle));
         let is_match = layer.as_ref().is_none_or(on_layer)
             && type_name.as_ref().is_none_or(is_kind)
+            && filter
+                .color_aci
+                .is_none_or(|c| c > 0 && leaf.style.aci == Some(c))
+            && line.as_ref().is_none_or(|s| {
+                leaf.style
+                    .linetype_name
+                    .as_deref()
+                    .unwrap_or("CONTINUOUS")
+                    .eq_ignore_ascii_case(s)
+            })
             && needle.as_ref().is_none_or(has_text);
         if !is_match {
             return;
@@ -917,9 +1123,58 @@ pub fn query_entities(drawing: &Drawing, filter: &EntityQuery) -> Value {
         }
         total += 1;
     };
-    match filter.bbox {
-        Some(view) => walk_viewport(drawing, view, 0.0, &mut visit),
-        None => walk_all_leaves(drawing, &mut visit),
+    if name.is_some()
+        || tag.is_some()
+        || value.is_some()
+        || type_name
+            .as_ref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("insert"))
+    {
+        // Walk each placement once, including empty blocks and multi-row INSERTs.
+        let matched: HashSet<_> = drawing
+            .attrs
+            .iter()
+            .filter(|a| {
+                a.layout == "Model"
+                    && a.values.iter().any(|(k, v)| {
+                        tag.as_ref().is_none_or(|t| k.eq_ignore_ascii_case(t))
+                            && value.as_ref().is_none_or(|s| v.eq_ignore_ascii_case(s))
+                    })
+            })
+            .map(|a| a.handle)
+            .collect();
+        let mut seen = HashSet::new();
+        for (entity, &world_bbox) in drawing.entities.iter().zip(&drawing.entity_bboxes) {
+            let EntityKind::Insert { block_idx, .. } = entity.kind else {
+                continue;
+            };
+            let handle = entity.handle;
+            if name.as_ref().is_some_and(|n| {
+                !drawing.blocks[block_idx as usize]
+                    .name
+                    .eq_ignore_ascii_case(n)
+            }) || ((tag.is_some() || value.is_some()) && !matched.contains(&handle))
+                || filter.bbox.is_some_and(|b| !b.intersects(world_bbox))
+                || !seen.insert(handle)
+            {
+                continue;
+            }
+            visit(VisitedLeaf {
+                entity,
+                world_bbox,
+                style: crate::spatial::resolve_effective_style(drawing, &entity.style, None),
+                xform: Affine2d::IDENTITY,
+                key: crate::model::LeafKey {
+                    instance_path: vec![],
+                    handle,
+                },
+            });
+        }
+    } else {
+        match filter.bbox {
+            Some(view) => walk_viewport(drawing, view, 0.0, &mut visit),
+            None => walk_all_leaves(drawing, &mut visit),
+        }
     }
     json!({
         "unit": drawing.unit.short_name(),

@@ -22,12 +22,13 @@ use cad::plot_style::{PlotStyleSpec, load_plot_style_bytes};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
-    BoxParams, EditBody, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS,
-    TabCore, Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name,
-    edit_session, edited_tab_core, export_tab_bytes, folder_sidecar_name, folder_upload_name,
-    grips_json, is_cad_name, modified_dwg_bytes, parse_bbox, pick_entity, query_entities,
-    register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name,
-    select_box_json, snap_json, table_page_json, viewport_cadv,
+    AuditRequest, BoxParams, EditBody, EntityQuery, ExportError, ExportKind, PublishRequest,
+    SavedRevision, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore, Visibility, WblockRequest,
+    add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
+    edited_tab_core, export_tab_bytes, folder_sidecar_name, folder_upload_name, grips_json,
+    is_cad_name, modified_dwg_bytes, parse_bbox, pick_entity, query_entities, register_sidecar,
+    resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name, select_box_json,
+    snap_json, table_page_json, viewport_cadv,
 };
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -645,7 +646,11 @@ impl MemWorkspace {
         let tab = &self.tabs[at];
         check_editable(&tab.core, layout).map_err(bad_request)?;
         let mut edit = tab.session()?;
+        let before = edit.current_rev_id();
         let summary = step(&mut edit).map_err(|e| bad_request(format!("{e:#}")))?;
+        if edit.current_rev_id() == before {
+            return Ok(json!(summary));
+        }
         let core = self.edited_core(tab, edit, tab.unit);
         self.tabs[at].core = core;
         Ok(json!(summary))
@@ -660,7 +665,95 @@ impl MemWorkspace {
         body: &str,
     ) -> MemResult<Value> {
         let body: EditBody = serde_json::from_str(body).map_err(bad_request)?;
-        self.edit_tab(tab, layout, |edit| body.apply(edit))
+        self.edit_tab(tab, layout.filter(|_| !body.allows_paper()), |edit| {
+            body.apply(edit)
+        })
+    }
+
+    pub fn restore_draft(&mut self, tab: Option<&str>, bytes: &[u8]) -> MemResult<Value> {
+        let at = self.tab_at(tab)?;
+        let tab = &self.tabs[at];
+        check_editable(&tab.core, None).map_err(bad_request)?;
+        let mut edit = tab.session()?;
+        edit.restore_draft(bytes).map_err(bad_request)?;
+        let unit = Some(tab.core.drawing.unit);
+        self.tabs[at].core = self.edited_core(tab, edit, unit);
+        self.tabs[at].unit = unit;
+        Ok(json!({"info":self.tabs[at].core.info,"dirty":true}))
+    }
+
+    pub fn mark_saved(&mut self, tab: Option<&str>, body: &str) -> MemResult<Value> {
+        let req: SavedRevision = serde_json::from_str(body).map_err(bad_request)?;
+        let at = self.tab_at(tab)?;
+        self.tabs[at]
+            .core
+            .mark_saved_rev(req.rev_id)
+            .map_err(bad_request)
+    }
+
+    pub fn rev_id(&self, tab: Option<&str>) -> MemResult<u64> {
+        Ok(self
+            .tab(tab)?
+            .core
+            .edit
+            .as_ref()
+            .map_or(0, EditSession::current_rev_id))
+    }
+
+    pub fn wblock(&self, tab: Option<&str>, body: &str) -> MemResult<(Vec<u8>, usize)> {
+        let req: WblockRequest = serde_json::from_str(body).map_err(bad_request)?;
+        req.bytes(&self.tab(tab)?.session()?).map_err(bad_request)
+    }
+
+    pub fn audit(&mut self, tab: Option<&str>, body: &str) -> MemResult<Value> {
+        let req: AuditRequest = serde_json::from_str(body).map_err(bad_request)?;
+        let op = cad::edit::EditOp::Audit { fix: req.fix };
+        if !req.fix {
+            let summary = self
+                .tab(tab)?
+                .session()?
+                .apply_batch(&[op])
+                .map_err(bad_request)?;
+            return Ok(json!({"report":summary.audit}));
+        }
+        let edit = self.edit_tab(tab, None, |e| e.apply_batch(&[op]))?;
+        Ok(json!({"report":edit["audit"],"edit":edit,"info":self.tab(tab)?.core.info}))
+    }
+
+    pub fn publish(&self, body: &str) -> MemResult<Vec<u8>> {
+        let req: PublishRequest = serde_json::from_str(body).map_err(bad_request)?;
+        if req.scope == Scope::Tab {
+            return req
+                .pdf(
+                    [&self.tab(req.tab.as_deref())?.core.drawing],
+                    &self.plot_styles,
+                )
+                .map_err(bad_request);
+        }
+        let folder = self
+            .folder
+            .as_ref()
+            .ok_or_else(|| bad_request("no folder is open"))?;
+        let mut files: Vec<_> = folder.files.iter().collect();
+        files.sort_by_key(|f| &f.name);
+        let drawings = files
+            .into_iter()
+            .map(|f| {
+                if let Some(t) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.storage_key == f.storage_key && t.core.edit.is_some())
+                {
+                    return Ok(std::borrow::Cow::Borrowed(&t.core.drawing));
+                }
+                let mut resolve = folder_resolver(&folder.files, &folder.sidecars, &f.name);
+                load_drawing_bytes_with_resolver(&f.name, &f.bytes, None, &mut resolve)
+                    .map(std::borrow::Cow::Owned)
+                    .map_err(|e| bad_request(format!("{}: {e}", f.name)))
+            })
+            .collect::<MemResult<Vec<_>>>()?;
+        req.pdf(drawings.iter().map(|d| d.as_ref()), &self.plot_styles)
+            .map_err(bad_request)
     }
 
     /// `POST /api/edit/undo`.

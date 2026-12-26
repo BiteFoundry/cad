@@ -56,6 +56,12 @@ fn paper(name: &str, order: i16, inches: bool) -> LayoutSpace {
         tab_order: order,
         paper_units_inches: inches,
         viewports: vec![LayoutViewport {
+            clip_polygon: None,
+            view_center: Point::new(600., 50.),
+            view_height: 1600.,
+            scale,
+            twist_deg: 0.,
+            locked: false,
             handle: 2,
             style: RawStyle::default(),
             visible: false,

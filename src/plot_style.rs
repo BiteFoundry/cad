@@ -157,6 +157,7 @@ mod tests {
             aci,
             lineweight_mm: 0.25,
             linetype: ResolvedLineType::Solid,
+            linetype_name: None,
             linetype_id: None,
             linetype_scale: 1.0,
             plot_style: None,

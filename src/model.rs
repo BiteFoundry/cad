@@ -152,6 +152,7 @@ pub struct RawStyle {
     pub aci: Option<u8>,
     pub lineweight: LineWeightSpec,
     pub linetype: LineTypeSpec,
+    pub linetype_name: Option<SmolStr>,
     /// The dash pattern of a `Resolved` linetype.
     pub linetype_id: LinetypeId,
     /// `$LTSCALE` times the linetype scale of the entity.
@@ -167,6 +168,7 @@ impl Default for RawStyle {
             aci: None,
             lineweight: LineWeightSpec::ByLayer,
             linetype: LineTypeSpec::ByLayer,
+            linetype_name: None,
             linetype_id: None,
             linetype_scale: 1.0,
             plot_style: PlotStyleBinding::ByLayer,
@@ -184,6 +186,7 @@ pub struct EffectiveStyle {
     pub aci: Option<u8>,
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
+    pub linetype_name: Option<SmolStr>,
     /// The dash pattern that is drawn in place of `linetype`, at `linetype_scale`.
     pub linetype_id: LinetypeId,
     pub linetype_scale: f64,
@@ -200,6 +203,7 @@ pub struct LayerDef {
     pub aci: Option<u8>,
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
+    pub linetype_name: Option<SmolStr>,
     pub linetype_id: LinetypeId,
     /// The named plot style of the layer.
     pub plot_style: Option<SmolStr>,
@@ -474,8 +478,18 @@ pub struct CadEntity {
     pub kind: EntityKind,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AttDefInfo {
+    pub tag: String,
+    pub prompt: String,
+    pub default_value: String,
+    pub invisible: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlockDef {
+    pub attdefs: Vec<AttDefInfo>,
+    pub is_xref: bool,
     pub name: SmolStr,
     pub base_point: Point,
     pub entities: Vec<CadEntity>,
@@ -562,13 +576,19 @@ pub struct EmbeddedImage {
     pub height_px: u32,
 }
 
-/// A rectangular window of a Paper Space layout onto Model Space.
+/// A window of a Paper Space layout onto Model Space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutViewport {
     pub handle: u64,
     pub style: RawStyle,
     pub visible: bool,
     pub clip_rect: Aabb,
+    pub clip_polygon: Option<Vec<Point>>,
+    pub view_center: Point,
+    pub view_height: f64,
+    pub scale: f64,
+    pub twist_deg: f64,
+    pub locked: bool,
     pub model_to_paper: Affine2d,
     pub frozen_layers: Vec<SmolStr>,
     /// True when Model Space geometry is projected through this viewport.
@@ -576,6 +596,19 @@ pub struct LayoutViewport {
 }
 
 impl LayoutViewport {
+    pub(crate) fn boundary(&self) -> std::borrow::Cow<'_, [Point]> {
+        let r = self.clip_rect;
+        match &self.clip_polygon {
+            Some(p) => std::borrow::Cow::Borrowed(p),
+            None => std::borrow::Cow::Owned(vec![
+                Point::new(r.min_x, r.min_y),
+                Point::new(r.max_x, r.min_y),
+                Point::new(r.max_x, r.max_y),
+                Point::new(r.min_x, r.max_y),
+            ]),
+        }
+    }
+
     pub fn is_layer_frozen(&self, layer: &str) -> bool {
         self.frozen_layers.iter().any(|frozen| frozen == layer)
     }
@@ -585,6 +618,7 @@ impl LayoutViewport {
 /// fills `entity_bboxes`, `bbox`, and `bvh`.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutSpace {
+    pub paper_bbox: Option<Aabb>,
     pub name: SmolStr,
     pub tab_order: i16,
     pub entities: Vec<CadEntity>,
@@ -633,6 +667,7 @@ pub struct Drawing {
     pub skipped_types: BTreeMap<SmolStr, usize>,
     pub skipped_cycles: Vec<SmolStr>,
     pub attrs: Vec<AttrInstance>,
+    pub attribute_owners: std::collections::HashMap<u64, u64>,
     pub layouts: Vec<LayoutSpace>,
     pub tables: Vec<NativeTable>,
     /// `WIPEOUTFRAME`: 0 hides wipeout frames, 1 shows and plots them, 2 shows them on screen only.
@@ -676,6 +711,7 @@ impl Drawing {
             skipped_types: BTreeMap::new(),
             skipped_cycles: Vec::new(),
             attrs: Vec::new(),
+            attribute_owners: Default::default(),
             layouts: Vec::new(),
             tables: Vec::new(),
             wipeout_frame: 1,

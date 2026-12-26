@@ -23,12 +23,13 @@ fn text(answer: MemResult<Value>) -> Js<String> {
     answer.map(|json| json.to_string()).map_err(thrown)
 }
 
-/// The export `modified_dwg`: the DWG file, and the count of the header
+/// A drawing export, the snapshot revision and, for DWG, the count in the header
 /// `X-Cad-Dwg-Diagnostics` that `cad serve` sends with it.
 #[wasm_bindgen(getter_with_clone)]
 pub struct DwgExport {
     pub bytes: Vec<u8>,
     pub diagnostics: u32,
+    pub rev_id: u64,
 }
 
 #[wasm_bindgen]
@@ -281,11 +282,21 @@ impl WasmEngine {
         layer: Option<String>,
         kind: Option<String>,
         text_contains: Option<String>,
+        block_name: Option<String>,
+        color_aci: Option<u8>,
+        linetype: Option<String>,
+        attr_tag: Option<String>,
+        attr_value: Option<String>,
         bbox: Option<String>,
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Js<String> {
         let filter = EntityQuery {
+            block_name,
+            color_aci,
+            linetype,
+            attr_tag,
+            attr_value,
             layer,
             kind,
             text: text_contains,
@@ -375,7 +386,52 @@ impl WasmEngine {
     pub fn export_modified_dwg(&self, tab: Option<String>) -> Js<DwgExport> {
         let (bytes, warned) = self.ws.export_dwg(tab.as_deref()).map_err(thrown)?;
         let diagnostics = u32::try_from(warned).unwrap_or(u32::MAX);
-        Ok(DwgExport { bytes, diagnostics })
+        Ok(DwgExport {
+            bytes,
+            diagnostics,
+            rev_id: self.edit_rev(tab)?,
+        })
+    }
+
+    pub fn export_modified_dxf(&self, tab: Option<String>) -> Js<DwgExport> {
+        let bytes = self
+            .ws
+            .export_bytes("modified_dxf", None, tab.as_deref(), "", None, None, None)
+            .map_err(thrown)?;
+        Ok(DwgExport {
+            bytes,
+            diagnostics: 0,
+            rev_id: self.edit_rev(tab)?,
+        })
+    }
+
+    fn edit_rev(&self, tab: Option<String>) -> Js<u64> {
+        self.ws.rev_id(tab.as_deref()).map_err(thrown)
+    }
+
+    pub fn wblock(&self, tab: Option<String>, body: &str) -> Js<DwgExport> {
+        let (bytes, n) = self.ws.wblock(tab.as_deref(), body).map_err(thrown)?;
+        Ok(DwgExport {
+            bytes,
+            diagnostics: n as u32,
+            rev_id: self.edit_rev(tab)?,
+        })
+    }
+
+    pub fn mark_saved(&mut self, tab: Option<String>, body: &str) -> Js<String> {
+        text(self.ws.mark_saved(tab.as_deref(), body))
+    }
+
+    pub fn audit(&mut self, tab: Option<String>, body: &str) -> Js<String> {
+        text(self.ws.audit(tab.as_deref(), body))
+    }
+
+    pub fn restore_draft(&mut self, tab: Option<String>, bytes: &[u8]) -> Js<String> {
+        text(self.ws.restore_draft(tab.as_deref(), bytes))
+    }
+
+    pub fn publish(&self, body: &str) -> Js<Vec<u8>> {
+        self.ws.publish(body).map_err(thrown)
     }
 
     /// The file extension and `Content-Type` of the export `kind`, as the JSON text
