@@ -4,6 +4,7 @@ pub mod batch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cad_gen;
 pub(crate) mod clip_poly;
+pub mod coord;
 pub mod diff;
 pub mod edit;
 pub mod extrude3d;

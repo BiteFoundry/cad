@@ -28,7 +28,7 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::markup::resolve_photo_path;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::diff::DiffReport;
 use crate::markup::{Defect, DefectGeometry, DefectKind, MarkupFile};
@@ -51,7 +51,7 @@ const MARKER_COLOR: (u8, u8, u8) = (0xDC, 0x26, 0x26);
 
 /// Language of inspection report headings, labels, and defect kind names. Defaults to Korean for
 /// existing CLI and MCP callers; the web UI sends `en` or `ko`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReportLang {
     En,
