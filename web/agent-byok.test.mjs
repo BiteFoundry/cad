@@ -138,7 +138,7 @@ const EDIT_FIELDS_V17 = {
 const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
 const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
 
-test("the providers and the fifteen tool schemas are the frozen contract", () => {
+test("the providers and the sixteen tool schemas are the frozen contract", () => {
   assert.deepEqual(BYOK_PROVIDERS, {
     openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
     anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
@@ -151,6 +151,22 @@ test("the providers and the fifteen tool schemas are the frozen contract", () =>
   const layers = { type: "array", items: { type: "string" } };
   const unit = { type: "string", enum: ["mm", "cm", "m", "in", "ft"] };
   const tuple = (n, items = number) => ({ type: "array", minItems: n, maxItems: n, items });
+  const string = { type: "string" };
+  const bool = { type: "boolean" };
+  const role = {
+    type: "string", enum: [
+      "column", "beam", "struct_wall", "slab", "foundation", "grid",
+      "arch_wall", "arch_door", "arch_window", "room_boundary", "shaft", "elec_shaft", "elec_room",
+      "escape_stair", "emergency_elevator", "combustible_storage", "floor_boundary", "hydrant_excluded",
+      "fire_zone", "fire_wall", "fire_shutter", "fire_pipe", "fire_duct", "hydrant",
+      "mech_duct", "mech_pipe", "wet_pipe", "gas_pipe", "gas_meter", "gas_joint", "riser",
+      "elec_tray", "elec_conduit", "elec_panel", "elec_meter_switchgear", "elec_switch", "elec_outlet",
+      "ev_charger", "insul", "ignore", "unclassified",
+    ],
+  };
+  const overrides = {
+    type: "array", items: { type: "object", required: ["layer", "role"], properties: { layer: string, role } },
+  };
   assert.deepEqual(
     BYOK_TOOLS.map(({ name, parameters }) => [name, parameters]),
     [
@@ -383,6 +399,61 @@ test("the providers and the fifteen tool schemas are the frozen contract", () =>
           slab_thickness_mm: number, wall_layers: layers, column_layers: layers, door_layers: layers, window_layers: layers,
         },
       }],
+      ["cad_coord", {
+        type: "object", required: ["mode"],
+        properties: {
+          mode: { type: "string", enum: ["layers", "run"] },
+          file, overlay_file: file, lang: { type: "string", enum: ["en", "ko"] },
+          roles_confirmed: bool, base_layers: overrides, overlay_layers: overrides,
+          rules: {
+            type: "array", items: {
+              type: "string", enum: [
+                "arch-struct-column-diff", "shaft-alignment-diff", "service-column-overlap", "riser-struct-overlap",
+                "service-beam-and-wall-query", "fire-compartment-crossing", "fire-boundary-continuity",
+                "elec-wet-gas-room-query", "insul-continuity-query", "ev-charger-clearance", "fire-zone-area-limit",
+                "legacy-fire-door-term", "hydrant-coverage-25m", "insul-table3-check",
+              ],
+            },
+          },
+          align_tol_mm: number, size_tol_mm: number, match_radius_mm: number, cluster_radius_mm: number,
+          premises: {
+            type: "object", properties: {
+              floor: string, base_revision: string, overlay_revision: string,
+              permit_application_date: string, housing_approval_application_date: string, housing_units: { type: "integer" },
+              overlay_same_floor_scale_aligned: bool, shaft_floor_to_floor: bool, services_real_route_confirmed: bool,
+              risers_through_floor_confirmed: bool, article46_1_applies: bool, centerline_boundary_confirmed: bool,
+              floor_band: { type: "string", enum: ["up_to10_f", "floor11_plus"] },
+              has_auto_extinguishing: bool, non_combustible_interior_finish: bool, no_article46_2_exemption: bool,
+              self_propelled_underground_parking: bool, ev_kec_2026_applies: bool, ev_same_floor_confirmed: bool,
+              ev_measurement_origin_confirmed: bool, hydrant_set_complete: bool,
+              energy_region: { type: "string", enum: ["jungbu1", "jungbu2", "nambu", "jeju"] },
+              condensation_region: { type: "string", enum: ["jungbu1", "jungbu2", "nambu"] },
+              insulation_checks: {
+                type: "array", items: {
+                  type: "object", required: ["label", "assembly", "exposure", "residential_apt", "grade", "thickness_mm"],
+                  properties: {
+                    label: string, assembly: { type: "string", enum: ["exterior_wall", "top_roof", "lowest_floor", "heated_interfloor"] },
+                    exposure: { type: "string", enum: ["direct", "indirect"] },
+                    residential_apt: bool, underfloor_heating: bool,
+                    grade: { type: "string", enum: ["ga", "na", "da", "ra"] }, thickness_mm: number,
+                    source_ref: {
+                      type: "object", required: ["source", "handle", "leaf_handle", "instance_path", "layer", "role"],
+                      properties: {
+                        source: { type: "string", enum: ["base", "overlay", "cross"] }, handle: string, leaf_handle: string,
+                        instance_path: { type: "array", items: tuple(3, { type: "integer" }) }, layer: string, role,
+                      },
+                    },
+                  },
+                },
+              },
+              plenum: {
+                type: "object", properties: { floor_height_mm: number, beam_depth_mm: number, ceiling_height_mm: number, duct_height_mm: number },
+              },
+            },
+          },
+          offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1 },
+        },
+      }],
     ],
   );
   for (const tool of BYOK_TOOLS) {
@@ -404,16 +475,37 @@ test("selection context preserves all handles, optional properties and the selec
   assert.equal(formatSelectionContext({ file, items: [], part3d }), "CAD selection " + JSON.stringify({ file, part3d }));
 });
 
-test("review presets clarify sketches first, review details, and inspect both 3D views", async () => {
-  const { sketch, detail, extrude } = REVIEW_PRESETS;
+test("review presets clarify sketches, review details and coordination, and inspect both 3D views", async () => {
+  const { sketch, detail, coord, extrude } = REVIEW_PRESETS;
+  const notices = {
+    en: "Compares 2D plan geometry and supplied premises only; does not determine structural safety or statutory compliance.",
+    ko: "평면 도면의 겹침과 입력된 조건만 비교합니다. 구조 안전과 법규 적합 여부는 판정하지 않습니다.",
+  };
+  const { calls } = await run("openai", [openaiText("ok")]);
+  const { instructions } = calls[0].body;
   for (const lang of ["en", "ko"]) {
     assert.match(sketch[lang], /(?:numbered|번호).+?(?:immediate|즉시).+?cad_markup_add.+?OPENING \?.+?cad_create_2d.+?cad_extrude_3d/s);
-    assert.match(detail[lang], /1:5.*1:10.*cad_lint\(profile: "compliance"\).*cad_query.*cad_focus\(capture: true\)/);
-    assert.equal(detail[lang].match(/licensed engineer|건축사·기술사/g)?.length, 1);
+    for (const prompt of [detail[lang], coord[lang], instructions]) {
+      assert.equal(prompt.split(notices[lang]).length, 2);
+    }
+    assert.doesNotMatch(detail[lang], /cad_lint/);
+    assert.match(detail[lang], /(?:ask|질문).*(?:building use|용도).*500.*(?:application dates|신청일).*(?:project spec|공사시방서)/);
+    assert.match(detail[lang], /(?:Energy Saving Standards|에너지절약설계기준).*2026-06-26.*(?:Condensation Prevention|결로방지)/);
+    assert.match(detail[lang], /1:5.*1:10.*cad_info.*cad_query.*cad_focus\(capture: true\)/);
+    assert.ok(detail[lang].includes('cad_coord(mode: "run", rules: ["insul-continuity-query", "insul-table3-check"])'));
+    assert.match(detail[lang], /(?:vapor barrier|방습층).*(?:overlap|중첩).*(?:fire-spread-prevention band|화재확산방지구조).*(?:firestop|내화채움)/);
+    assert.match(detail[lang], /\[KCS .*?(?:project spec prevails|공사시방서 우선)\].*cad_markup_add\(kind: "RV" \| "RFI"\)/);
+    assert.match(coord[lang], /cad_coord\(mode: "layers"\).*roles_confirmed: true.*cad_coord\(mode: "run"\)/);
+    assert.match(coord[lang], /0(?: items|건).*(?:coverage|검사 범위).*(?:unclassified|미분류).*(?:skipped rules|건너뛴 규칙).*(?:missing premises|누락된 조건)/);
+    assert.match(coord[lang], /Tier A.*confirmed_overlap.*alignment_mismatch.*Tier B.*coordination_query.*missing_info.*cad_markup_add\(kind: "RFI"\)/);
+    assert.match(coord[lang], /cad_focus/);
+    assert.match(coord[lang], /neutral questions by trade.*legal fault|질의 대상\(초안\).*공종별.*중립.*법적 책임/);
     assert.match(extrude[lang], /cad_extrude_3d.*cad_focus.*camera_3d.*azimuth: 35.*elevation: 24.*capture: true.*azimuth: 145/);
   }
-  const { calls } = await run("openai", [openaiText("ok")]);
-  assert.match(calls[0].body.instructions, /numbered questions.*confirmation.*immediate draft.*cad_create_2d.*cad_extrude_3d/);
+  assert.match(instructions, /numbered questions.*confirmation.*immediate draft.*cad_create_2d.*cad_extrude_3d/);
+  assert.doesNotMatch(instructions, /cad_lint.*compliance/i);
+  assert.match(instructions, /cad_coord\(mode: "layers"\).*cad_coord\(mode: "run"\).*0 items.*coverage.*unclassified.*skipped rules/);
+  assert.match(instructions, /Never declare compliance.*assign fault.*which drawing governs/);
 });
 
 test("demo serializes once and checks the complete UTF-8 payload at exactly 6 MiB", () => {
@@ -742,20 +834,24 @@ test("Gemini: key header, clean declarations, functionResponse and the capture a
 test("Gemini: every schema node of the sixteen declarations holds only the keywords Gemini takes", async () => {
   const { calls } = await run("gemini", [gemini({ text: "ok" })]);
   const keywords = new Set(["type", "description", "enum", "properties", "required", "items", "minimum", "maximum", "minItems", "maxItems"]);
+  const types = new Set(["string", "number", "integer", "boolean", "array", "object"]);
   let nodes = 0;
   // The keys of a `properties` map are names the tool gives, not keywords: each of its values is a schema.
   const walk = (schema, path) => {
     nodes += 1;
-    assert.equal(typeof schema.type, "string", `${path}.type`);
+    assert.ok(types.has(schema.type), `${path}.type`);
     assert.equal(schema.type === "array", "items" in schema, `${path}.items`);
+    assert.equal(schema.type === "object", "properties" in schema, `${path}.properties`);
     for (const key of Object.keys(schema)) assert.ok(keywords.has(key), `${path}.${key}`);
     for (const [name, child] of Object.entries(schema.properties ?? {})) walk(child, `${path}.properties.${name}`);
     if (schema.items) walk(schema.items, `${path}.items`);
   };
   const declarations = calls[0].body.tools[0].functionDeclarations;
   assert.deepEqual(declarations.map(({ name }) => name), BYOK_TOOLS.map(({ name }) => name));
-  assert.equal(declarations.length, 15);
+  assert.equal(declarations.length, 16);
   for (const { name, parameters } of declarations) if (parameters) walk(parameters, name);
+  const coord = declarations.find(({ name }) => name === "cad_coord");
+  assert.deepEqual(coord, BYOK_TOOLS.find(({ name }) => name === "cad_coord"));
   // cad_diff pages by a flat schema: its section and offset are declared, and nothing is closed off.
   const diff = declarations.find(({ name }) => name === "cad_diff").parameters;
   assert.deepEqual(Object.keys(diff.properties), ["file", "section", "offset"]);
@@ -771,7 +867,7 @@ test("cad_edit is one flat schema over the fields of the 49 EditOps, with no uni
   const { parameters } = BYOK_TOOLS.find(({ name }) => name === "cad_edit");
   const op = parameters.properties.operations.items;
   assert.deepEqual(op.properties.op.enum, EDIT_OPS);
-  assert.equal(BYOK_TOOLS.length, 15);
+  assert.equal(BYOK_TOOLS.length, 16);
   assert.equal(EDIT_OPS.length, 49);
   // Every field of every EditOp of src/edit.rs, and nothing else: serde reads the batch as it is sent.
   assert.deepEqual(
@@ -797,7 +893,7 @@ test("Gemini: the cad_edit declaration as it is sent lists the 49 ops under the 
   // What goes over the wire: the request body as the JSON text Gemini parses.
   const sent = JSON.parse(JSON.stringify(calls[0].body));
   const declarations = sent.tools[0].functionDeclarations;
-  assert.equal(declarations.length, 15);
+  assert.equal(declarations.length, 16);
   const edit = declarations.filter(({ name }) => name === "cad_edit");
   assert.equal(edit.length, 1);
   const op = edit[0].parameters.properties.operations.items;
