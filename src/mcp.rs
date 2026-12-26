@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 use crate::batch::collect_cad_files_in_scope;
 use crate::cad_gen::{self, CreatedFiles, CreatedModelUpdate, PathLock};
+use crate::coord::{self, CoordOptions};
 use crate::diff::{DiffOptions, LayerDelta, diff_drawings};
 use crate::edit::{EditOp, EditSession};
 use crate::geom;
@@ -42,7 +43,9 @@ use crate::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use crate::render::{
     PngOptions, RenderTheme, render_diff_png, render_drawing_png, write_drawing_svg,
 };
-use crate::report::{ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf};
+use crate::report::{
+    ReportLang, ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf,
+};
 use crate::sanitize::{SanitizeOptions, write_sanitized};
 use crate::sheets::{detect_sheets, detect_sheets_in_files, write_sheets_pdf, write_sheets_xlsx};
 use crate::spatial::{Aabb, Point, VisitedLeaf, walk_all_leaves, walk_viewport};
@@ -354,6 +357,23 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
             "required": required, "additionalProperties": false,
         })
     };
+    let lang = || json!({"type":"string","enum":["en","ko"],"default":"en"});
+    let coord_options = || {
+        let overrides = json!({"type":"array", "items":schema(&["layer","role"], json!({
+            "layer": text("Layer name"), "role": text("Coordination role in snake_case")
+        }))});
+        schema(
+            &[],
+            json!({
+                "base_layers": overrides, "overlay_layers": overrides,
+                "use_suggested_defaults":{"type":"boolean"}, "roles_confirmed":{"type":"boolean"},
+                "align_tol_mm":{"type":"number"}, "size_tol_mm":{"type":"number"},
+                "match_radius_mm":{"type":"number"}, "cluster_radius_mm":{"type":"number"},
+                "rules":{"type":"array","items":{"type":"string"}},
+                "premises":{"type":"object","description":"Project premises, including floor, revisions, alignment and statutory inputs"}
+            }),
+        )
+    };
 
     // One `json!` of all the fields of an entity or a part would pass the macro recursion limit.
     let fields = |fields: Vec<(&str, Value)>| -> Value {
@@ -589,6 +609,18 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::read_only(
+            "cad_coord",
+            "Suggest drawing layer roles (layers) or run coordination checks (run). Continue with next_offset. Set roles_confirmed only after reviewing assignments.",
+            schema(
+                &["file"],
+                json!({
+                    "file":file(), "overlay_file":file(), "input_unit":unit(),
+                    "mode":{"type":"string","enum":["layers","run"],"default":"run"},
+                    "lang":lang(), "options":coord_options(), "limit":count(1), "offset":count(0)
+                }),
+            ),
+        ),
         McpToolDef::write(
             "cad_markup_add",
             "Record a field defect or design-review comment in the drawing's .cad-markup.json sidecar.",
@@ -618,7 +650,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
             "Write a standalone block to a new DXF or DWG, or produce PDF, XLSX, DOCX, PNG, STL, or SVG, replacing an earlier \
              export at the same path. The drawing itself is never changed.",
             schema(
-                &["kind", "file", "output"],
+                &["file", "kind", "output"],
                 json!({
                     "kind": {
                         "type": "string",
@@ -626,10 +658,11 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                             "publish_pdf","wblock_dxf","wblock_dwg",
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
                             "report_docx", "report_pdf", "png", "svg", "stl",
-                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx",
+                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx", "coord_xlsx",
                         ],
                     },
                     "file": file(),
+                    "overlay_file":file(), "lang":lang(), "options":coord_options(),
                     "old_file": text("Older revision; required for diff_pdf, diff_xlsx, and \
                                       diff_docx, and makes png show the changes"),
                     "output": text("Output path inside the server root, with the extension of kind"),
@@ -939,6 +972,7 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_lint" => lint(call)?,
         "cad_sheets" => sheets(call)?,
         "cad_tables" => tables(call)?,
+        "cad_coord" => return cad_coord(call).map(Into::into),
         "cad_extrude_3d" => extrude_3d(call)?,
         "cad_markup_add" => markup_add(call)?,
         "cad_export" => export(call)?,
@@ -1414,6 +1448,70 @@ fn sheets(call: &Call) -> McpResult<Value> {
     }))
 }
 
+fn coord_report(
+    call: &Call,
+    file: &Path,
+    base: &Drawing,
+    overlay: Option<&Path>,
+) -> McpResult<coord::CoordReport> {
+    let opts: CoordOptions = call.optional("options")?.unwrap_or_default();
+    let lang = call.optional("lang")?.unwrap_or(ReportLang::En);
+    let other = overlay.map(|path| call.load_scoped(path)).transpose()?;
+    let name = overlay.map(crate::workspace::file_name);
+    coord::run_coord(
+        base,
+        &crate::workspace::file_name(file),
+        other.as_ref().zip(name.as_deref()),
+        &opts,
+        lang,
+    )
+    .map_err(|e| McpError::invalid_params(e.to_string()))
+}
+
+fn cad_coord(call: &Call) -> McpResult<ToolCallOutput> {
+    const BUDGET: usize = 24_000;
+    let file = call.path("file")?;
+    let overlay = call.optional_path("overlay_file")?;
+    let offset = call.args.optional_usize("offset")?.unwrap_or_default();
+    let limit = call.args.optional_usize("limit")?;
+    if limit == Some(0) {
+        return Err(McpError::invalid_params("limit must be positive"));
+    }
+    let base = call.load_scoped(&file)?;
+    let page = match call.args.optional_str("mode")?.as_deref().unwrap_or("run") {
+        "layers" => {
+            let layers = coord::suggest_layer_map(&base);
+            let other = match overlay {
+                Some(path) => coord::suggest_layer_map(&call.load_scoped(&path)?),
+                None => Vec::new(),
+            };
+            call.saw(
+                Some(&file),
+                "",
+                None,
+                format!("{} layers", layers.len() + other.len()),
+            );
+            json!(coord::page_coord_layers(
+                &layers, &other, offset, limit, BUDGET
+            ))
+        }
+        "run" => {
+            let report = coord_report(call, &file, &base, overlay.as_deref())?;
+            call.saw(
+                Some(&file),
+                "",
+                None,
+                format!("{} coordination items", report.items.len()),
+            );
+            json!(coord::page_coord_run(&report, offset, limit, BUDGET))
+        }
+        _ => return Err(McpError::invalid_params("mode must be layers or run")),
+    };
+    let text = crate::workspace::coord_page_json(&page, BUDGET)
+        .map_err(|e| McpError::invalid_params(e.to_string()))?;
+    Ok(ToolCallOutput::text(text).with_structured_content(page))
+}
+
 fn tables(call: &Call) -> McpResult<Value> {
     let (limit, offset) = call.page()?;
     let index = call.args.optional_usize("table")?;
@@ -1521,6 +1619,7 @@ enum ExportKind {
     SheetsPdf,
     SheetsXlsx,
     TablesXlsx,
+    CoordXlsx,
     DiffDocx,
 }
 
@@ -1538,6 +1637,7 @@ impl ExportKind {
             | Self::DiffXlsx
             | Self::LintXlsx
             | Self::SheetsXlsx
+            | Self::CoordXlsx
             | Self::TablesXlsx => "xlsx",
             Self::ReportDocx | Self::DiffDocx => "docx",
             Self::Png => "png",
@@ -1552,7 +1652,11 @@ fn export(call: &Call) -> McpResult<Value> {
     let file = call.path("file")?;
     let old_file = call.optional_path("old_file")?;
     let output = call.path("output")?;
-    if output == file || old_file.as_ref() == Some(&output) {
+    if kind != ExportKind::CoordXlsx && call.args.get("options").is_some() {
+        return Err(McpError::invalid_params("options requires kind coord_xlsx"));
+    }
+    let overlay = call.optional_path("overlay_file")?;
+    if output == file || old_file.as_ref() == Some(&output) || overlay.as_ref() == Some(&output) {
         return Err(McpError::invalid_params(format!(
             "output '{}' would overwrite an input drawing",
             output.display()
@@ -1623,7 +1727,7 @@ fn export(call: &Call) -> McpResult<Value> {
         call.confine_sidecar(&file)?;
     }
 
-    let d = if kind == ExportKind::PublishPdf {
+    let d = if matches!(kind, ExportKind::PublishPdf | ExportKind::CoordXlsx) {
         call.load_scoped(&file)?
     } else {
         call.load(&file)?
@@ -1703,6 +1807,11 @@ fn export(call: &Call) -> McpResult<Value> {
         }
         (ExportKind::SheetsPdf, _) => write_sheets_pdf(&d, &detect_sheets(&d), &page, &output),
         (ExportKind::SheetsXlsx, _) => write_sheets_xlsx(&detect_sheets(&d).into(), &output),
+        (ExportKind::CoordXlsx, _) => {
+            let report = coord_report(call, &file, &d, overlay.as_deref())?;
+            coord::coord_xlsx_bytes_with_lang(&report)
+                .and_then(|bytes| Ok(write_atomic_no_follow(&output, &bytes)?))
+        }
         (ExportKind::TablesXlsx, _) => write_tables_xlsx(&extract_tables(&d), &output),
     };
     let bytes = written.and_then(|()| Ok(std::fs::metadata(&output)?.len()));

@@ -261,6 +261,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check coordination within a drawing or against an overlay.
+    Coord(Box<CoordArgs>),
     /// Extract tables as rows, columns, and merges: native ACAD_TABLEs and schedules drawn from
     /// lines and text, with one Excel sheet per table.
     Tables {
@@ -383,6 +385,30 @@ struct DiffArgs {
     /// Print JSON summary instead of text.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(clap::Args)]
+struct CoordArgs {
+    file: PathBuf,
+    #[arg(long)]
+    overlay: Option<PathBuf>,
+    /// JSON object with base_layers and overlay_layers, inline or from a file.
+    #[arg(long)]
+    layers_json: Option<String>,
+    /// Project premises as a JSON object or path.
+    #[arg(long)]
+    premises_json: Option<String>,
+    /// Confirm the layer roles after reviewing the assignments.
+    #[arg(long)]
+    roles_confirmed: bool,
+    #[arg(long, default_value = "en", value_parser = ["ko","en"])]
+    lang: String,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    xlsx: Option<PathBuf>,
+    #[arg(long, value_parser = parse_unit)]
+    input_unit: Option<Unit>,
 }
 
 #[derive(clap::Args)]
@@ -745,6 +771,7 @@ fn main() -> Result<()> {
             xlsx.as_deref(),
             json,
         ),
+        Command::Coord(args) => run_coord(&args),
         Command::Tables {
             file,
             xlsx,
@@ -1468,6 +1495,91 @@ fn run_sheets(
     }
     if !report.errors.is_empty() {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_coord(args: &CoordArgs) -> Result<()> {
+    use cad::coord::{self, CoordOptions, LayerOverride};
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct Layers {
+        base_layers: Vec<LayerOverride>,
+        overlay_layers: Vec<LayerOverride>,
+    }
+
+    fn object<T: serde::de::DeserializeOwned + Default>(input: Option<&str>) -> Result<T> {
+        match input {
+            None => Ok(T::default()),
+            Some(raw) if raw.trim_start().starts_with('{') => Ok(serde_json::from_str(raw)?),
+            Some(path) => Ok(serde_json::from_reader(
+                File::open(path).with_context(|| format!("cannot open {path}"))?,
+            )?),
+        }
+    }
+
+    let layers: Layers = object(args.layers_json.as_deref()).context("--layers-json")?;
+    let options = CoordOptions {
+        base_layers: layers.base_layers,
+        overlay_layers: layers.overlay_layers,
+        roles_confirmed: args.roles_confirmed,
+        premises: object(args.premises_json.as_deref()).context("--premises-json")?,
+        ..CoordOptions::default()
+    };
+    let load = |path: &Path| load_with_sidecars(path, args.input_unit);
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let base = load(&args.file)?;
+    let overlay = args.overlay.as_deref().map(load).transpose()?;
+    let overlay_name = args.overlay.as_deref().map(name);
+    let lang = if args.lang == "ko" {
+        cad::report::ReportLang::Ko
+    } else {
+        cad::report::ReportLang::En
+    };
+    let report = coord::run_coord(
+        &base,
+        &name(&args.file),
+        overlay.as_ref().zip(overlay_name.as_deref()),
+        &options,
+        lang,
+    )?;
+    if let Some(out) = &args.xlsx {
+        let mut inputs = vec![args.file.as_path()];
+        inputs.extend(args.overlay.as_deref());
+        inputs.extend(
+            [&args.layers_json, &args.premises_json]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.trim_start().starts_with('{'))
+                .map(Path::new),
+        );
+        check_output_collisions(&inputs, &[out])?;
+        bitefoundry_runtime::write_atomic_no_follow(
+            out,
+            &coord::coord_xlsx_bytes_with_lang(&report)?,
+        )?;
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{}\n{} ({})",
+            report.scope_notice,
+            report.file,
+            report.items.len()
+        );
+        for item in report.items {
+            println!(
+                "#{} [{}] {} {}",
+                item.id, item.rule, item.fact, item.question
+            );
+        }
     }
     Ok(())
 }

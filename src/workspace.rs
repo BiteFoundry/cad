@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use smol_str::SmolStr;
 
 use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes_with_lang};
+use crate::coord::{
+    self, CoordOptions, CoordReport, LayerSuggestion, RevcloudError, SelectedCoordItem,
+};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::edit::{
     EditOp, EditSession, EditSummary, SnapMode, SnapModes, edit_pick_handle, entity_props,
@@ -34,7 +37,9 @@ use crate::publish::{
 use crate::render::{
     ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
 };
-use crate::report::{ReportOptions, diff_docx_bytes, inspection_docx_bytes, inspection_pdf_bytes};
+use crate::report::{
+    ReportLang, ReportOptions, diff_docx_bytes, inspection_docx_bytes, inspection_pdf_bytes,
+};
 use crate::sheets::{SheetReport, detect_sheets, sheets_pdf_bytes, sheets_xlsx_bytes_with_lang};
 use crate::spatial::{
     Aabb, Affine2d, Point, VisitedLeaf, index_drawing, intersect_aabb, view_in, walk_all_leaves,
@@ -143,6 +148,7 @@ pub enum ExportKind {
     SheetsPdf,
     SheetsXlsx,
     TablesXlsx,
+    CoordXlsx,
     DiffDocx,
     /// The drawing with its edits, as a DXF file.
     ModifiedDxf,
@@ -162,6 +168,7 @@ impl ExportKind {
             | Self::AttrsXlsx
             | Self::LintXlsx
             | Self::SheetsXlsx
+            | Self::CoordXlsx
             | Self::TablesXlsx => (
                 "xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -183,6 +190,113 @@ pub enum ExportError {
     BadRequest(String),
     Conflict(String),
     Internal(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordRunRequest {
+    #[serde(default)]
+    pub overlay_tab: Option<String>,
+    #[serde(default)]
+    pub options: CoordOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordRevcloudRequest {
+    #[serde(default)]
+    pub overlay_tab: Option<String>,
+    #[serde(default)]
+    pub options: CoordOptions,
+    pub selected: Vec<SelectedCoordItem>,
+    #[serde(default)]
+    pub layer: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+pub fn parse_coord_run_request(raw: &str) -> Result<CoordRunRequest> {
+    Ok(serde_json::from_str(if raw.trim().is_empty() {
+        "{}"
+    } else {
+        raw
+    })?)
+}
+
+pub fn parse_coord_revcloud_request(raw: &str) -> Result<CoordRevcloudRequest> {
+    Ok(serde_json::from_str(raw)?)
+}
+
+/// The shared pagers keep the first row even if it alone exceeds the budget.
+/// Check the final UTF-8 payload before a transport can truncate the JSON.
+pub fn coord_page_json(page: &impl serde::Serialize, max_bytes: usize) -> Result<String> {
+    let text = serde_json::to_string(page)?;
+    anyhow::ensure!(
+        text.len() <= max_bytes,
+        "coordination page exceeds {max_bytes} bytes. Shorten labels or use the full report"
+    );
+    Ok(text)
+}
+
+#[derive(serde::Serialize)]
+pub struct CoordLayersResponse {
+    pub base: Vec<LayerSuggestion>,
+    pub overlay: Vec<LayerSuggestion>,
+}
+
+fn check_coord_tabs(base: &TabCore, overlay: Option<&TabCore>) -> Result<()> {
+    anyhow::ensure!(
+        base.diff.is_none() && overlay.is_none_or(|t| t.diff.is_none()),
+        "coordination requires individual drawing tabs"
+    );
+    Ok(())
+}
+
+pub fn coord_layers_for_tabs(
+    base: &TabCore,
+    overlay: Option<&TabCore>,
+) -> Result<CoordLayersResponse> {
+    check_coord_tabs(base, overlay)?;
+    Ok(CoordLayersResponse {
+        base: coord::suggest_layer_map(&base.drawing),
+        overlay: overlay
+            .map(|t| coord::suggest_layer_map(&t.drawing))
+            .unwrap_or_default(),
+    })
+}
+
+pub fn coord_tabs(
+    base: &TabCore,
+    overlay: Option<&TabCore>,
+    opts: &CoordOptions,
+    lang: ReportLang,
+) -> Result<CoordReport> {
+    check_coord_tabs(base, overlay)?;
+    coord::run_coord(
+        &base.drawing,
+        &base.file_name,
+        overlay.map(|t| (&t.drawing, t.file_name.as_str())),
+        opts,
+        lang,
+    )
+}
+
+pub fn coord_revcloud_ops_for_tabs(
+    base: &TabCore,
+    overlay: Option<&TabCore>,
+    req: &CoordRevcloudRequest,
+    lang: ReportLang,
+) -> Result<(CoordReport, Vec<EditOp>), RevcloudError> {
+    let report = coord_tabs(base, overlay, &req.options, lang)
+        .map_err(|e| RevcloudError::BadRequest(e.to_string()))?;
+    let ops = coord::coord_revcloud_ops(
+        &report,
+        base.drawing.unit,
+        &req.selected,
+        req.layer.as_deref(),
+        req.color.as_deref(),
+    )?;
+    Ok((report, ops))
 }
 
 /// An open drawing, with the older revision it is compared with in a Diff tab.
@@ -1359,6 +1473,11 @@ where
         ..PdfOptions::default()
     };
     let bytes = match kind {
+        ExportKind::CoordXlsx => {
+            return Err(ExportError::BadRequest(
+                "coord_xlsx requires a coordination request".into(),
+            ));
+        }
         ExportKind::DiffPdf => diff_pdf_bytes(diff()?.0, &pdf),
         ExportKind::DiffXlsx => {
             let (diff, delta) = diff()?;

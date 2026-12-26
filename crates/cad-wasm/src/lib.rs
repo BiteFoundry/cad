@@ -38,6 +38,66 @@ pub struct WasmEngine {
     ws: MemWorkspace,
 }
 
+// Keep typed errors available to native callers. The JS bindings below convert them to exceptions.
+impl WasmEngine {
+    pub fn coord_layers_json(&self, tab: Option<&str>, overlay: Option<&str>) -> MemResult<String> {
+        self.ws.coord_layers_json(tab, overlay)
+    }
+
+    pub fn coord_layers_paged_json(
+        &self,
+        tab: Option<&str>,
+        overlay: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> MemResult<String> {
+        self.ws
+            .coord_layers_paged_json(tab, overlay, offset, limit, max_bytes)
+    }
+
+    pub fn coord_json(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<String> {
+        self.ws.coord_json(tab, body, lang)
+    }
+
+    pub fn coord_paged_json(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> MemResult<String> {
+        self.ws
+            .coord_paged_json(tab, body, lang, offset, limit, max_bytes)
+    }
+
+    pub fn coord_revclouds(
+        &mut self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<String> {
+        self.ws.coord_revclouds(tab, layout, body, lang)
+    }
+
+    pub fn export_coord_xlsx(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<Vec<u8>> {
+        self.ws.export_coord_xlsx(tab, body, lang)
+    }
+}
+
 #[wasm_bindgen]
 impl WasmEngine {
     #[wasm_bindgen(constructor)]
@@ -220,6 +280,80 @@ impl WasmEngine {
             self.ws
                 .import_pdf(tab.as_deref(), name, pdf_bytes, opts_json),
         )
+    }
+
+    #[wasm_bindgen(js_name = coord_layers_json)]
+    pub fn js_coord_layers_json(&self, tab: Option<String>, overlay: Option<String>) -> Js<String> {
+        self.coord_layers_json(tab.as_deref(), overlay.as_deref())
+            .map_err(thrown)
+    }
+
+    #[wasm_bindgen(js_name = coord_layers_paged_json)]
+    pub fn js_coord_layers_paged_json(
+        &self,
+        tab: Option<String>,
+        overlay: Option<String>,
+        offset: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> Js<String> {
+        self.coord_layers_paged_json(tab.as_deref(), overlay.as_deref(), offset, limit, max_bytes)
+            .map_err(thrown)
+    }
+
+    #[wasm_bindgen(js_name = coord_json)]
+    pub fn js_coord_json(
+        &self,
+        tab: Option<String>,
+        body: &str,
+        lang: Option<String>,
+    ) -> Js<String> {
+        self.coord_json(tab.as_deref(), body, lang.as_deref())
+            .map_err(thrown)
+    }
+
+    #[wasm_bindgen(js_name = coord_paged_json)]
+    pub fn js_coord_paged_json(
+        &self,
+        tab: Option<String>,
+        body: &str,
+        lang: Option<String>,
+        offset: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> Js<String> {
+        self.coord_paged_json(
+            tab.as_deref(),
+            body,
+            lang.as_deref(),
+            offset,
+            limit,
+            max_bytes,
+        )
+        .map_err(thrown)
+    }
+
+    #[wasm_bindgen(js_name = coord_revclouds)]
+    pub fn js_coord_revclouds(
+        &mut self,
+        tab: Option<String>,
+        layout: Option<String>,
+        body: &str,
+        lang: Option<String>,
+    ) -> Js<String> {
+        self.coord_revclouds(tab.as_deref(), layout.as_deref(), body, lang.as_deref())
+            .map_err(thrown)
+    }
+
+    #[wasm_bindgen(js_name = export_coord_xlsx)]
+    pub fn js_export_coord_xlsx(
+        &self,
+        tab: Option<String>,
+        body: &str,
+        lang: Option<String>,
+    ) -> Js<Vec<u8>> {
+        self.export_coord_xlsx(tab.as_deref(), body, lang.as_deref())
+            .map_err(thrown)
     }
 
     pub fn diff_revclouds(&mut self, tab: Option<String>, opts_json: &str) -> Js<String> {

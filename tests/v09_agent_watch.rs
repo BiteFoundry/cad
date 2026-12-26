@@ -181,9 +181,9 @@ fn a_read_only_server_tells_its_tool_calls_in_order() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    // The 11 read tools of `cad mcp`, and the two that need a viewer.
-    assert_eq!(names.len(), 13, "{names:?}");
-    assert_eq!(names[11..], ["cad_focus", "cad_viewer_state"]);
+    // The 12 read tools of `cad mcp`, and the two that need a viewer.
+    assert_eq!(names.len(), 14, "{names:?}");
+    assert_eq!(names[12..], ["cad_focus", "cad_viewer_state"]);
     assert!(!names.contains(&"cad_markup_add"));
 
     // A page is already waiting when the first call ends.

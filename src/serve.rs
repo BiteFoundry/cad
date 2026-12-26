@@ -44,6 +44,7 @@ use crate::attrs::{
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
 use crate::cad_gen::PartSlice;
+use crate::coord::{self, RevcloudError};
 use crate::edit::{EditSession, EditSummary};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use crate::load::{load_drawing, load_drawing_bytes_with_resolver};
@@ -66,6 +67,10 @@ use crate::workspace::{
     load_drawing_in_scope, modified_dwg_bytes, parse_extrude_options, pick_entity, query_entities,
     read_dir_sidecars, register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style,
     sanitize_name, scope_resolver, select_box_json, snap_json, table_page_json, viewport_cadv,
+};
+use crate::workspace::{
+    coord_layers_for_tabs, coord_page_json, coord_revcloud_ops_for_tabs, coord_tabs,
+    parse_coord_revcloud_request, parse_coord_run_request,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -313,6 +318,9 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/lint", get(get_lint))
         .route("/api/script", post(post_script))
         .route("/api/import-pdf", post(post_import_pdf).layer(open_limit))
+        .route("/api/coord-layers", get(get_coord_layers))
+        .route("/api/coord", post(post_coord))
+        .route("/api/coord-revclouds", post(post_coord_revclouds))
         .route("/api/diff-revclouds", post(post_revclouds))
         .route("/api/table", get(get_table))
         .route("/api/viewport", get(get_viewport))
@@ -2177,6 +2185,160 @@ async fn get_photo(
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
 }
 
+// Coordination reads both tabs from one workspace revision.
+struct CoordSnapshot {
+    base: Arc<TabEntry>,
+    overlay: Option<Arc<TabEntry>>,
+}
+
+impl CoordSnapshot {
+    fn read(ws: &Workspace, tab: Option<&str>, overlay: Option<&str>) -> Api<Self> {
+        let state = ws.read();
+        Ok(Self {
+            base: state.tab(tab)?,
+            overlay: overlay.map(|id| state.tab(Some(id))).transpose()?,
+        })
+    }
+
+    fn overlay(&self) -> Option<&TabCore> {
+        self.overlay.as_ref().map(|t| &t.core)
+    }
+}
+
+#[derive(Deserialize)]
+struct CoordQuery {
+    tab: Option<String>,
+    overlay_tab: Option<String>,
+    #[serde(default)]
+    lang: ReportLang,
+    paged: Option<u8>,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+impl CoordQuery {
+    fn response<T: Serialize>(
+        &self,
+        full: impl Serialize,
+        page: impl FnOnce(usize) -> T,
+    ) -> Api<Response> {
+        if self.paged != Some(1) {
+            return Ok(Json(full).into_response());
+        }
+        let max = self.max_bytes.unwrap_or(18_000);
+        let text = coord_page_json(&page(max), max).map_err(bad_request)?;
+        Ok(([(header::CONTENT_TYPE, "application/json")], text).into_response())
+    }
+}
+
+async fn get_coord_layers(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<CoordQuery>,
+) -> Api<Response> {
+    let snap = CoordSnapshot::read(&ws, q.tab.as_deref(), q.overlay_tab.as_deref())?;
+    blocking(move || {
+        let layers = coord_layers_for_tabs(&snap.base.core, snap.overlay()).map_err(bad_request)?;
+        q.response(&layers, |max| {
+            coord::page_coord_layers(&layers.base, &layers.overlay, q.offset, q.limit, max)
+        })
+    })
+    .await
+}
+
+fn coord_report(
+    ws: &Workspace,
+    tab: Option<&str>,
+    body: &[u8],
+    lang: ReportLang,
+) -> Api<coord::CoordReport> {
+    let raw = std::str::from_utf8(body).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let req = parse_coord_run_request(raw).map_err(bad_request)?;
+    let snap = CoordSnapshot::read(ws, tab, req.overlay_tab.as_deref())?;
+    coord_tabs(&snap.base.core, snap.overlay(), &req.options, lang).map_err(bad_request)
+}
+
+async fn post_coord(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<CoordQuery>,
+    body: Bytes,
+) -> Api<Response> {
+    blocking(move || {
+        let report = coord_report(&ws, q.tab.as_deref(), &body, q.lang)?;
+        q.response(&report, |max| {
+            coord::page_coord_run(&report, q.offset, q.limit, max)
+        })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct CoordRevcloudTarget {
+    tab: Option<String>,
+    layout: Option<String>,
+    #[serde(default)]
+    lang: ReportLang,
+}
+
+async fn post_coord_revclouds(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<CoordRevcloudTarget>,
+    body: String,
+) -> Api<Json<Value>> {
+    let req = parse_coord_revcloud_request(&body).map_err(bad_request)?;
+    let id = ws.tab(target.tab.as_deref())?.id.clone();
+    let _gate = ws.lock_tab(&id).await;
+    let snap = CoordSnapshot::read(&ws, Some(&id), req.overlay_tab.as_deref())?;
+    check_editable(&snap.base.core, target.layout.as_deref()).map_err(ApiError::bad_request)?;
+    let noop = || Json(json!({"applied":0, "edit":null, "info":snap.base.core.info}));
+    if req.selected.is_empty() {
+        return Ok(noop());
+    }
+    let loader = ws.clone();
+    let base = snap.base.clone();
+    let overlay = snap.overlay.clone();
+    let result = blocking(move || {
+        let (_, ops) = coord_revcloud_ops_for_tabs(
+            &base.core,
+            overlay.as_ref().map(|t| &t.core),
+            &req,
+            target.lang,
+        )
+        .map_err(|e| match e {
+            RevcloudError::BadRequest(msg) => ApiError::bad_request(msg),
+            RevcloudError::Conflict(msg) => ApiError::conflict(msg),
+        })?;
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        let mut edit = base.session().map_err(bad_request)?;
+        let summary = edit.apply_batch(&ops).map_err(bad_request)?;
+        Ok(Some((
+            Arc::new(base.edited(edit, base.unit, &loader.scope)),
+            summary,
+            ops.len(),
+        )))
+    })
+    .await?;
+    let Some((tab, summary, applied)) = result else {
+        return Ok(noop());
+    };
+    {
+        let mut state = ws.write();
+        let at = state.edit_index(&snap.base)?;
+        if let Some(overlay) = &snap.overlay {
+            state
+                .edit_index(overlay)
+                .map_err(|_| ApiError::conflict("overlay changed or closed during edit"))?;
+        }
+        state.tabs[at] = tab.clone();
+    }
+    Ok(Json(
+        json!({"applied":applied, "edit":summary, "info":tab.core.info}),
+    ))
+}
+
 // ── Exports ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -2200,6 +2362,21 @@ async fn post_export(
     Query(mut params): Query<ExportParams>,
     body: Bytes,
 ) -> Api<Response> {
+    if params.kind == ExportKind::CoordXlsx {
+        let bytes = blocking(move || {
+            let report = coord_report(&ws, params.tab.as_deref(), &body, params.lang)?;
+            coord::coord_xlsx_bytes_with_lang(&report).map_err(internal)
+        })
+        .await?;
+        let (extension, content_type) = params.kind.file_type();
+        return Ok(download_response(
+            bytes,
+            "coord-checklist",
+            extension,
+            content_type,
+            None,
+        ));
+    }
     params.layout = (params.layout).filter(|_| params.kind == ExportKind::DrawingPdf);
     let body: Option<Value> = serde_json::from_slice(&body).ok();
     if let Some(profile) = body.as_ref().and_then(|b| b.get("profile")) {

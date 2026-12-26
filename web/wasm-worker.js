@@ -169,6 +169,20 @@ async function answer({ method, path, headers, body, parts }) {
   }
   if (at === "GET /api/attrs") return json(engine.attrs_json(query.get("scope"), tab));
   if (at === "GET /api/grep") return json(engine.grep_json(query.get("q") ?? "", query.get("scope"), tab));
+  if (at === "GET /api/coord-layers" || at === "POST /api/coord") {
+    const layers = at === "GET /api/coord-layers";
+    const overlay = query.get("overlay_tab");
+    const lang = query.get("lang");
+    if (query.get("paged") === "1") {
+      const page = [number("offset"), optional("limit"), optional("max_bytes") ?? 18000];
+      return json(layers ? engine.coord_layers_paged_json(tab, overlay, ...page)
+        : engine.coord_paged_json(tab, body ?? "{}", lang, ...page));
+    }
+    return json(layers ? engine.coord_layers_json(tab, overlay) : engine.coord_json(tab, body ?? "{}", lang));
+  }
+  if (at === "POST /api/coord-revclouds") {
+    return json(engine.coord_revclouds(tab, query.get("layout"), body ?? "{}", query.get("lang")));
+  }
   if (at === "GET /api/table") {
     return json(engine.table_json(tab, number("table"), optional("offset"), optional("limit")));
   }
@@ -192,6 +206,11 @@ async function answer({ method, path, headers, body, parts }) {
   }
   if (at === "POST /api/export") {
     const kind = query.get("kind") ?? "";
+    if (kind === "coord_xlsx") {
+      const { content_type } = JSON.parse(WasmEngine.export_file_type(kind));
+      return binary(engine.export_coord_xlsx(tab, body ?? "{}", query.get("lang")), content_type,
+        { "Content-Disposition": 'attachment; filename="coord-checklist.xlsx"' });
+    }
     if (FONT_KINDS.has(kind)) await ensureFont();
     const utc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
     // As the server reads it: the field `plot_style` of a JSON body, and else the one of the query.

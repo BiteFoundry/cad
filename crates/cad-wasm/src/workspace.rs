@@ -10,6 +10,7 @@ use anyhow::anyhow;
 use cad::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
+use cad::coord::{self, RevcloudError};
 use cad::edit::EditSession;
 use cad::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use cad::load::{ResolveFile, load_drawing_bytes_with_resolver};
@@ -31,6 +32,10 @@ use cad::workspace::{
     snap_json, table_page_json, viewport_cadv,
 };
 use cad::workspace::{GeneratedTab, ScriptRequest, extrude_tab_to_mesh3d, parse_extrude_options};
+use cad::workspace::{
+    coord_layers_for_tabs, coord_page_json, coord_revcloud_ops_for_tabs, coord_tabs,
+    parse_coord_revcloud_request, parse_coord_run_request,
+};
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
@@ -704,6 +709,121 @@ impl MemWorkspace {
         response["info"] = self.tabs[at].core.info.clone();
         response["workspace"] = self.workspace_json();
         response
+    }
+
+    fn coord_overlay(&self, id: Option<&str>) -> MemResult<Option<&TabCore>> {
+        id.map(|id| self.tab(Some(id)).map(|t| &t.core)).transpose()
+    }
+
+    fn coord_layers(
+        &self,
+        tab: Option<&str>,
+        overlay: Option<&str>,
+    ) -> MemResult<cad::workspace::CoordLayersResponse> {
+        coord_layers_for_tabs(&self.tab(tab)?.core, self.coord_overlay(overlay)?)
+            .map_err(bad_request)
+    }
+
+    fn coord_report(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<coord::CoordReport> {
+        let req = parse_coord_run_request(body).map_err(bad_request)?;
+        coord_tabs(
+            &self.tab(tab)?.core,
+            self.coord_overlay(req.overlay_tab.as_deref())?,
+            &req.options,
+            parse_or_default("lang", lang)?,
+        )
+        .map_err(bad_request)
+    }
+
+    pub fn coord_layers_json(&self, tab: Option<&str>, overlay: Option<&str>) -> MemResult<String> {
+        serde_json::to_string(&self.coord_layers(tab, overlay)?).map_err(|e| MemError::new(500, e))
+    }
+
+    pub fn coord_layers_paged_json(
+        &self,
+        tab: Option<&str>,
+        overlay: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> MemResult<String> {
+        let layers = self.coord_layers(tab, overlay)?;
+        coord_page_json(
+            &coord::page_coord_layers(&layers.base, &layers.overlay, offset, limit, max_bytes),
+            max_bytes,
+        )
+        .map_err(bad_request)
+    }
+
+    pub fn coord_json(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<String> {
+        serde_json::to_string(&self.coord_report(tab, body, lang)?)
+            .map_err(|e| MemError::new(500, e))
+    }
+
+    pub fn coord_paged_json(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        max_bytes: usize,
+    ) -> MemResult<String> {
+        let report = self.coord_report(tab, body, lang)?;
+        coord_page_json(
+            &coord::page_coord_run(&report, offset, limit, max_bytes),
+            max_bytes,
+        )
+        .map_err(bad_request)
+    }
+
+    pub fn export_coord_xlsx(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<Vec<u8>> {
+        coord::coord_xlsx_bytes_with_lang(&self.coord_report(tab, body, lang)?).map_err(internal)
+    }
+
+    pub fn coord_revclouds(
+        &mut self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<String> {
+        let req = parse_coord_revcloud_request(body).map_err(bad_request)?;
+        let lang = parse_or_default("lang", lang)?;
+        let base = &self.tab(tab)?.core;
+        let overlay = self.coord_overlay(req.overlay_tab.as_deref())?;
+        check_editable(base, layout).map_err(bad_request)?;
+        let ops = if req.selected.is_empty() {
+            Vec::new()
+        } else {
+            coord_revcloud_ops_for_tabs(base, overlay, &req, lang)
+                .map_err(|e| match e {
+                    RevcloudError::BadRequest(msg) => bad_request(msg),
+                    RevcloudError::Conflict(msg) => MemError::new(409, msg),
+                })?
+                .1
+        };
+        let edit = if ops.is_empty() {
+            Value::Null
+        } else {
+            self.edit_tab(tab, layout, |e| e.apply_batch(&ops))?
+        };
+        Ok(json!({"applied":ops.len(), "edit":edit, "info":self.tab(tab)?.core.info}).to_string())
     }
 
     pub fn diff_revclouds(&mut self, tab: Option<&str>, opts_json: &str) -> MemResult<Value> {
