@@ -18,8 +18,9 @@ A single native Rust binary (`unsafe_code = "forbid"`) for real-world 2D CAD wor
 ## Quickstart
 
 ```sh
-# Run without installing (Node 18+): the browser workspace, one drawing, or the stdio MCP server
+# Run without installing (Node 18+): the browser workspace, 1-command MCP auto-setup, or stdio MCP
 npx @bitefoundry/cad
+npx -y @bitefoundry/cad setup
 npx @bitefoundry/cad serve drawing.dwg --open
 npx @bitefoundry/cad mcp --root .
 
@@ -70,6 +71,13 @@ cad mcp --root .
 ```
 
 ## MCP Setup & 3-Way Cross-Check (`cad` ↔ `xlsx` ↔ `docx`)
+
+```sh
+# Auto-configure installed clients (Claude Code, Codex, Claude Desktop, Cursor, VS Code, Gemini CLI)
+npx -y @bitefoundry/cad setup
+```
+
+Or add the stdio server manually:
 
 ```json
 { "mcpServers": { "cad": { "command": "npx", "args": ["-y", "@bitefoundry/cad", "mcp", "--root", "."] } } }

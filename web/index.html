@@ -460,7 +460,8 @@
     <span id="agent-mode" class="lint-chip" hidden></span>
   </div>
   <div id="agent-connect">
-    <p class="hint" id="mcp-connect-lead" data-i18n="mcpConnectLead">Connect your own CLI or desktop AI subscription via MCP:</p>
+    <p class="hint" id="mcp-connect-lead" data-i18n="mcpConnectLead">Auto-configure installed AI clients in one command, or pick a client:</p>
+    <p class="agent-row wasm-only"><code>npx -y @bitefoundry/cad setup</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
     <nav id="mcp-clients" class="mcp-tabs" aria-label="AI client">
       <button type="button" data-mcp-client="claude-code" aria-pressed="true">Claude Code</button>
       <button type="button" data-mcp-client="codex" aria-pressed="false">Codex</button>

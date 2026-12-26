@@ -16,6 +16,7 @@ use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg
 use cad::report::{ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf};
 use cad::sanitize::{SanitizeOptions, write_sanitized};
 use cad::serve::ServeArgs;
+use cad::setup::{Client as SetupClient, EnvPaths, SetupOptions, format_setup_text, run_setup};
 use cad::sheets::{
     FolderSheetReport, SheetSource, detect_sheets, detect_sheets_in_files, write_sheets_pdf,
     write_sheets_xlsx, write_split_sheet_pdfs,
@@ -301,6 +302,27 @@ enum Command {
         #[arg(long)]
         read_only: bool,
     },
+    /// Configure installed AI clients (Claude Code, Codex, Claude Desktop, Cursor, VS Code,
+    /// Gemini CLI) to connect to the `cad` MCP server in one command.
+    Setup {
+        /// Clients to configure (claude-code, codex, claude-desktop, cursor, vscode, gemini-cli,
+        /// or all; comma-separated or repeatable). Omit to auto-detect installed clients.
+        #[arg(long, value_delimiter = ',', value_parser = parse_setup_clients)]
+        client: Vec<Vec<SetupClient>>,
+        /// Root directory boundary passed to `cad mcp --root` (defaults to `.` for CLI/IDE
+        /// clients and your home directory for Claude Desktop).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Configure MCP clients in read-only mode (11 read tools only).
+        #[arg(long)]
+        read_only: bool,
+        /// Remove the `cad` MCP entry from detected or selected client configs.
+        #[arg(long)]
+        remove: bool,
+        /// Print JSON summary instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run Phase 0 parser, geometry, encoding, and 100k-entity spatial benchmark gates.
     Spike {
         #[arg(long, default_value = "fixtures")]
@@ -326,6 +348,10 @@ fn parse_fail_on(s: &str) -> Result<Severity, String> {
 
 fn parse_theme(s: &str) -> Result<RenderTheme, String> {
     RenderTheme::from_cli_str(s).ok_or_else(|| "expected dark, light, or plotter".to_string())
+}
+
+fn parse_setup_clients(s: &str) -> Result<Vec<SetupClient>, String> {
+    SetupClient::parse_list_item(s)
 }
 
 fn normalize_for_collision(path: &Path) -> PathBuf {
@@ -536,6 +562,31 @@ fn main() -> Result<()> {
                 None => std::env::current_dir()?,
             };
             cad::mcp::run_stdio(root, read_only)
+        }
+        Command::Setup {
+            client,
+            root,
+            read_only,
+            remove,
+            json,
+        } => {
+            let env = EnvPaths::from_env()?;
+            let exe_path =
+                std::env::current_exe().context("cannot locate running cad executable")?;
+            let opts = SetupOptions {
+                clients: client.into_iter().flatten().collect(),
+                root,
+                read_only,
+                remove,
+                exe_path,
+            };
+            let report = run_setup(&opts, &env)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_setup_text(&report));
+            }
+            Ok(())
         }
         Command::Spike { fixtures } => cad::spike::run_spike(&fixtures),
     }

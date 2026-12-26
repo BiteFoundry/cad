@@ -24,6 +24,8 @@ pub mod report;
 pub mod sanitize;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod setup;
 pub mod sheets;
 pub mod shx;
 pub mod spatial;
