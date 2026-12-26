@@ -254,5 +254,17 @@ export function parseStl(bytes, fileName, meta = null) {
     return { name, color, positions: positions.slice(start, end), normals: normals.slice(start, end), indices: Uint32Array.from({ length: count * 3 }, (_, i) => i) };
   });
   const unit = meta?.unit ?? headerUnit;
-  return { format: "stl", unit: unit ?? "mm", unitAssumed: !unit, ...computeMeshMetrics(parts) };
+  const metrics = computeMeshMetrics(parts);
+  // Extrusions store local f32 vertices. Restore only the world-space references.
+  const off = meta?.origin_offset ?? meta?.extrude?.origin_offset;
+  if (Array.isArray(off) && off.length === 3 && off.every(Number.isFinite)) {
+    for (const [i, axis] of ["x", "y", "z"].entries()) {
+      metrics.origin[i] += off[i];
+      for (const { bbox } of [metrics, ...metrics.parts]) {
+        bbox["min_" + axis] += off[i];
+        bbox["max_" + axis] += off[i];
+      }
+    }
+  }
+  return { format: "stl", unit: unit ?? "mm", unitAssumed: !unit, ...metrics };
 }

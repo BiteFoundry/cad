@@ -177,6 +177,24 @@
   --sheet-tick: rgb(255 255 255 / 0.26);
 }
 
+:root[data-workspace="classic"] {
+  --ground: #1b1f26;
+  --tray: #191d24;
+  --head-top: #2a303c;
+  --head-bot: #222730;
+  --panel: #222730;
+  --tint: #2a303c;
+  --surface: #303744;
+  --hover: #394454;
+  --text: #f6f9ff;
+  --secondary: #cdd7e6;
+  --accent: #76c5ff;
+  --accent-signal: #90d2ff;
+  --hairline: rgb(220 239 255 / 0.65);
+}
+#toggle-workspace[aria-pressed="true"] { background: var(--accent-tint); border-color: var(--accent-signal); }
+#toggle-workspace svg { width: 16px; height: 16px; }
+
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--scroll) transparent; }
 html, body { overflow-x: clip; }
 [hidden] { display: none !important; }
@@ -700,6 +718,16 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 .pane-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text); }
 .pane-head .actions { display: flex; gap: 2px; }
 #side-lint .pane-head { gap: 6px; flex-wrap: wrap; }
+#review-switch { display: inline-grid; grid-template-columns: 1fr 1fr; }
+#review-switch button { padding: 8px 10px; font-size: 11.5px; line-height: 1.1; border-color: var(--rule-strong); border-radius: 6px 0 0 6px; }
+#review-switch button + button { border-left: 0; border-radius: 0 6px 6px 0; }
+#review-switch button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-signal); font-weight: 600; }
+#clash-overlay-tab, #clash-pane { min-width: 0; }
+#clash-disjoint { padding: 6px 8px; background: var(--banner-bg); color: var(--banner-text); border-left: 2px solid var(--modified); }
+#clash-trades { display: flex; flex-wrap: wrap; gap: 4px; }
+#clash-pane > div:empty { display: none; }
+#clash-trades button, #byok-presets button { flex: none; padding: 4px 6px; font-size: 11.5px; border-color: var(--rule); }
+#clash-trades button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
 #lint-profile { font-size: 12px; padding: 3px 5px; }
 #diff-revcloud-btn { margin: 10px 12px; width: auto; flex: none; }
 .pane-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
@@ -867,6 +895,8 @@ summary:hover { color: var(--text); }
 #stage[data-tool="measure"], #stage[data-tool="line"], #stage[data-tool="polygon"], #stage[data-tool="point"], #stage[data-tool="cad"] { cursor: crosshair; }
 #canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
 #grid, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+#crosshair { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke: var(--hairline); shape-rendering: crispEdges; pointer-events: none; }
+#stage:has(#crosshair:not([hidden])) { cursor: none; }
 #grid { pointer-events: none; }
 #stage3d { position: absolute; inset: 0; user-select: none; }
 #canvas3d, #overlay3d { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -1138,6 +1168,18 @@ body:not(.is-wasm) .start-grid { grid-template-columns: minmax(0, 520px); justif
 
 /* ── Docked AutoCAD Command Bar & Bottom Status Strip ─────────────────────── */
 
+#cmd-history {
+  flex: none;
+  height: 60px;
+  padding: 2px 12px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  font: 12px/18px var(--mono);
+  color: var(--secondary);
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
 .cmdbar {
   display: flex;
   align-items: center;
@@ -1392,6 +1434,13 @@ body.is-wasm .http-only { display: none !important; }
 #byok-key { grid-column: 1 / -1; }
 #byok-provider[hidden] + #byok-model { grid-column: 1 / -1; }
 #byok-note.is-error { color: var(--danger-text); }
+#byok-presets, #byok-attachments, .sketch-strip { display: flex; flex-wrap: nowrap; gap: 5px; overflow-x: auto; }
+#byok-selection { display: flex; align-items: center; gap: 6px; padding-left: 8px; border-radius: 6px; color: var(--accent-signal); background: var(--accent-tint); }
+#byok-selection span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#byok-attachments button { display: flex; align-items: center; gap: 2px; padding: 2px; border-color: var(--rule); }
+#byok-attachments img, .sketch-strip img { flex: none; width: 52px; height: 42px; object-fit: contain; background: white; border-radius: 4px; }
+.sketch-strip { margin-top: 6px; }
+#byok-drawer select, #byok-key { min-width: 0; max-width: 100%; }
 #byok-log { flex: 1; min-height: 0; margin: 0 -14px; padding: 2px 14px; overflow-y: auto; list-style: none; display: flex; flex-direction: column; gap: 8px; }
 #byok-log > li { flex: none; }
 #byok-log li { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.48; }
@@ -1603,7 +1652,10 @@ body.is-wasm .http-only { display: none !important; }
   .start-foot { margin-top: 0; }
   #empty-state { padding: 24px 18px; }
   /* The drawer comes up from the foot of the sheet, so the drawing stays in sight above it. */
-  #byok-drawer { top: auto; right: 0; width: 100%; max-height: 72%; border-right: 0; border-top: 1px solid var(--rule-strong); }
+  #byok-drawer { top: auto; right: 0; width: 100%; max-height: 72%; border-right: 0; border-top: 1px solid var(--rule-strong); overflow-y: auto; scroll-padding-bottom: 48px; }
+  #byok-log { flex: none; overflow: visible; }
+  #byok-form { position: sticky; bottom: 0; background: var(--panel); padding-top: 6px; border-top: 1px solid var(--list-rule); z-index: 2; }
+  #byok-drawer > *, #byok-log > li { min-width: 0; }
   main { grid-template-columns: 1fr 1fr; grid-template-rows: minmax(0, 1fr) 36%; }
   .canvas-area { grid-area: 1 / 1 / 2 / 3; }
   body.inspector-hidden main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) 36%; }
@@ -1624,7 +1676,7 @@ body.is-wasm .http-only { display: none !important; }
 
 @media (max-width: 560px) {
   .topbar { padding: 6px 8px; gap: 6px; }
-  .bar-right { gap: 4px; }
+  .bar-right { gap: 4px; max-width: 100%; flex-wrap: wrap; }
   .head-cta, .head-btn { padding: 0 7px; }
   .wf-seg button { font-size: 11px; padding: 0 4px; gap: 3px; }
   .wf-cnt { display: none; }
