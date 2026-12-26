@@ -21,11 +21,14 @@ use crate::report::ReportLang;
 use crate::spatial::{Aabb, Affine2d, VisitedLeaf, walk_all_leaves, walk_layout_leaves};
 use crate::takeoff::{self, Column, QUANTITY_FMT, Table, name_col, number_col, outline_keys, text};
 
+#[path = "lint_code.rs"]
+mod lint_code;
+
 /// Findings of one rule that `/api/info` lists; `by_rule` counts them all.
 const INFO_FINDINGS_PER_RULE: usize = 100;
 
 /// Rule id, English label, Korean label.
-const RULES: [(&str, &str, &str); 7] = [
+const RULES: [(&str, &str, &str); 12] = [
     ("unit-assumed", "Drawing unit assumed", "도면 단위 가정"),
     ("layer-zero", "Entity on layer 0", "레이어 0 객체"),
     ("duplicate-geometry", "Duplicate geometry", "중복 도형"),
@@ -41,6 +44,19 @@ const RULES: [(&str, &str, &str); 7] = [
         "Layer name not allowed",
         "허용되지 않는 레이어 이름",
     ),
+    ("text-overlap", "Overlapping text", "문자 겹침"),
+    ("text-height", "Text too small", "문자 높이 부족"),
+    (
+        "title-block-missing",
+        "Missing title block field",
+        "표제란 항목 누락",
+    ),
+    (
+        "dim-override",
+        "Dimension override mismatch",
+        "치수 재정의 불일치",
+    ),
+    ("clearance-min", "Insufficient clearance", "유효 폭 부족"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -51,19 +67,131 @@ pub enum Severity {
     Info,
 }
 
-/// The layer standard of `--rules <file.json>`, which turns the `layer-name` rule on.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LintProfile {
+    #[default]
+    Default,
+    Aia,
+    Iso13567,
+    Ks,
+    Compliance,
+}
+
+impl LintProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Aia => "aia",
+            Self::Iso13567 => "iso13567",
+            Self::Ks => "ks",
+            Self::Compliance => "compliance",
+        }
+    }
+}
+
+impl std::str::FromStr for LintProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [
+            Self::Default,
+            Self::Aia,
+            Self::Iso13567,
+            Self::Ks,
+            Self::Compliance,
+        ]
+        .into_iter()
+        .find(|p| p.as_str().eq_ignore_ascii_case(s))
+        .ok_or_else(|| {
+            format!("unknown lint profile '{s}', expected default, aia, iso13567, ks or compliance")
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearanceRule {
+    /// Case-insensitive substring of a layer or block name.
+    pub pattern: String,
+    pub min_width_mm: f64,
+}
+
+/// Overrides from `--rules <file.json>`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LintRules {
-    /// A layer must start with one of these, whatever the letter case; empty allows every name.
+    /// A non-empty list replaces the profile's layer prefixes, ignoring case.
     pub allowed_layer_prefixes: Vec<String>,
     /// Layers that must not be used, whatever the letter case.
     pub forbidden_layers: Vec<String>,
+    pub profile: Option<LintProfile>,
+    pub min_text_height_mm: Option<f64>,
+    /// Denominator of the printed Model Space scale (1:N).
+    pub model_scale: Option<f64>,
+    pub check_text_overlap: Option<bool>,
+    pub check_dim_override: Option<bool>,
+    pub dim_override_tolerance_pct: Option<f64>,
+    pub required_title_tags: Option<Vec<String>>,
+    /// A non-empty list replaces the profile's width checks.
+    pub clearances: Vec<ClearanceRule>,
+}
+
+impl LintRules {
+    /// Choose the profile before applying individual overrides from the file.
+    pub fn with_profile_override(
+        explicit: Option<LintProfile>,
+        rules: Option<Self>,
+    ) -> Option<Self> {
+        let mut rules = rules.or_else(|| explicit.map(|_| Self::default()))?;
+        let profile = explicit.or(rules.profile).unwrap_or_default();
+        rules.profile = Some(profile);
+        let prefixes: &[&str] = match profile {
+            LintProfile::Aia => &[
+                "A-", "S-", "M-", "E-", "P-", "C-", "L-", "G-", "I-", "F-", "T-", "X-", "Z-",
+            ],
+            LintProfile::Ks => &[
+                "A-", "S-", "M-", "E-", "P-", "C-", "L-", "F-", "G-", "X-", "건축", "구조", "기계",
+                "전기", "소방", "토목", "조경", "공통",
+            ],
+            LintProfile::Compliance => {
+                rules.min_text_height_mm.get_or_insert(1.8);
+                rules.check_text_overlap.get_or_insert(true);
+                rules.check_dim_override.get_or_insert(true);
+                rules.dim_override_tolerance_pct.get_or_insert(1.0);
+                rules
+                    .required_title_tags
+                    .get_or_insert_with(|| vec!["DWG_NO".into(), "REV".into(), "DATE".into()]);
+                if rules.clearances.is_empty() {
+                    rules.clearances = [("door", 900.0), ("corridor", 1200.0), ("stair", 1200.0)]
+                        .map(|(pattern, min_width_mm)| ClearanceRule {
+                            pattern: pattern.into(),
+                            min_width_mm,
+                        })
+                        .into();
+                }
+                &[]
+            }
+            _ => &[],
+        };
+        if rules.allowed_layer_prefixes.is_empty() {
+            rules.allowed_layer_prefixes = prefixes.iter().map(|&s| s.to_owned()).collect();
+        }
+        Some(rules)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LintOptions {
     pub rules: Option<LintRules>,
+}
+
+impl LintOptions {
+    pub fn from_profile(profile: LintProfile) -> Self {
+        Self {
+            rules: LintRules::with_profile_override(Some(profile), None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -122,6 +250,9 @@ pub fn lint_drawing(drawing: &Drawing, opts: &LintOptions) -> LintReport {
         });
     }
 
+    let rules = LintRules::with_profile_override(None, opts.rules.clone()).unwrap_or_default();
+    let mut texts = Vec::new();
+    let mut seen_overlaps = HashSet::new();
     let attribs = attrib_entities(drawing);
     let annotations = diff::insert_handles(drawing, &["*D", "*T"]);
     let per_mm = Unit::Millimeters.scale_to(drawing.unit);
@@ -176,7 +307,17 @@ pub fn lint_drawing(drawing: &Drawing, opts: &LintOptions) -> LintReport {
             &leaf,
             is_attrib,
         );
+        lint_code::collect_text(&rules, &mut texts, leaf);
     });
+    let model_mm = 1.0 / (per_mm * rules.model_scale.unwrap_or(1.0));
+    lint_code::check_texts(
+        &rules,
+        &model,
+        model_mm,
+        &mut texts,
+        &mut seen_overlaps,
+        &mut findings,
+    );
     for layout in drawing.layouts.iter().filter(|l| l.has_content()) {
         walk_layout_leaves(drawing, layout, &mut |leaf| {
             used_layers.insert(leaf.style.layer.clone());
@@ -188,10 +329,20 @@ pub fn lint_drawing(drawing: &Drawing, opts: &LintOptions) -> LintReport {
                 &leaf,
                 is_attrib,
             );
+            lint_code::collect_text(&rules, &mut texts, leaf);
         });
+        lint_code::check_texts(
+            &rules,
+            &layout.name,
+            layout.paper_unit_mm(),
+            &mut texts,
+            &mut seen_overlaps,
+            &mut findings,
+        );
     }
-    if let Some(rules) = &opts.rules {
-        findings.extend(layer_name_findings(rules, &used_layers));
+    if opts.rules.is_some() {
+        findings.extend(layer_name_findings(&rules, &used_layers));
+        lint_code::check_entities(drawing, &rules, &mut findings);
     }
 
     findings.sort_by_cached_key(|f| {
@@ -352,10 +503,17 @@ fn layer_name_findings(rules: &LintRules, used_layers: &BTreeSet<SmolStr>) -> Ve
         let has_prefix = allowed.is_empty() || allowed.iter().any(|p| name.starts_with(p));
         let detail = if forbidden.contains(&name) {
             "forbidden layer"
-        } else if has_prefix || name == "0" || name == "defpoints" {
+        } else if name == "0" || name == "defpoints" {
             continue;
-        } else {
+        } else if !has_prefix {
             "prefix not allowed"
+        } else if rules.profile == Some(LintProfile::Iso13567)
+            && allowed.is_empty()
+            && !iso_layer_code(&name)
+        {
+            "invalid ISO 13567 layer code"
+        } else {
+            continue;
         };
         findings.push(LintFinding {
             rule: "layer-name",
@@ -368,6 +526,23 @@ fn layer_name_findings(rules: &LintRules, used_layers: &BTreeSet<SmolStr>) -> Ve
         });
     }
     findings
+}
+
+/// ISO 13567-2 mandatory fields: agent (2), element (6), presentation (2).
+fn iso_layer_code(name: &str) -> bool {
+    if name.len() < 10
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return false;
+    }
+    // Unused characters pad the right of a field. A catalogue may omit the agent.
+    let field = |s: &str| {
+        let code = s.trim_end_matches('_');
+        !code.is_empty() && !code.contains('_')
+    };
+    (&name[..2] == "__" || field(&name[..2])) && field(&name[2..8]) && field(&name[8..10])
 }
 
 impl LintReport {
