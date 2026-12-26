@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use bitefoundry_runtime::{strip_verbatim_prefix, write_atomic_config};
@@ -276,14 +276,10 @@ fn display_clean(path: &Path) -> String {
 /// Returns true when the running binary lives inside an npm/npx cache or `node_modules` tree,
 /// where registering the raw executable path would break when npm rotates caches.
 pub fn is_npm_ephemeral_exe(exe: &Path) -> bool {
-    exe.components().any(|c| match c {
-        Component::Normal(part) => {
-            let s = part.to_string_lossy();
-            s.eq_ignore_ascii_case("node_modules")
-                || s.eq_ignore_ascii_case("_npx")
-                || s.eq_ignore_ascii_case(".npm")
-        }
-        _ => false,
+    exe.to_string_lossy().split(['/', '\\']).any(|part| {
+        part.eq_ignore_ascii_case("node_modules")
+            || part.eq_ignore_ascii_case("_npx")
+            || part.eq_ignore_ascii_case(".npm")
     })
 }
 
