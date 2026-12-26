@@ -103,7 +103,7 @@ pub struct PathLock {
 }
 
 impl PathLock {
-    fn on(path: &Path) -> McpResult<Self> {
+    pub(crate) fn on(path: &Path) -> McpResult<Self> {
         let key = sha256_hex(path.as_os_str().as_encoded_bytes());
         let lock = std::env::temp_dir().join(format!("bitefoundry-cad-{key}.lock"));
         let file = File::options()

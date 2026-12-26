@@ -595,6 +595,9 @@ pub struct LayoutSpace {
     pub bvh: FlatBvh,
     /// The `.ctb` or `.stb` the layout names for plotting.
     pub plot_style_sheet: Option<SmolStr>,
+    /// True when the layout's Paper Space coordinates are in inches (`plot_paper_units == 0`);
+    /// false for millimeters.
+    pub paper_units_inches: bool,
     /// As [`BlockDef::has_draworder`].
     pub has_draworder: bool,
     /// As [`BlockDef::infinite_entities`].
@@ -605,6 +608,11 @@ impl LayoutSpace {
     /// False for the empty layouts most Model Space drawings carry.
     pub fn has_content(&self) -> bool {
         self.bbox.is_some()
+    }
+
+    /// Physical millimeters per one Paper Space unit (`25.4` for inches, `1.0` for millimeters).
+    pub fn paper_unit_mm(&self) -> f64 {
+        if self.paper_units_inches { 25.4 } else { 1.0 }
     }
 }
 

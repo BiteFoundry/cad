@@ -171,12 +171,16 @@ pub fn translate_document(
                     _ => None,
                 })
                 .collect();
+            let paper_units_inches = tab.is_some_and(|l| {
+                l.plot_paper_units == acadrust::objects::PlotPaperUnits::Inches.to_code()
+            });
             let layout = LayoutSpace {
                 name,
                 tab_order,
                 entities: space.entities,
                 viewports,
                 plot_style_sheet: sheet.filter(|s| !s.is_empty()).map(SmolStr::new),
+                paper_units_inches,
                 has_draworder: space.has_draworder,
                 infinite_entities: space.infinite,
                 ..LayoutSpace::default()

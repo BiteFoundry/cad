@@ -3,6 +3,7 @@ pub mod attrs;
 pub mod batch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cad_gen;
+pub(crate) mod clip_poly;
 pub mod diff;
 pub mod edit;
 pub mod fonts;
@@ -18,6 +19,7 @@ pub mod mcp;
 pub mod model;
 pub mod pdf;
 pub mod plot_style;
+pub mod publish;
 pub mod render;
 pub mod report;
 #[cfg(not(target_arch = "wasm32"))]

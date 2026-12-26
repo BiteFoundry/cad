@@ -20,8 +20,12 @@ use crate::spatial::{Aabb, Point, VisitedLeaf, resolve_effective_style, walk_vie
 
 #[path = "edit_annot.rs"]
 mod edit_annot;
+#[path = "edit_block.rs"]
+mod edit_block;
 #[path = "edit_geom.rs"]
 mod edit_geom;
+#[path = "edit_layout.rs"]
+mod edit_layout;
 
 pub use edit_annot::{EntityGeom, EntityProps};
 
