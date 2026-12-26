@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/cad-darwin-x64",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Prebuilt cad binary for macOS x64",
   "repository": {
     "type": "git",
