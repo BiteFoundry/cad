@@ -104,6 +104,63 @@ export function snapToSegments([x, y], cadv, tolWorld, endPriorityWorld) {
   return { point: [originX + (seg[midAt] + seg[midAt + 2]) / 2, originY + (seg[midAt + 1] + seg[midAt + 3]) / 2], kind: "mid" };
 }
 
+/** [cos, sin] of an angle in degrees counter-clockwise from +X, exact on the axes. */
+function unitOfDeg(deg) {
+  const quarters = deg / 90;
+  if (Number.isInteger(quarters)) return [[1, 0], [0, 1], [-1, 0], [0, -1]][((quarters % 4) + 4) % 4];
+  const rad = (deg * Math.PI) / 180;
+  return [Math.cos(rad), Math.sin(rad)];
+}
+
+const CAD_NUMBER = String.raw`[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?`;
+const CAD_INPUT = new RegExp(String.raw`^(@?)\s*(${CAD_NUMBER})(?:\s*([,<])\s*(${CAD_NUMBER}))?$`);
+const isPoint = (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
+
+/**
+ * The world point typed into the command bar, or null when `raw` is no coordinate (a command alias
+ * such as "L" is none): "x,y" is absolute, "@dx,dy" and "@dist<deg" (degrees counter-clockwise from +X)
+ * are from `lastPoint`, and a bare positive distance runs from `lastPoint` along `cursorDir`.
+ */
+export function parseCadInput(raw, lastPoint = null, cursorDir = null) {
+  const m = typeof raw === "string" ? raw.trim().match(CAD_INPUT) : null;
+  if (!m) return null;
+  const [relative, a, sep, b] = [m[1] === "@", Number(m[2]), m[3], Number(m[4])];
+  let step = null;
+  if (sep === ",") step = [a, b];
+  else if (sep === "<" && relative) step = unitOfDeg(b).map((u) => a * u);
+  else if (!sep && !relative && a > 0 && isPoint(cursorDir)) step = cursorDir.map((u) => (a * u) / Math.hypot(...cursorDir));
+  if (!step) return null;
+  if (sep === "," && !relative) return step.every(Number.isFinite) ? step : null;
+  if (!isPoint(lastPoint)) return null;
+  const point = [lastPoint[0] + step[0], lastPoint[1] + step[1]];
+  return point.every(Number.isFinite) ? point : null;
+}
+
+/**
+ * `rawPt` as Ortho or polar tracking from `basePt` allows it, as `{ point, guideAngleDeg }` with the angle of
+ * the guide ray in [0, 360) or null when the point is free. Ortho keeps the larger of the two offsets and
+ * comes before polar tracking, which keeps the distance and snaps only within min(5°, a third of
+ * `polarStepDeg`) of a multiple of that step.
+ */
+export function constrainPoint(rawPt, basePt, { ortho = false, polarStepDeg = 0 } = {}) {
+  const free = { point: rawPt, guideAngleDeg: null };
+  if (!rawPt || !basePt) return free;
+  const [dx, dy] = [rawPt[0] - basePt[0], rawPt[1] - basePt[1]];
+  const len = Math.hypot(dx, dy);
+  if (len === 0) return { point: [basePt[0], basePt[1]], guideAngleDeg: null };
+  if (ortho) {
+    return Math.abs(dx) >= Math.abs(dy)
+      ? { point: [rawPt[0], basePt[1]], guideAngleDeg: dx > 0 ? 0 : 180 }
+      : { point: [basePt[0], rawPt[1]], guideAngleDeg: dy > 0 ? 90 : 270 };
+  }
+  if (!(polarStepDeg > 0)) return free;
+  const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+  const snapped = Math.round(deg / polarStepDeg) * polarStepDeg;
+  if (Math.abs(deg - snapped) > Math.min(5, polarStepDeg / 3)) return free;
+  const [cos, sin] = unitOfDeg(snapped);
+  return { point: [basePt[0] + len * cos, basePt[1] + len * sin], guideAngleDeg: snapped % 360 };
+}
+
 /**
  * The color [r, g, b] of CAD linework as the page draws it: on the light page a near-white becomes ink
  * and a bright hue is darkened to a luminance near 120 with its hue kept; on the dark page a near-black
