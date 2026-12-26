@@ -418,6 +418,8 @@ fn inline_fonts_in_one_resource_dictionary_keep_distinct_mappings() {
 
 #[test]
 fn publish_one_to_one_hundred_round_trip() {
+    // Ubuntu runners ship no Hangul system font; register the bundled font before publishing.
+    cad::fonts::register_font_bytes(std::fs::read("web/fonts/cad-kr.ttf").unwrap()).unwrap();
     let mut drawing = Drawing::empty("sheet.dxf".into(), MM, false);
     let rect =
         |r: f64, t: f64| [(-r, -t), (r, -t), (r, t), (-r, t)].map(|(x, y)| (Point::new(x, y), 0.));
