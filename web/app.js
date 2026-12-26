@@ -1,6 +1,6 @@
 import { drawCadv, parseCadv } from "./cadv.js";
 import {
-  adjustCadColor, cloudPath, constrainPoint, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, parseCadInput,
+  adjustCadColor, buildMcpConnect, cloudPath, constrainPoint, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, parseCadInput,
   rotatedWorldSize, snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, lintMessage, lintTitle, locale, setLang, t } from "./i18n.js";
@@ -3885,6 +3885,7 @@ function toggleLang() {
   renderSearch();
   if ($("cmd-palette").open) renderPalette();
   renderAgentBtn();
+  renderMcpConnect();
   if (warmupShown) $("toast").textContent = t(warmupShown);
 }
 
@@ -4517,16 +4518,55 @@ async function watchAgent() {
   }
 }
 
-/** Copy how an MCP client reaches this server. The token goes to the clipboard alone, never into the page. */
-function copyAgentConfig(asJson) {
-  const url = `${location.origin}/mcp`;
-  const auth = `Bearer ${document.querySelector('meta[name="cad-token"]').content}`;
-  const text = asJson
-    ? JSON.stringify({ mcpServers: { cad: { type: "http", url, headers: { Authorization: auth } } } }, null, 2)
-    : `claude mcp add --transport http cad ${url} --header "Authorization: ${auth}"`;
+let mcpClient = "claude-code";
+
+function currentMcpLive() {
+  if (transport.mode !== "http") return null;
+  const token = document.querySelector('meta[name="cad-token"]')?.content;
+  return token ? { url: `${location.origin}/mcp`, token } : null;
+}
+
+/** Render the 1-click MCP connection panel for the selected CLI / desktop AI client. Session tokens never enter the DOM. */
+function renderMcpConnect() {
+  const tabs = $("mcp-clients");
+  if (!tabs) return;
+  const live = currentMcpLive();
+  const cfg = buildMcpConnect(mcpClient, { live });
+  $("mcp-connect-lead").textContent = t(live ? "mcpConnectLiveLead" : "mcpConnectLead");
+  for (const btn of tabs.querySelectorAll("[data-mcp-client]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.mcpClient === mcpClient));
+  }
+  $("mcp-snippet").textContent = cfg.display;
+  const link = $("mcp-deeplink");
+  if (cfg.deepLink) {
+    link.hidden = false;
+    // Never write a live session token into a DOM href attribute; live links resolve on click only.
+    link.href = live ? "#" : cfg.deepLink;
+    link.textContent = cfg.deepLinkLabel;
+  } else {
+    link.hidden = true;
+    link.removeAttribute("href");
+  }
+  const extra = $("mcp-extra-hint");
+  if (cfg.configPath) {
+    extra.textContent = t("mcpConfigPathHint", { path: cfg.configPath });
+    extra.hidden = false;
+  } else if (live) {
+    extra.textContent = t("agentTokenNote");
+    extra.hidden = false;
+  } else {
+    extra.textContent = "";
+    extra.hidden = true;
+  }
+}
+
+/** Copy how the selected MCP client connects. Any live Bearer token goes to the clipboard alone, never into the page. */
+function copyMcpConfig() {
+  const live = currentMcpLive();
+  const cfg = buildMcpConnect(mcpClient, { live });
   // The toast is under the menu.
   $("agent-menu").hidePopover();
-  navigator.clipboard?.writeText(text).then(() => toast(t("agentCopied")), () => {});
+  navigator.clipboard?.writeText(cfg.copy).then(() => toast(t(live ? "agentCopied" : "copied")), () => {});
 }
 
 // ── Agent of the page ───────────────────────────────────────────────────────
@@ -5038,6 +5078,7 @@ async function start() {
   // Agents are met in either page: the MCP client of a server, or the one that runs in the page itself.
   $("agent-btn").hidden = false;
   renderAgentBtn();
+  renderMcpConnect();
   // The engine of the page starts with nothing open, so only a server is asked.
   if (transport.mode === "http") {
     const opened = await apiJson("/api/workspace");
@@ -5341,13 +5382,34 @@ $("plot-preview").addEventListener("click", togglePlotPreview);
 
 $("agent-menu").addEventListener("beforetoggle", (e) => {
   if (e.newState !== "open") return;
+  renderMcpConnect();
   // The menu opens upward from its button in the status bar.
   const button = $("agent-btn").getBoundingClientRect();
   e.target.style.bottom = `${window.innerHeight - button.top + 4}px`;
   e.target.style.right = `${Math.max(8, window.innerWidth - button.right)}px`;
 });
-$("agent-copy-claude").addEventListener("click", () => copyAgentConfig(false));
-$("agent-copy-json").addEventListener("click", () => copyAgentConfig(true));
+$("mcp-clients")?.addEventListener("click", (e) => {
+  const id = e.target.closest("[data-mcp-client]")?.dataset.mcpClient;
+  if (!id) return;
+  mcpClient = id;
+  renderMcpConnect();
+});
+$("mcp-copy")?.addEventListener("click", copyMcpConfig);
+$("mcp-deeplink")?.addEventListener("click", (e) => {
+  const live = currentMcpLive();
+  if (!live) return;
+  e.preventDefault();
+  const { deepLink } = buildMcpConnect(mcpClient, { live });
+  if (deepLink) location.assign(deepLink);
+});
+$("mcp-prompt-copy")?.addEventListener("click", () => {
+  $("agent-menu").hidePopover();
+  navigator.clipboard?.writeText(t("mcpStarterPrompt")).then(() => toast(t("mcpPromptCopied")), () => {});
+});
+$("byok-to-mcp")?.addEventListener("click", () => {
+  $("byok-drawer").hidden = true;
+  $("agent-menu").showPopover();
+});
 document.addEventListener("click", (e) => {
   const mode = e.target.closest("[data-agent-view]")?.dataset.agentView;
   if (mode) setAgentViewMode(mode);

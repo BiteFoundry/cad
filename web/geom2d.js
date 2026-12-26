@@ -202,3 +202,103 @@ export function formatMeasureArea(area, unit, toM, compact, loc = "en-US") {
   const metric = `${formatQty(m2, loc)} ㎡`;
   return compact || unit === "m" ? metric : `${metric} (${formatQty(area, loc)} ${unit}²)`;
 }
+
+export const MCP_CLIENTS = [
+  { id: "claude-code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "claude-desktop", label: "Claude Desktop" },
+  { id: "cursor", label: "Cursor" },
+  { id: "vscode", label: "VS Code" },
+  { id: "gemini-cli", label: "Gemini CLI" },
+];
+
+const toBase64 = (text) =>
+  typeof btoa === "function" ? btoa(text) : Buffer.from(text, "utf8").toString("base64");
+
+/**
+ * Build the 1-click install snippet (and optional Cursor / VS Code deep link) for connecting
+ * a user's CLI or desktop subscription AI agent via MCP.
+ * When `live` (`{ url, token }`) is given (from `cad serve`), generates live HTTP Watch configs
+ * while keeping the session token out of the visible `display` text.
+ */
+export function buildMcpConnect(clientId, { live = null, pkg = "@bitefoundry/cad" } = {}) {
+  const stdioArgs = ["-y", pkg, "mcp", "--root", "."];
+  const stdioEntry = { command: "npx", args: stdioArgs };
+  const liveHeader = live ? `Bearer ${live.token}` : "";
+  const liveMask = live ? "Bearer ••••••••" : "";
+  const liveEntry = live ? { url: live.url, headers: { Authorization: liveHeader } } : null;
+  const liveDisplayEntry = live ? { url: live.url, headers: { Authorization: liveMask } } : null;
+
+  if (clientId === "claude-code") {
+    if (live) {
+      return {
+        kind: "cmd",
+        copy: `claude mcp add --transport http cad ${live.url} --header "Authorization: ${liveHeader}"`,
+        display: `claude mcp add --transport http cad ${live.url} --header "Authorization: ${liveMask}"`,
+      };
+    }
+    const cmd = `claude mcp add cad -- npx ${stdioArgs.join(" ")}`;
+    return { kind: "cmd", copy: cmd, display: cmd };
+  }
+  if (clientId === "codex") {
+    if (live) {
+      return {
+        kind: "toml",
+        copy: `[mcp_servers.cad]\nurl = "${live.url}"\nhttp_headers = { Authorization = "${liveHeader}" }`,
+        display: `[mcp_servers.cad]\nurl = "${live.url}"\nhttp_headers = { Authorization = "${liveMask}" }`,
+        configPath: "~/.codex/config.toml",
+      };
+    }
+    const cmd = `codex mcp add cad -- npx ${stdioArgs.join(" ")}`;
+    return { kind: "cmd", copy: cmd, display: cmd };
+  }
+  if (clientId === "claude-desktop") {
+    const json = JSON.stringify({ mcpServers: { cad: stdioEntry } }, null, 2);
+    return {
+      kind: "json",
+      copy: json,
+      display: json,
+      configPath: "claude_desktop_config.json",
+    };
+  }
+  if (clientId === "cursor") {
+    const entry = live ? liveEntry : stdioEntry;
+    const shown = live ? liveDisplayEntry : stdioEntry;
+    return {
+      kind: "json",
+      copy: JSON.stringify({ mcpServers: { cad: entry } }, null, 2),
+      display: JSON.stringify({ mcpServers: { cad: shown } }, null, 2),
+      deepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=cad&config=${encodeURIComponent(toBase64(JSON.stringify(entry)))}`,
+      deepLinkLabel: "Install in Cursor",
+    };
+  }
+  if (clientId === "vscode") {
+    const entry = live
+      ? { name: "cad", type: "http", url: live.url, headers: { Authorization: liveHeader } }
+      : { name: "cad", type: "stdio", ...stdioEntry };
+    const shown = live
+      ? { name: "cad", type: "http", url: live.url, headers: { Authorization: liveMask } }
+      : entry;
+    const { name: _drop, ...serverBody } = entry;
+    const { name: _drop2, ...shownBody } = shown;
+    return {
+      kind: "json",
+      copy: JSON.stringify({ servers: { cad: serverBody } }, null, 2),
+      display: JSON.stringify({ servers: { cad: shownBody } }, null, 2),
+      deepLink: `vscode:mcp/install?${encodeURIComponent(JSON.stringify(entry))}`,
+      deepLinkLabel: "Install in VS Code",
+    };
+  }
+  if (clientId === "gemini-cli") {
+    if (live) {
+      return {
+        kind: "cmd",
+        copy: `gemini mcp add --transport http cad ${live.url} -H "Authorization: ${liveHeader}"`,
+        display: `gemini mcp add --transport http cad ${live.url} -H "Authorization: ${liveMask}"`,
+      };
+    }
+    const cmd = `gemini mcp add cad npx ${stdioArgs.join(" ")}`;
+    return { kind: "cmd", copy: cmd, display: cmd };
+  }
+  throw new Error(`unknown MCP client: ${clientId}`);
+}

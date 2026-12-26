@@ -313,6 +313,7 @@
           <select id="byok-model" hidden aria-label="Model" data-i18n-aria="byokModel"></select>
         </div>
         <p class="hint" id="byok-note" data-i18n="byokNote">Enter an API key to list callable models automatically. The key stays in this tab only.</p>
+        <button id="byok-to-mcp" type="button" class="quiet-link inline-btn byok-mcp-link" data-i18n="byokToMcp">Using Claude, Codex, or Cursor? Connect via MCP →</button>
         <ol id="byok-log"></ol>
         <form id="byok-form">
           <input id="byok-prompt" type="text" autocomplete="off" placeholder="Ask about the open drawing or model" aria-label="Ask about the open drawing or model" data-i18n-placeholder="byokPrompt" data-i18n-aria="byokPrompt">
@@ -458,17 +459,25 @@
     </span>
     <span id="agent-mode" class="lint-chip" hidden></span>
   </div>
-  <div class="agent-row http-only">
-    <code>Bearer ••••••••</code>
-    <button id="agent-copy-claude" class="subtle-btn" data-i18n="agentCopyClaude">Copy Claude Code command</button>
-    <button id="agent-copy-json" class="subtle-btn" data-i18n="agentCopyJson">Copy HTTP MCP JSON</button>
-  </div>
-  <p class="hint http-only" data-i18n="agentTokenNote">The port and token change each time cad serve starts.</p>
-  <div id="agent-connect" class="wasm-only">
-    <p class="hint" data-i18n="agentConnectNote">Let an agent on this computer read your drawings. Open one in a local viewer:</p>
-    <p class="agent-row"><code>npx @bitefoundry/cad serve --open</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
-    <p class="hint" data-i18n="agentConnectMcp">Or add the MCP server to Claude Code:</p>
-    <p class="agent-row"><code>claude mcp add cad -- npx -y @bitefoundry/cad mcp --root .</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
+  <div id="agent-connect">
+    <p class="hint" id="mcp-connect-lead" data-i18n="mcpConnectLead">Connect your own CLI or desktop AI subscription via MCP:</p>
+    <nav id="mcp-clients" class="mcp-tabs" aria-label="AI client">
+      <button type="button" data-mcp-client="claude-code" aria-pressed="true">Claude Code</button>
+      <button type="button" data-mcp-client="codex" aria-pressed="false">Codex</button>
+      <button type="button" data-mcp-client="claude-desktop" aria-pressed="false">Claude Desktop</button>
+      <button type="button" data-mcp-client="cursor" aria-pressed="false">Cursor</button>
+      <button type="button" data-mcp-client="vscode" aria-pressed="false">VS Code</button>
+      <button type="button" data-mcp-client="gemini-cli" aria-pressed="false">Gemini CLI</button>
+    </nav>
+    <pre id="mcp-snippet" class="mcp-code"></pre>
+    <p class="agent-row mcp-actions">
+      <button id="mcp-copy" type="button" class="subtle-btn" data-i18n="copyBtn">Copy</button>
+      <a id="mcp-deeplink" class="subtle-btn" hidden>Install</a>
+      <button id="mcp-prompt-copy" type="button" class="subtle-btn" data-i18n="mcpCopyPrompt">Copy test prompt</button>
+    </p>
+    <p class="hint" id="mcp-extra-hint" hidden></p>
+    <p class="hint wasm-only" data-i18n="mcpWatchHint">Or launch a live browser viewer so you can watch your AI inspect &amp; edit:</p>
+    <p class="agent-row wasm-only"><code>npx @bitefoundry/cad serve --open --mcp-allow-write</code><button class="subtle-btn" data-copy data-i18n="copyBtn">Copy</button></p>
   </div>
   <button id="byok-open" class="subtle-btn wasm-only" data-i18n="byokOpen">Open AI Agent (BYOK)</button>
   <h2 data-i18n="agentRecent">Recent activity</h2>

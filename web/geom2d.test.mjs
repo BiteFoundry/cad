@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  adjustCadColor, cloudPath, constrainPoint, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, parseCadInput, rotatedWorldSize,
+  MCP_CLIENTS, adjustCadColor, buildMcpConnect, cloudPath, constrainPoint, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, parseCadInput, rotatedWorldSize,
   snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 
@@ -453,4 +453,38 @@ test("a typed distance runs along the constrained direction", () => {
   const cursor = [P0[0] + 80, P0[1] - 7];
   const { point } = constrainPoint(cursor, P0, { ortho: true });
   assert.deepEqual(parseCadInput("1500", P0, [point[0] - P0[0], point[1] - P0[1]]), [2500, 2000]);
+});
+
+test("buildMcpConnect generates 1-click commands, JSON, masked live configs, and Cursor/VS Code deep links for all 6 clients", () => {
+  assert.deepEqual(MCP_CLIENTS.map((c) => c.id), ["claude-code", "codex", "claude-desktop", "cursor", "vscode", "gemini-cli"]);
+  const cc = buildMcpConnect("claude-code");
+  assert.equal(cc.copy, "claude mcp add cad -- npx -y @bitefoundry/cad mcp --root .");
+  const cx = buildMcpConnect("codex");
+  assert.equal(cx.copy, "codex mcp add cad -- npx -y @bitefoundry/cad mcp --root .");
+  const cd = buildMcpConnect("claude-desktop");
+  assert.deepEqual(JSON.parse(cd.copy).mcpServers.cad, { command: "npx", args: ["-y", "@bitefoundry/cad", "mcp", "--root", "."] });
+  const cu = buildMcpConnect("cursor");
+  assert.ok(cu.deepLink.startsWith("cursor://anysphere.cursor-deeplink/mcp/install?name=cad&config="));
+  const cuDecoded = JSON.parse(Buffer.from(decodeURIComponent(cu.deepLink.split("config=")[1]), "base64").toString("utf8"));
+  assert.deepEqual(cuDecoded, { command: "npx", args: ["-y", "@bitefoundry/cad", "mcp", "--root", "."] });
+  const vs = buildMcpConnect("vscode");
+  assert.ok(vs.deepLink.startsWith("vscode:mcp/install?"));
+  const vsDecoded = JSON.parse(decodeURIComponent(vs.deepLink.split("?")[1]));
+  assert.deepEqual(vsDecoded, { name: "cad", type: "stdio", command: "npx", args: ["-y", "@bitefoundry/cad", "mcp", "--root", "."] });
+  const gm = buildMcpConnect("gemini-cli");
+  assert.equal(gm.copy, "gemini mcp add cad npx -y @bitefoundry/cad mcp --root .");
+
+  // Live HTTP mode masks the session token in visible display text while copying the real token
+  const live = { url: "http://127.0.0.1:4321/mcp", token: "secret-tok" };
+  const ccLive = buildMcpConnect("claude-code", { live });
+  assert.ok(ccLive.copy.includes("Bearer secret-tok"));
+  assert.ok(!ccLive.display.includes("secret-tok"));
+  const cxLive = buildMcpConnect("codex", { live });
+  assert.ok(cxLive.copy.includes("Bearer secret-tok") && !cxLive.display.includes("secret-tok"));
+  const cuLive = buildMcpConnect("cursor", { live });
+  assert.ok(cuLive.copy.includes("Bearer secret-tok") && !cuLive.display.includes("secret-tok"));
+  const vsLive = buildMcpConnect("vscode", { live });
+  assert.ok(vsLive.copy.includes("Bearer secret-tok") && !vsLive.display.includes("secret-tok"));
+  const gmLive = buildMcpConnect("gemini-cli", { live });
+  assert.ok(gmLive.copy.includes("Bearer secret-tok") && !gmLive.display.includes("secret-tok"));
 });

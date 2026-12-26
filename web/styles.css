@@ -1250,7 +1250,7 @@ body.is-wasm .http-only { display: none !important; }
   position: fixed;
   inset: auto;
   margin: 0;
-  width: min(350px, calc(100vw - 16px));
+  width: min(380px, calc(100vw - 16px));
   max-height: min(520px, 72vh);
   padding: 12px;
   overflow-y: auto;
@@ -1269,10 +1269,18 @@ body.is-wasm .http-only { display: none !important; }
 .agent-seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--rule); border-radius: 7px; background: var(--surface); }
 .agent-seg button { padding: 2px 11px; border-radius: 5px; font-size: 11.5px; color: var(--secondary); }
 .agent-seg button[aria-pressed="true"] { background: var(--accent-signal); color: var(--menu-bg); font-weight: 600; }
-#agent-connect { display: flex; flex-direction: column; gap: 5px; }
+#agent-connect { display: flex; flex-direction: column; gap: 6px; }
 #agent-connect .agent-row { margin: 0; flex-wrap: nowrap; }
 #agent-connect code { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; user-select: all; line-height: 1.45; }
-#agent-connect .subtle-btn { flex: none; }
+#agent-connect .subtle-btn { flex: none; text-decoration: none; text-align: center; }
+.mcp-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.mcp-tabs button { padding: 3px 7px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--secondary); font-size: 11px; font-weight: 500; cursor: pointer; }
+.mcp-tabs button:hover { color: var(--text); border-color: var(--rule-strong); }
+.mcp-tabs button[aria-pressed="true"] { border-color: var(--accent-tint-bd); background: var(--accent-tint); color: var(--accent-signal); font-weight: 600; }
+.mcp-code { margin: 0; padding: 7px 9px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); color: var(--text); font: 500 11px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 112px; overflow-y: auto; user-select: all; }
+.mcp-actions { flex-wrap: wrap !important; justify-content: flex-start; gap: 5px; }
+#mcp-deeplink { border-color: var(--accent-tint-bd); background: var(--accent-tint); color: var(--accent-signal); font-weight: 600; }
+.byok-mcp-link { align-self: flex-start; font-size: 11px; color: var(--accent-signal); padding: 0; }
 
 /* Agent View: the agent's own viewport floating on the canvas, the pill of a stage that follows it, and the BYOK drawer. */
 #agent-pip, #byok-drawer {
