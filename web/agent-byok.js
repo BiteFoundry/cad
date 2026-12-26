@@ -224,13 +224,15 @@ export const BYOK_TOOLS = [
   },
   {
     name: "cad_query",
-    description: "List the entities of an open drawing with the handles cad_edit takes. Filter by layer, kind (LINE, POLYLINE, CIRCLE, ARC, TEXT, MTEXT, INSERT, ...), text, and bbox [min_x, min_y, max_x, max_y] in drawing units; page with limit and offset while has_more is true. edit_handle is the top-level Model Space handle of an entity: the INSERT itself for anything inside a block.",
+    description: "List the entities of an open drawing with the handles cad_edit takes. Filter by layer, block_name, color_aci, linetype, attr_tag, attr_value, kind (LINE, POLYLINE, CIRCLE, ARC, TEXT, MTEXT, INSERT, ...), text, and bbox [min_x, min_y, max_x, max_y] in drawing units; page with limit and offset while has_more is true. edit_handle is the top-level Model Space handle of an entity: the INSERT itself for anything inside a block.",
     parameters: {
       type: "object",
       properties: {
         file: { type: "string" },
         layer: { type: "string" },
         kind: { type: "string" },
+        block_name: { type: "string" }, color_aci: { type: "integer", minimum: 1, maximum: 255 },
+        linetype: { type: "string" }, attr_tag: { type: "string" }, attr_value: { type: "string" },
         text: { type: "string" },
         bbox: { type: "array", items: { type: "number" }, description: "[min_x, min_y, max_x, max_y]" },
         limit: { type: "integer", minimum: 1 },
@@ -240,7 +242,7 @@ export const BYOK_TOOLS = [
   },
   {
     name: "cad_edit",
-    description: "Draw into and modify the Model Space of an open drawing. operations run in order as one batch that applies entirely or not at all, and the user can undo it. Fields by op: add_line (x1,y1,x2,y2), add_polyline (points [[x,y],...], closed?), add_rect (x,y,w,h), add_circle (cx,cy,r), add_arc (cx,cy,r,start_deg,end_deg CCW), add_text (x,y,height,text,rotation_deg?), each with layer? (default 0, created when new); move and copy (handles,dx,dy), rotate (handles,cx,cy,angle_deg CCW), scale (handles,cx,cy,factor), mirror (handles,x1,y1,x2,y2,keep_source?), erase (handles), set_layer (handles,layer), edit_text (handle,text,height?), move_grip (handle,grip_index,x,y); offset (handle,distance,side_point), trim (target,cutting_edges,pick_point) and extend (target,boundary_edges,pick_point) where an empty list of edges means every visible entity, fillet (first,second,radius,pick1,pick2; radius 0 for a sharp corner), chamfer (first,second,dist1,dist2,pick1,pick2), stretch (handles,crossing_box,dx,dy), join (handles,tol), break (handle,p1,p2), explode (handles), array_rect (handles,cols,rows,col_spacing,row_spacing), array_polar (handles,cx,cy,count,total_angle_deg,rotate_items); add_dim_linear (p1,p2,line_pos,angle_deg: 0 horizontal, 90 vertical), add_dim_aligned (p1,p2,line_pos), add_dim_radius (center,chord_point), add_dim_diameter (p1,p2), each with layer?, text_override? and text_height?; add_hatch (boundary [[x,y],...], solid, and when not solid pattern ANSI31, ANSI32, ANSI37, CROSS, NET or DOTS with scale? and angle_deg?, color?, layer?); set_properties (handles and any of layer,color,lineweight,linetype), upsert_layer (name and any of color,lineweight,linetype,on,frozen), delete_layer (name). A point is [x, y]. color is by_layer, by_block, aci:<1..255> or #RRGGBB; lineweight is by_layer, by_block, default or a standard width in mm such as 0.25. handles are edit_handle values from cad_query. Send only the fields of each op.",
+    description: "Edit Model Space entities or manage layouts and viewports of an open drawing. operations run in order as one batch that applies entirely or not at all, and the user can undo it. Fields by op: add_line (x1,y1,x2,y2), add_polyline (points [[x,y],...], closed?), add_rect (x,y,w,h), add_circle (cx,cy,r), add_arc (cx,cy,r,start_deg,end_deg CCW), add_text (x,y,height,text,rotation_deg?), each with layer? (default 0, created when new); move and copy (handles,dx,dy), rotate (handles,cx,cy,angle_deg CCW), scale (handles,cx,cy,factor), mirror (handles,x1,y1,x2,y2,keep_source?), erase (handles), set_layer (handles,layer), edit_text (handle,text,height?), move_grip (handle,grip_index,x,y); offset (handle,distance,side_point), trim (target,cutting_edges,pick_point) and extend (target,boundary_edges,pick_point) where an empty list of edges means every visible entity, fillet (first,second,radius,pick1,pick2; radius 0 for a sharp corner), chamfer (first,second,dist1,dist2,pick1,pick2), stretch (handles,crossing_box,dx,dy), join (handles,tol), break (handle,p1,p2), explode (handles), array_rect (handles,cols,rows,col_spacing,row_spacing), array_polar (handles,cx,cy,count,total_angle_deg,rotate_items); add_dim_linear (p1,p2,line_pos,angle_deg: 0 horizontal, 90 vertical), add_dim_aligned (p1,p2,line_pos), add_dim_radius (center,chord_point), add_dim_diameter (p1,p2), each with layer?, text_override? and text_height?; add_hatch (boundary [[x,y],...], solid, and when not solid pattern ANSI31, ANSI32, ANSI37, CROSS, NET or DOTS with scale? and angle_deg?, color?, layer?); set_properties (handles and any of layer,color,lineweight,linetype), upsert_layer (name and any of color,lineweight,linetype,on,frozen), delete_layer (name). create_block (name,base_point,handles,attdefs?,keep_source?), insert_block (name,pos,layer?,scale_x?,scale_y?,rotation_deg?,attr_values?), edit_attributes (handle,attr_values), add_dim_angular (vertex,p1,p2,arc_point), align (handles,src1,dst1,src2,dst2,scale_to_fit?), purge (), audit (fix?), add_layout (name,paper_mm?,plot_style_sheet?), copy_layout (source,new_name), rename_layout (old_name,new_name), delete_layout (name), add_viewport (layout,center,width,height,view_center,layer?,frozen_layers?), edit_viewport (layout,handle,center?,width?,height?,view_center?,active?,clear_clip?), both with optional scale (0.01 for 1:100), view_height, twist_deg, locked and either clip_polygon or clip_circle, set_viewport_layers (layout,handle,freeze?,thaw?). A point is [x, y]. color is by_layer, by_block, aci:<1..255> or #RRGGBB; lineweight is by_layer, by_block, default or a standard width in mm such as 0.25. handles are edit_handle values from cad_query. Send only the fields of each op.",
     parameters: {
       type: "object",
       required: ["operations"],
@@ -261,6 +263,8 @@ export const BYOK_TOOLS = [
                   "offset", "trim", "extend", "fillet", "chamfer", "stretch", "join", "break", "explode", "array_rect", "array_polar",
                   "add_dim_linear", "add_dim_aligned", "add_dim_radius", "add_dim_diameter", "add_hatch",
                   "set_properties", "upsert_layer", "delete_layer",
+                  "create_block", "insert_block", "edit_attributes", "add_dim_angular", "align", "purge", "audit",
+                  "add_layout", "copy_layout", "rename_layout", "delete_layout", "add_viewport", "edit_viewport", "set_viewport_layers",
                 ],
               },
               layer: { type: "string" },
@@ -297,6 +301,26 @@ export const BYOK_TOOLS = [
               solid: { type: "boolean" }, pattern: { type: "string" }, scale: { type: "number" },
               color: { type: "string" }, lineweight: { type: "string" }, linetype: { type: "string" },
               name: { type: "string" }, on: { type: "boolean" }, frozen: { type: "boolean" },
+              base_point: point(), pos: point(), scale_x: { type: "number" }, scale_y: { type: "number" },
+              attdefs: { type: "array", items: {
+                type: "object", required: ["tag", "pos"], properties: {
+                  tag: { type: "string" }, pos: point(), prompt: { type: "string" }, default_value: { type: "string" },
+                  height: { type: "number" }, invisible: { type: "boolean" },
+                },
+              } },
+              attr_values: { type: "array", items: {
+                type: "object", required: ["tag", "value"], properties: { tag: { type: "string" }, value: { type: "string" } },
+              } },
+              vertex: point(), arc_point: point(), src1: point(), dst1: point(), src2: point(), dst2: point(),
+              scale_to_fit: { type: "boolean" }, fix: { type: "boolean" },
+              paper_mm: point(), plot_style_sheet: { type: "string" }, layout: { type: "string" },
+              source: { type: "string" }, new_name: { type: "string" }, old_name: { type: "string" },
+              view_center: point(), width: { type: "number" }, view_height: { type: "number" }, twist_deg: { type: "number" },
+              locked: { type: "boolean" }, active: { type: "boolean" }, clear_clip: { type: "boolean" },
+              clip_polygon: { type: "array", items: point() },
+              clip_circle: { type: "array", items: { type: "number" }, description: "[cx, cy, radius]" },
+              frozen_layers: { type: "array", items: { type: "string" } },
+              freeze: { type: "array", items: { type: "string" } }, thaw: { type: "array", items: { type: "string" } },
             },
           },
         },

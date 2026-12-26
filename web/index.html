@@ -47,7 +47,7 @@
   </nav>
   <div class="bar-right">
     <span id="file-meta"></span>
-    <button id="save" class="head-save" hidden data-i18n="save">Save</button>
+    <button id="save" aria-keyshortcuts="Control+s Meta+s" class="head-save" hidden data-i18n="save">Save</button>
     <button id="export" class="head-cta" popovertarget="export-menu" data-i18n="exportBtn">Export</button>
     <button class="head-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
     <button class="head-icon-btn" data-toggle-theme aria-label="Switch to dark theme" title="Switch to dark theme">
@@ -62,6 +62,11 @@
 <div id="conflict" class="banner" hidden>
   <span data-i18n="conflictBanner">Defects changed elsewhere. Reloading discards unsaved edits.</span>
   <button id="reload" data-i18n="reload">Reload</button>
+</div>
+<div id="draft-restore" class="banner" role="status" hidden>
+  <span data-i18n="draftFound">An unsaved drawing is available in this browser.</span>
+  <button id="restore-draft" data-i18n="draftRestore">Restore</button>
+  <button id="discard-draft" data-i18n="draftDiscard">Discard</button>
 </div>
 <div class="workspace-shell">
   <div id="tools" class="toolstrip" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
@@ -128,8 +133,9 @@
         <button data-cad="SC" title="Scale" data-i18n-title="cadSC">SC</button>
         <button data-cad="MI" title="Mirror" data-i18n-title="cadMI">MI</button>
         <button data-cad="E" title="Erase" data-i18n-title="cadE">E</button>
-        <select id="cad-modify" data-cad-menu="O TR EX F CHA S X AR J BR MA" data-label="cadMenuModify" aria-label="Modify" data-i18n-aria="cadMenuModify"></select>
-        <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
+        <select id="cad-modify" data-cad-menu="O TR EX F CHA S X AR J BR MA AL QSELECT" data-label="cadMenuModify" aria-label="Modify" data-i18n-aria="cadMenuModify"></select>
+        <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI DAN" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
+        <select data-cad-menu="B I ATTEDIT WBLOCK PU AUDIT" data-label="cadBlocks" aria-label="Blocks" data-i18n-aria="cadBlocks"></select>
         <button data-cad="PR" title="Properties (Ctrl+1)" data-i18n-title="cadPR">PR</button>
         <button data-cad="LA" title="Layer Properties Manager" data-i18n-title="layerMgr">LA</button>
         <span class="tool-sep" aria-hidden="true"></span>
@@ -423,6 +429,7 @@
   </footer>
 </div>
 <div id="export-menu" popover role="menu" aria-label="Export" data-i18n-aria="exportMenuAria">
+  <button role="menuitem" data-action="publish" data-i18n="cadPUBLISH">Publish PDF…</button>
   <button role="menuitem" data-kind="diff_pdf" data-i18n="expDiffPdf">Diff Overlay PDF</button>
   <button role="menuitem" data-kind="diff_xlsx" data-i18n="expDiffXlsx">Diff &amp; Takeoff Excel (6 sheets)</button>
   <button role="menuitem" data-kind="diff_docx" data-i18n="expDiffDocx">Revision Summary DOCX</button>
@@ -489,6 +496,8 @@
   <input id="cmd-input" placeholder="Command or alias (ZE, DI, FIND …)" aria-label="Commands" data-i18n-placeholder="palettePlaceholder" data-i18n-aria="paletteAria" autocomplete="off">
   <ul id="cmd-list"></ul>
 </dialog>
+<dialog id="publish-dlg" class="cad-dialog" aria-labelledby="publish-dlg-title"></dialog>
+<dialog id="cad-dlg" class="cad-dialog" aria-labelledby="cad-dlg-title"></dialog>
 <dialog id="layer-mgr" aria-labelledby="layer-mgr-title">
   <div class="feedback-head">
     <h2 id="layer-mgr-title" data-i18n="layerMgr">Layer Properties Manager</h2>

@@ -1419,7 +1419,7 @@ body.is-wasm .http-only { display: none !important; }
   color: var(--accent-signal);
 }
 
-#feedback-dialog, #layer-mgr {
+#feedback-dialog, #layer-mgr, .cad-dialog {
   width: min(440px, 92vw);
   margin: 12vh auto auto;
   padding: 18px;
@@ -1429,7 +1429,19 @@ body.is-wasm .http-only { display: none !important; }
   box-shadow: var(--menu-shadow);
   color: var(--text);
 }
-#feedback-dialog::backdrop, #layer-mgr::backdrop { background: var(--backdrop); }
+#draft-restore { flex-wrap: wrap; }
+.layout-tabs .layout-action { padding-inline: 6px; color: var(--accent-signal); }
+.layout-tabs:hover { scrollbar-width: thin; }
+.paper-bounds { fill: none; stroke: var(--secondary); stroke-width: 1.5; pointer-events: none; }
+.cad-dialog { max-height: 80dvh; overflow: auto; }
+.cad-dialog .pair, #cad-props .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.cad-dialog .field, #cad-props .field { min-width: 0; overflow-wrap: anywhere; }
+.cad-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.cad-list { max-height: 30vh; overflow: auto; padding: 6px 10px; margin: 6px 0 12px; border: 1px solid var(--rule); border-radius: 6px; }
+.cad-list p { overflow-wrap: anywhere; }
+.cad-check { display: flex; align-items: center; gap: 6px; padding: 4px 0; overflow-wrap: anywhere; }
+.cad-check input { flex: none; }
+#feedback-dialog::backdrop, #layer-mgr::backdrop, .cad-dialog::backdrop { background: var(--backdrop); }
 #layer-mgr { width: min(720px, 94vw); }
 .layer-mgr-table { max-height: 56vh; margin-bottom: 12px; overflow: auto; }
 #layer-mgr th, #layer-mgr td { padding: 5px 10px 5px 0; white-space: nowrap; }

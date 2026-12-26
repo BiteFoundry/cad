@@ -23,7 +23,7 @@ const TYPES = {
 };
 /** What dist/web/ holds beside pkg/, each as `[from, to]`: the page, its font, and the samples of web/samples/manifest.json. */
 const COPIES = [
-  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "agent-byok.js", "cad-gen.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt", "fonts/public-sans-latin.woff2", "fonts/public-sans-latin-ext.woff2"]
+  ...["index.html", "styles.css", "app.js", "cadv.js", "geom2d.js", "i18n.js", "stl.js", "viewer3d.js", "step-worker.js", "transport.js", "wasm-worker.js", "markup-store.js", "draft-store.js", "agent-byok.js", "cad-gen.js", "favicon.svg", "samples", "fonts/cad-kr.ttf", "fonts/OFL.txt", "fonts/public-sans-latin.woff2", "fonts/public-sans-latin-ext.woff2"]
     .map((name) => [`web/${name}`, name]),
   ...["demo-office-rev1.dxf", "demo-office-rev2.dxf", "sample-bridge-pier.dxf", "demo-multi-sheet.dxf", "demo-sheets/A-101_1F.dxf", "demo-sheets/A-102_2F.dxf", "demo-sheets/S-201_PIER.dxf"]
     .map((name) => [`fixtures/local/${name}`, `samples/${name}`]),

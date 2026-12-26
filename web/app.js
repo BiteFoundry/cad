@@ -592,6 +592,13 @@ function paintOverlay() {
 
   // Defects, revision callout pins, and diff clusters are of Model Space.
   const inModel = tab.layout === "Model";
+  if (!inModel && currentPaper(tab)?.has_content === false) {
+    const box = spaceBbox(tab);
+    if (box) {
+      const { min_x: x, min_y: y, max_x: u, max_y: v } = box;
+      nodes.push(svg("polygon", { points: path([[x, y], [x, v], [u, v], [u, y]]), class: "paper-bounds" }));
+    }
+  }
   const cluster = inModel && tab.mode === "diff" && tab.cluster >= 0 ? tab.info.clusters[tab.cluster] : null;
   // The chosen area of changes wears a revision cloud, as it does in the Diff PDF.
   if (cluster && clusterShown(tab, cluster)) {
@@ -616,7 +623,7 @@ function paintOverlay() {
       nodes.push(pin);
     });
   }
-  if (tab.picked) rect(tab.picked.bbox, "pick");
+  if (tab.picked?.bbox) rect(tab.picked.bbox, "pick");
   // Live synchronized Agent View box on the main 2D stage (PiP & POV), gliding smoothly to each target.
   const { agentFocus } = tab;
   if (agentViewMode !== "off" && agentFocus?.layout === tab.layout) {
@@ -734,7 +741,7 @@ function paintOverlay() {
       svg("text", { x: x + 10, y: y + 18, class: "snap-label" }, snap.kind.toUpperCase()),
     );
   }
-  if (tab.tool === "cad" && inModel) nodes.push(...cadLayer(tab));
+  if (tab.tool === "cad") nodes.push(...cadLayer(tab));
   if (replay2d?.tabId === tab.id && inModel) nodes.push(replayLayer());
   overlay.replaceChildren(...nodes);
 }
@@ -1065,7 +1072,7 @@ stage.addEventListener("dblclick", () => {
 });
 stage.addEventListener("dblclick", (e) => {
   const tab = cur();
-  if (tab?.tool === "cad" && !cadCmd) run(() => cadEditText(tab, eventPoint(e)));
+  if (tab?.tool === "cad" && canCadEdit(tab) && !cadCmd) run(() => cadEditText(tab, eventPoint(e)));
 });
 
 function click(tab, at, defectId) {
@@ -1087,6 +1094,21 @@ async function pickAt(tab, [x, y]) {
   if (seq !== tab.pickSeq) return;
   tab.picked = hit;
   tab.selectedId = null;
+  if (cur() === tab && editableDrawing(tab)) {
+    if (tab.layout !== "Model" && (hit?.viewport || hit?.kind === "VIEWPORT" || hit?.type === "VIEWPORT")) {
+      tab.viewportHandle = hit.handle ?? hit.viewport.handle;
+      tab.picked = null;
+      showCadProps(false);
+    } else if (canCadEdit(tab) && hit && (["INSERT", "ATTRIB"].includes(hit.type) || (hit.edit_handle && hit.edit_handle !== hit.handle))) {
+      const entity = await gripsOf(tab, hit.edit_handle ?? hit.handle);
+      if (seq !== tab.pickSeq || cur() !== tab) return;
+      if (entity.attributes?.length || entity.props?.attributes?.length) {
+        tab.sel.clear();
+        selectEntity(tab, entity);
+        showCadProps(false);
+      }
+    }
+  }
   if (hit && inspectorMode === "closed") inspectorMode = "auto";
   if (tab.id !== activeTabId) return;
   renderInspector();
@@ -1108,7 +1130,7 @@ function setTool(next) {
   const tab = cur();
   if (!tab) return;
   if (DEFECT_TOOLS.includes(next) && !canDrawMarkup(tab)) return;
-  if (next === "cad" && !canCadEdit(tab)) return;
+  if (next === "cad" && !editableDrawing(tab)) return;
   tab.pickSeq += 1;
   // The inspector is the Properties of the selection in CAD mode, and what it was outside it.
   const cadTurn = (next === "cad") !== (tab.tool === "cad");
@@ -1144,9 +1166,9 @@ function renderTools() {
   $("defect-toggle").disabled = !canDrawMarkup(tab);
   const inCad = Boolean(tab) && tool === "cad";
   $("draft-toggle").setAttribute("aria-pressed", inCad);
-  $("draft-toggle").disabled = !canCadEdit(tab);
-  $("cad-bar").hidden = !inCad;
-  $("layer-mgr-open").hidden = !inCad;
+  $("draft-toggle").disabled = !editableDrawing(tab);
+  $("cad-bar").hidden = !inCad || !canCadEdit(tab);
+  $("layer-mgr-open").hidden = !inCad || !canCadEdit(tab);
   for (const button of $("cad-bar").querySelectorAll("[data-cad]")) button.setAttribute("aria-pressed", button.dataset.cad === cadCmd?.alias);
   $("cad-undo").disabled = !tab?.canUndo;
   $("cad-redo").disabled = !tab?.canRedo;
@@ -1198,7 +1220,12 @@ function fitView() {
 }
 
 document.addEventListener("keydown", (e) => {
-  if ($("feedback-dialog")?.open || $("layer-mgr").open) return;
+  if (document.querySelector("dialog[open]:not(#cmd-palette)")) return;
+  if ((e.ctrlKey || e.metaKey) && (e.code === "KeyS" || e.key.toLowerCase() === "s") && cur() && !showingStart) {
+    e.preventDefault();
+    if (!e.repeat) run(() => save(cur()));
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     openPalette();
@@ -1207,7 +1234,7 @@ document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "1") {
     e.preventDefault();
     // In CAD mode the panel opens on the Properties of the selection; anywhere else it only shows and hides.
-    if (cur()?.tool === "cad" && !showingStart) showCadProps(true);
+    if (!showingStart && (cur()?.tool === "cad" || (editableDrawing(cur()) && cur().layout !== "Model"))) showCadProps(true);
     else toggleInspector();
     return;
   }
@@ -1291,6 +1318,8 @@ document.addEventListener("keydown", (e) => {
 
 // ── CAD edit mode ───────────────────────────────────────────────────────────
 
+const editableDrawing = (tab) => Boolean(tab && !tab.info.diff_mode);
+const paperOps = new Set(["add_layout", "copy_layout", "rename_layout", "delete_layout", "add_viewport", "edit_viewport", "set_viewport_layers", "purge", "audit"]);
 const canCadEdit = (tab) => Boolean(tab && tab.layout === "Model" && !tab.info.diff_mode);
 const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
 const degOf = (a, b) => (Math.atan2(b[1] - a[1], b[0] - a[0]) / RAD + 360) % 360;
@@ -1316,6 +1345,21 @@ const arcPoints = ([cx, cy], r, from, to) => Array.from({ length: 49 }, (_, i) =
  * `steps` may be a function of the command under way.
  */
 const CAD = {
+  B: { name: "BLOCK", modify: true, steps: ["Base"] },
+  I: { name: "INSERT", steps: ["Insert"] },
+  DAN: {
+    name: "DIMANGULAR", steps: ["Vertex", "First", "Second", "ArcPoint"],
+    op: ([vertex, p1, p2, arc_point]) => arc_point && { op: "add_dim_angular", vertex, p1, p2, arc_point },
+  },
+  AL: {
+    name: "ALIGN", modify: true, steps: ["Src1", "Dst1", "Src2", "Dst2"],
+    op: ([src1, dst1, src2, dst2], _, { handles }) => dst2 && {
+      op: "align", handles, src1, dst1, src2, dst2, scale_to_fit: confirm(t("alignScale")),
+    },
+  },
+  MVIEW: {
+    name: "MVIEW", steps: ({ shape }) => shape === "C" ? ["Center", "Rim"] : shape === "P" ? ["First", "Polygon"] : ["Viewport", "Other"],
+  },
   L: {
     name: "LINE", steps: ["First", "Next"], again: ({ pts }) => ({ pts: [pts[1]] }),
     op: ([a, b]) => b && { op: "add_line", x1: a[0], y1: a[1], x2: b[0], y2: b[1] },
@@ -1484,7 +1528,8 @@ function cadParams(tab, values) {
   params.delete("mode");
   return params;
 }
-const selectEntity = (tab, { handle, grips, props }) => {
+const selectEntity = (tab, { handle, grips, props, attributes }) => {
+  if (attributes && props) props.attributes = attributes;
   tab.sel.set(handle, grips.map((grip) => ({ ...grip, handle })));
   tab.selProps.set(handle, props);
 };
@@ -1541,16 +1586,16 @@ async function askSnap(tab, at) {
 function cadMove(tab, at) {
   if (!cadGiving()) return;
   hover = cadAim(at, cadBase()).point;
-  if (osnapOn) run(() => askSnap(tab, at));
+  if (osnapOn && canCadEdit(tab)) run(() => askSnap(tab, at));
 }
 
 /**
  * Read again what the page keeps of the drawing of `tab`, which the server has changed: its info, its layers as they
  * now are, and no image of an entity that may be gone. The defects of the tab, saved or not, are not touched.
  */
-async function rereadTab(tab) {
+async function rereadTab(tab, info) {
   const before = tab.info.layers;
-  tab.info = await apiJson(`/api/info?${tabQuery(tab)}`);
+  tab.info = info ?? await apiJson(`/api/info?${tabQuery(tab)}`);
   // A layer the change deleted leaves the page. The others take what the drawing now says of them, and one that the user turned on or off here stays as they left it.
   tab.layers = tab.layers.filter((l) => !before.some((b) => b.name === l.name) || tab.info.layers.some((n) => n.name === l.name));
   for (const layer of tab.info.layers) {
@@ -1559,6 +1604,13 @@ async function rereadTab(tab) {
     else tab.layers.push({ ...layer, on: layer.visible });
   }
   tab.underlays.clear();
+  if (tab.layout !== "Model" && !currentPaper(tab)) {
+    if (cur() === tab) setLayout(tab, "Model");
+    else {
+      tab.layout = "Model";
+      Object.assign(tab.cam, fitCam(spaceBbox(tab)));
+    }
+  }
   if (cur() === tab) {
     renderActiveTab();
     requestPaint();
@@ -1568,22 +1620,30 @@ async function rereadTab(tab) {
   }
 }
 
+async function acceptEdit(tab, summary, info) {
+  Object.assign(tab, { dirty: summary.dirty, canUndo: summary.can_undo, canRedo: summary.can_redo, generated: false, generatedBlob: null, picked: null });
+  drawingChanged(tab);
+  for (const handle of summary.removed_handles ?? []) {
+    tab.sel.delete(handle);
+    tab.selProps.delete(handle);
+  }
+  await rereadTab(tab, info);
+}
+
 /**
  * Send one edit, undo or redo of `tab` after those sent before it, as folders are sent. What the page keeps of the
  * drawing is then read again: see rereadTab.
  */
 function editTab(tab, step, ops) {
+  const layout = tab.layout;
   const send = async () => {
+    if (!editableDrawing(tab) || (layout !== "Model" && ops?.some(({ op }) => !paperOps.has(op)))) throw new Error(t("modelOnly"));
     // TRIM and EXTEND without edges of their own cut at what is shown: the layers that are on, when the page shows others than the drawing does.
     const visible_layers = tab.layers.some((l) => l.on !== l.visible) ? tab.layers.filter((l) => l.on).map((l) => l.name) : undefined;
-    const body = ops ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ops, visible_layers }) } : {};
-    const summary = await apiJson(`/api/edit${step}?${tabQuery(tab)}`, { method: "POST", ...body });
-    Object.assign(tab, { dirty: summary.dirty, canUndo: summary.can_undo, canRedo: summary.can_redo, generated: false, generatedBlob: null, picked: null });
-    for (const handle of summary.removed_handles) {
-      tab.sel.delete(handle);
-      tab.selProps.delete(handle);
-    }
-    await rereadTab(tab);
+    const options = ops ? postJson({ ops, visible_layers }) : { method: "POST" };
+    const query = new URLSearchParams({ tab: tab.id, layout });
+    const summary = await apiJson(`/api/edit${step}?${query}`, options);
+    await acceptEdit(tab, summary);
     return summary;
   };
   return (tab.editQueue = tab.editQueue.then(send, send));
@@ -1600,6 +1660,15 @@ async function cadStep(tab, pt, value) {
     if (cadCmd !== cmd) return;
   }
   const given = { handles: [...tab.sel.keys()], height: Number((14 / tab.cam.scale).toPrecision(2)), vals };
+  if (pt && (alias === "B" || alias === "I" || (alias === "MVIEW" && cmd.shape !== "P" && pts.length === 2))) {
+    cadCmd = null;
+    renderTools();
+    requestPaint();
+    if (alias === "MVIEW") mview(tab, cmd);
+    else if (alias === "B") blockDialog(tab, given.handles, pt);
+    else insertDialog(tab, pt);
+    return;
+  }
   const op = !selecting && def.op?.(pts, value, given);
   if (op) {
     cadCmd = def.again ? { alias, pts: [], vals: [], ...def.again(cmd) } : null;
@@ -1614,6 +1683,8 @@ async function cadStep(tab, pt, value) {
 /** Start the drafting command `alias`, in CAD mode. */
 function startCad(alias) {
   const tab = cur();
+  if (!editableDrawing(tab)) return;
+  if (alias === "MVIEW" ? tab.layout === "Model" : tab.layout !== "Model") return;
   if (tab.tool !== "cad") setTool("cad");
   cadCmd = { alias, pts: [], vals: [], selecting: Boolean(CAD[alias].modify) && !tab.sel.size };
   run(() => cadStep(tab));
@@ -1635,6 +1706,7 @@ function cadEnter(tab) {
     run(() => cadStep(tab));
     return;
   }
+  if (cadCmd.alias === "MVIEW" && cadCmd.shape === "P" && cadCmd.pts.length >= 3) mview(tab, cadCmd);
   const op = CAD[cadCmd.alias].enter?.(cadCmd);
   cadCmd = null;
   renderTools();
@@ -1662,6 +1734,11 @@ function cadTyped(tab, typed) {
     return true;
   }
   const ask = cadAsk();
+  if (ask === "Viewport" && /^[pc]$/i.test(typed)) {
+    cadCmd.shape = typed.toUpperCase();
+    renderTools();
+    return true;
+  }
   if (ask === "Select" || CAD_PICKS.has(ask)) return false;
   if (CAD_VALUES[ask]) {
     const value = CAD_VALUES[ask](typed);
@@ -1686,7 +1763,8 @@ async function selectBox(tab, corners, crossing, replace) {
   const box = { min_x: Math.min(...xs), min_y: Math.min(...ys), max_x: Math.max(...xs), max_y: Math.max(...ys), crossing };
   const { handles, grips, props } = await apiJson(`/api/select-box?${cadParams(tab, box)}`);
   if (replace) tab.sel.clear();
-  for (const handle of handles) selectEntity(tab, { handle, grips: grips[handle] ?? [], props: props?.[handle] });
+  if (handles.length === 1) selectEntity(tab, await gripsOf(tab, handles[0]));
+  else for (const handle of handles) selectEntity(tab, { handle, grips: grips[handle] ?? [], props: props?.[handle] });
 }
 
 /** A click on a step that asks for an entity: the one under it goes to the command with the place clicked and its properties. */
@@ -1711,6 +1789,10 @@ async function cadPointerUp(tab, ended, at, shift) {
     const ask = cadAsk();
     if (CAD_PICKS.has(ask)) await cadPick(tab, at);
     else if (!CAD_TYPED.includes(ask) && !CAD_VALUES[ask]) await cadStep(tab, cadAim(at, cadCmd.pts.at(-1) ?? null).point);
+    return;
+  }
+  if (tab.layout !== "Model") {
+    if (!ended.moved) await pickAt(tab, toWorld(at));
     return;
   }
   const { grip } = ended;
@@ -1793,12 +1875,13 @@ function cadLayer(tab) {
   const p = aim.point;
   const [c, s] = hot ? [] : cadCmd.pts;
   const { alias } = hot ? {} : cadCmd;
-  const boxed = alias === "REC" || (CAD[alias]?.box && cadCmd.pts.length === 1);
+  const shape = alias === "MVIEW" && cadCmd.shape;
+  const boxed = alias === "REC" || (alias === "MVIEW" && !shape) || (CAD[alias]?.box && cadCmd.pts.length === 1);
   line(hot ? [base, p]
     : boxed && c ? [c, [p[0], c[1]], p, [c[0], p[1]], c]
-    : alias === "C" && c ? arcPoints(c, dist(c, p), 0, 360)
+    : (alias === "C" || shape === "C") && c ? arcPoints(c, dist(c, p), 0, 360)
     : alias === "A" && s ? arcPoints(c, dist(c, s), degOf(c, s), degOf(c, p))
-    : CAD[alias].enter ? [...cadCmd.pts, p] : [...cadCmd.pts.slice(-1), p], "cad-rubber");
+    : CAD[alias].enter || shape === "P" ? [...cadCmd.pts, p] : [...cadCmd.pts.slice(-1), p], "cad-rubber");
   if (aim.guideAngleDeg !== null && base) {
     const far = (stage.clientWidth + stage.clientHeight) / tab.cam.scale;
     const angle = aim.guideAngleDeg * RAD;
@@ -1827,7 +1910,7 @@ async function newBlank() {
 // ── Defects ─────────────────────────────────────────────────────────────────
 
 const selectedDefect = (tab) => tab.markup.file.defects.find((d) => d.id === tab.selectedId);
-const unsaved = (tab) => tab.edits !== tab.savedEdits;
+const unsaved = (tab) => tab.markupDirty;
 /** Whether closing `tab` now loses defects, or a photo on its way to the server. */
 const unsettled = (tab) => unsaved(tab) || tab.pendingPhotos > 0;
 const canEditMarkup = (tab) => Boolean(tab && tab.markupReady && !tab.markupBlocked && !tab.locked);
@@ -1909,12 +1992,14 @@ async function stepHistory(tab, from, to) {
   requestPaint();
 }
 
+function renderSave(tab) {
+  $("save").hidden = !(tab?.dirty || tab?.markupDirty);
+  $("save").disabled = Boolean(tab?.saving || (!tab?.dirty && !canEditMarkup(tab)));
+  $("draft-restore").hidden = !tab?.recovery;
+}
+
 function updateSaveButton(tab) {
-  if (tab.id === activeTabId) {
-    const dirty = unsaved(tab);
-    $("save").hidden = !dirty;
-    $("save").disabled = !canEditMarkup(tab) || !dirty;
-  }
+  if (tab.id === activeTabId && !showingStart) renderSave(tab);
   $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab) || tab.dirty);
 }
 
@@ -2115,7 +2200,7 @@ async function restoreWasmMarkup(tab) {
  * Resolves to whether the defects of `tab` are now with the engine: on disk for `cad serve`. The
  * page without a server keeps the exact same snapshot in this browser too, and stays unsaved when that fails.
  */
-async function save(tab) {
+async function saveMarkup(tab) {
   if (!canEditMarkup(tab)) return false;
   const saving = tab.edits;
   const { markup } = tab;
@@ -2146,6 +2231,142 @@ async function save(tab) {
   }
 }
 
+const postJson = (value) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
+const recoverable = (tab) => transport.mode === "wasm" && tab.info.content_key && !tab.info.diff_mode;
+
+function warnDraft(tab) {
+  if (!tab.draftWarned) toast(t("draftFailed"));
+  tab.draftWarned = true;
+}
+
+async function findDraft(tab) {
+  try {
+    const { loadStoredDraft } = await import("./draft-store.js");
+    tab.recovery = await loadStoredDraft(tab.info.content_key);
+    if (cur() === tab && !showingStart) renderSave(tab);
+  } catch {
+    warnDraft(tab);
+  }
+}
+
+function drawingChanged(tab) {
+  const seq = ++tab.editSeq;
+  clearTimeout(tab.autosaveTimer);
+  tab.autosaveTimer = null;
+  if (tab.dirty && recoverable(tab)) tab.autosaveTimer = setTimeout(() => autosave(tab, seq), 2000);
+  updateSaveButton(tab);
+}
+
+const modified = (tab, kind) => api(`/api/export?kind=${kind}&scope=tab&${tabQuery(tab)}`, { method: "POST" });
+
+// Keep puts and deletes in order even when opening IndexedDB takes longer than writing the file.
+async function autosave(tab, seq) {
+  tab.autosaveTimer = null;
+  try {
+    const bytes = await (await modified(tab, "modified_dxf")).arrayBuffer();
+    const { saveStoredDraft } = await import("./draft-store.js");
+    tab.draftWrites = tab.draftWrites.then(() => {
+      if (tab.editSeq === seq && !tab.recovery) return saveStoredDraft(tab.info.content_key, bytes, tab.info.file);
+    }).catch(() => warnDraft(tab));
+    await tab.draftWrites;
+  } catch {
+    if (tab.editSeq === seq) warnDraft(tab);
+  }
+}
+
+async function discardDraft(tab) {
+  ++tab.editSeq;
+  clearTimeout(tab.autosaveTimer);
+  tab.autosaveTimer = null;
+  if (!recoverable(tab)) return;
+  tab.draftWrites = tab.draftWrites.then(async () => {
+    const { deleteStoredDraft } = await import("./draft-store.js");
+    await deleteStoredDraft(tab.info.content_key);
+    tab.recovery = null;
+    updateSaveButton(tab);
+  }).catch((e) => toast(e.message));
+  await tab.draftWrites;
+}
+
+async function restoreDraft(tab) {
+  const restore = async () => {
+    if (tab.dirty && !confirm(t("replaceEdits"))) return;
+    const { info } = await apiJson(`/api/restore-draft?${tabQuery(tab)}`, {
+      method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: tab.recovery.dxfBytes,
+    });
+    Object.assign(tab, { recovery: null, dirty: true, canUndo: false, canRedo: false, picked: null });
+    tab.sel.clear();
+    tab.selProps.clear();
+    drawingChanged(tab);
+    await rereadTab(tab, info);
+    if (cur() === tab) fitView();
+  };
+  await (tab.editQueue = tab.editQueue.then(restore, restore));
+}
+
+async function saveDrawing(tab) {
+  if (transport.mode === "http" && tab.info.savable) {
+    const saveDisk = async () => {
+      if (!tab.dirty) return;
+      try {
+        const result = await apiJson(`/api/save?${tabQuery(tab)}`, postJson({}));
+        tab.dirty = false;
+        toast(t("drawingSaved", { path: result.backup_path }));
+      } catch (e) {
+        if (e.status !== 409) throw e;
+        toast(t("drawingConflict"));
+      }
+    };
+    return (tab.editQueue = tab.editQueue.then(saveDisk, saveDisk));
+  }
+  const kind = /\.dwg$/i.test(tab.info.file) ? "modified_dwg" : "modified_dxf";
+  if (!window.showSaveFilePicker) return exportFile(kind, tab);
+  try {
+    tab.saveHandle ??= await window.showSaveFilePicker({ suggestedName: tab.info.file });
+  } catch (e) {
+    if (e.name === "AbortError") return;
+    throw e;
+  }
+  await tab.editQueue.catch(() => {});
+  if (!tab.dirty) return;
+  const res = await modified(tab, kind);
+  const rev_id = Number(res.headers.get("X-Cad-Edit-Rev") ?? NaN);
+  if (!Number.isSafeInteger(rev_id)) throw new Error(t("missingRevision"));
+  const bytes = await res.blob();
+  const writable = await tab.saveHandle.createWritable();
+  await writable.write(bytes);
+  await writable.close();
+  showDwgDiagnostics(res);
+  const mark = async () => {
+    const result = await apiJson(`/api/mark-saved?${tabQuery(tab)}`, postJson({ rev_id }));
+    if (result.dirty === false) {
+      tab.dirty = false;
+      await discardDraft(tab);
+      toast(t("fileSaved"));
+    } else if (result.dirty && !tab.dirty) {
+      tab.dirty = true;
+      drawingChanged(tab);
+    }
+  };
+  await (tab.editQueue = tab.editQueue.then(mark, mark));
+}
+
+async function save(tab) {
+  if (tab.saving) return;
+  tab.saving = true;
+  updateSaveButton(tab);
+  try {
+    // Ctrl+S can arrive before the first edit has returned its dirty flag.
+    if (!tab.dirty) await tab.editQueue.catch(() => {});
+    // Start the picker during the key/click gesture, independently of markup persistence.
+    const results = await Promise.allSettled([tab.markupDirty && saveMarkup(tab), tab.dirty && saveDrawing(tab)]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  } finally {
+    tab.saving = false;
+    updateSaveButton(tab);
+  }
+}
+
 async function uploadPhoto(tab, defect, photo) {
   if (!canEditMarkup(tab)) return;
   const form = new FormData();
@@ -2172,6 +2393,189 @@ async function uploadPhoto(tab, defect, photo) {
   }
 }
 
+// ── Drawing dialogs ──────────────────────────────────────────────────────────
+
+const field = (key, control) => el("label", { className: "field" }, el("span", { textContent: t(key) }), control);
+const pair = (...fields) => el("div", { className: "pair" }, ...fields);
+const check = (label, input) => el("label", { className: "cad-check" }, input, label);
+const numeric = (value) => el("input", { type: "number", step: "any", required: true, value });
+const optionsOf = (values) => values.map((v) => [v, v]);
+const buttonFor = (key, onclick) => el("button", { type: "button", className: "subtle-btn", textContent: t(key), onclick });
+
+function drawingDialog(title, fields, submit, apply, id = "cad-dlg") {
+  const dialog = $(id);
+  const error = el("p", { className: "feedback-error", role: "alert", hidden: true });
+  const button = el("button", { type: "submit", className: "primary", textContent: t(submit) });
+  const form = el("form", {}, el("header", { className: "feedback-head" },
+    el("h2", { id: id + "-title", textContent: t(title) })), ...fields, error,
+    el("footer", {}, buttonFor("cancel", () => dialog.close()), button));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    try {
+      await apply();
+      if (dialog.contains(form)) dialog.close();
+    } catch (e) {
+      error.textContent = e.message;
+      error.hidden = false;
+      button.disabled = false;
+    }
+  };
+  dialog.replaceChildren(form);
+  if (!dialog.open) dialog.showModal();
+}
+
+function scaleControl() {
+  const custom = el("input", { placeholder: "1:75", pattern: "1:[0-9]+([.][0-9]+)?", hidden: true, ariaLabel: t("customScale") });
+  const presets = [10, 20, 50, 100, 200, 500].map((n) => "1:" + n);
+  const scale = choice([["fit", t("plotFit")], ...optionsOf(presets), ["custom", t("customScale")]], "fit", (v) => {
+    custom.hidden = v !== "custom";
+    custom.required = !custom.hidden;
+  });
+  const value = () => {
+    if (scale.value !== "custom") return scale.value;
+    if (!(Number(custom.value.slice(2)) > 0)) throw new Error(t("customScale"));
+    return custom.value;
+  };
+  return { node: el("div", {}, field("plotScale", scale), custom), value };
+}
+
+function publishDialog() {
+  const tab = cur();
+  const layouts = tab?.info.layouts ?? [];
+  const sheets = [{ name: "Model", has_content: !layouts.some((l) => l.has_content) }, ...layouts].map(({ name, has_content }) =>
+    check(name === "Model" ? t("layoutModel") : name, el("input", { type: "checkbox", value: name, checked: has_content })));
+  const list = el("div", { className: "cad-list", hidden: !tab }, ...sheets);
+  const scopes = [...(tab ? [["tab", t("currentDrawing")]] : []), ...(workspace.folder ? [["folder", t("openFolder")]] : [])];
+  const scope = choice(scopes, scopes[0][0], (v) => (list.hidden = v === "folder"));
+  const custom = el("input", { placeholder: "420x297mm", ariaLabel: t("paperCustom"), hidden: true });
+  const paper = choice([...["A0", "A1", "A2", "A3", "A4", "Letter"].map((v) => [v.toLowerCase(), v]), ["custom", t("paperCustom")]], "a3",
+    (v) => { custom.hidden = v !== "custom"; custom.required = !custom.hidden; });
+  const auto = ["auto", t("plotAuto")];
+  const orientation = choice([auto, ["landscape", t("landscape")], ["portrait", t("portrait")]], "auto");
+  const style = choice([auto, ["none", t("plotNone")], ["monochrome", t("plotMono")], ["grayscale", t("plotGray")],
+    ...optionsOf(workspace.plot_styles ?? [])], "auto");
+  const scale = scaleControl();
+  drawingDialog("cadPUBLISH", [field("plotScope", scope), list, pair(field("paperSize", paper), field("orientation", orientation)),
+    custom, pair(scale.node, field("plotStyle", style))], "publishPdf", async () => {
+    const folder = scope.value === "folder";
+    const selected = folder ? [] : [...list.querySelectorAll(":checked")].map((item) => item.value);
+    if (!folder && !selected.length) throw new Error(t("pickSheets"));
+    const turn = orientation.value;
+    let fit = paper.value + (turn === "auto" ? "" : ":" + turn);
+    if (paper.value === "custom") {
+      const dims = custom.value.trim().match(/^([\d.]+)\s*[x×]\s*([\d.]+)\s*mm$/i);
+      if (!dims || !(+dims[1] > 0 && +dims[2] > 0)) throw new Error(t("paperCustom"));
+      let [, w, h] = dims;
+      if (turn !== "auto" && (turn === "landscape") !== (+w > +h)) [w, h] = [h, w];
+      fit = `${w}x${h}mm`;
+    }
+    await Promise.all((folder ? [...tabsMap.values()] : [tab]).map((item) => item.editQueue.catch(() => {})));
+    const res = await api("/api/publish", postJson({ scope: scope.value, tab: folder ? undefined : tab.id, layouts: selected,
+      fit, scale: scale.value(), plot_style: style.value, lang: getLang() }));
+    download(await res.blob(), (folder ? workspace.folder.label : stemOf(tab)) + "-publish.pdf");
+  }, "publish-dlg");
+}
+
+function blockDialog(tab, handles, base_point) {
+  const name = el("input", { required: true });
+  const keep = el("input", { type: "checkbox" });
+  const defs = el("div");
+  const add = buttonFor("addAttdef", () => {
+    const row = el("div", { className: "cad-list" });
+    const remove = buttonFor("removeRow", () => row.remove());
+    row.append(pair(field("attrTag", el("input", { required: true })), field("attrPrompt", el("input"))),
+      pair(field("attrDefault", el("input")), field("cadHeight", numeric(2.5))),
+      pair(field("attrX", numeric(0)), field("attrY", numeric(-5 * defs.children.length))),
+      check(t("attrInvisible"), el("input", { type: "checkbox" })), remove);
+    defs.append(row);
+  });
+  drawingDialog("cadB", [field("blockSelectAria", name), check(t("keepSource"), keep), defs, add], "cadB", async () => {
+    const attdefs = [...defs.children].map((row) => {
+      const [tag, prompt, value, height, x, y, invisible] = row.querySelectorAll("input");
+      return { tag: tag.value, prompt: prompt.value, default_value: value.value, height: +height.value,
+        pos: [+x.value, +y.value], invisible: invisible.checked };
+    });
+    await editTab(tab, "", [{ op: "create_block", name: name.value.trim(), handles, base_point, attdefs, keep_source: keep.checked }]);
+  });
+}
+
+function insertDialog(tab, pos) {
+  const blocks = tab.info.blocks ?? [];
+  if (!blocks.length) return toast(t("noBlocks"));
+  const attrs = el("div");
+  const display = (name) => {
+    const { attdefs } = blocks.find((b) => b.name === name);
+    attrs.replaceChildren(...attdefs.map(({ tag, prompt, default_value }) => {
+      const input = el("input", { value: default_value });
+      input.dataset.tag = tag;
+      return el("label", { className: "field" }, el("span", { textContent: prompt || tag }), input);
+    }));
+  };
+  const block = choice(optionsOf(blocks.map((b) => b.name)), blocks[0].name, display);
+  display(block.value);
+  drawingDialog("cadI", [field("blockSelectAria", block), attrs], "cadI", () => {
+    const attr_values = [...attrs.querySelectorAll("input")].map(({ dataset, value }) => ({ tag: dataset.tag, value }));
+    return editTab(tab, "", [{ op: "insert_block", name: block.value, pos, attr_values }]);
+  });
+}
+
+function wblockDialog(tab) {
+  const handles = [...tab.sel.keys()];
+  const items = optionsOf((tab.info.blocks ?? []).map((b) => b.name));
+  if (handles.length) items.unshift(["", t("selection")]);
+  if (!items.length) return toast(t("cadAskSelect"));
+  const source = choice(items, items[0][0]);
+  const format = choice([["dxf", "DXF"], ["dwg", "DWG"]], "dxf");
+  drawingDialog("cadWBLOCK", [field("blockSelectAria", source), field("fileFormat", format)], "exportBtn", async () => {
+    const data = source.value ? { block: source.value } : { handles };
+    const res = await api(`/api/wblock?${tabQuery(tab)}`, postJson({ ...data, format: format.value }));
+    download(await res.blob(), `${source.value || stemOf(tab) + "-block"}.${format.value}`);
+    showDwgDiagnostics(res);
+  });
+}
+
+const queryFields = { layer: "propLayer", kind: "fieldKind", block_name: "blockSelectAria", color_aci: "propColor",
+  linetype: "propLinetype", attr_tag: "attrTag", attr_value: "attrValue" };
+
+function queryDialog(tab) {
+  const inputs = Object.entries(queryFields).map(([name, label]) => field(label, el("input", name === "color_aci"
+    ? { name, type: "number", min: 1, max: 255, placeholder: "ACI 1–255" } : { name })));
+  drawingDialog("cadQSELECT", inputs, "selectAllMatches", async () => {
+    const page = new URLSearchParams({ tab: tab.id });
+    for (const { lastChild: input } of inputs) if (input.value.trim()) page.set(input.name, input.value.trim());
+    const handles = new Set();
+    let offset = 0;
+    for (;;) {
+      page.set("offset", offset);
+      const { entities, has_more } = await apiJson(`/api/query?${page}`);
+      for (const item of entities) handles.add(item.edit_handle ?? item.handle);
+      if (!has_more || !entities.length) break;
+      offset += entities.length;
+    }
+    tab.sel.clear();
+    tab.selProps.clear();
+    for (const handle of handles) selectEntity(tab, await gripsOf(tab, handle));
+    showCadProps(false);
+    renderInspector();
+    requestPaint();
+    toast(t("cadPropsCount", { n: handles.size }));
+  });
+}
+
+async function auditDialog(tab, fix = false) {
+  const audit = async () => {
+    const { report, info, edit } = await apiJson(`/api/audit?${tabQuery(tab)}`, postJson({ fix }));
+    if (edit) await acceptEdit(tab, edit, info);
+    return report;
+  };
+  const report = await (tab.editQueue = tab.editQueue.then(audit, audit));
+  const summary = el("p", { textContent: t("auditCounts", report) });
+  const issues = report.issues.map((issue) => el("p", { textContent: `${issue.handle} · ${issue.code} · ${issue.detail}` }));
+  drawingDialog("cadAUDIT", [summary, el("div", { className: "cad-list", hidden: !issues.length }, ...issues)],
+    !fix && issues.length ? "auditFix" : "closeAria", () => !fix && issues.length ? auditDialog(tab, true) : undefined);
+}
+
 /** Download names of the exports, after the name of the drawing or folder. */
 const EXPORTS = {
   diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
@@ -2180,8 +2584,7 @@ const EXPORTS = {
   tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx", modified_dxf: "-modified.dxf", modified_dwg: "-modified.dwg",
 };
 
-async function exportFile(kind) {
-  const tab = cur();
+async function exportFile(kind, tab = cur()) {
   const scope = kind === "attrs_xlsx" ? scopeOf(wantedScope) : "tab";
   if (kind.startsWith("report_")) {
     if (tab.pendingPhotos > 0) {
@@ -2189,7 +2592,7 @@ async function exportFile(kind) {
       return;
     }
     // Reports are made from the saved file.
-    if (unsaved(tab) && !(await save(tab))) return;
+    if (unsaved(tab) && !(await saveMarkup(tab))) return;
   }
   // The edited drawing is written with the edits that are still on their way, whether or not they succeed.
   if (kind.startsWith("modified_")) await tab.editQueue.catch(() => {});
@@ -2200,10 +2603,14 @@ async function exportFile(kind) {
   const res = await api(`/api/export?${query}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
   download(await res.blob(), layout ? `${stem}-${layout.replace(/[<>:"/\\|?*]+/g, "_")}.pdf` : `${stem}${EXPORTS[kind]}`);
+  showDwgDiagnostics(res);
+  track("app", `export:${kind}`);
+}
+
+function showDwgDiagnostics(res) {
   // A DWG is written even with table records that have no name, which the header counts.
   const unnamed = Number(res.headers.get("X-Cad-Dwg-Diagnostics"));
   if (unnamed > 0) toast(t("dwgDiagnostics", { n: num(unnamed, 0) }));
-  track("app", `export:${kind}`);
 }
 
 const stemOf = (tab) => tab.info.file.replace(/\.[^.]+$/, "");
@@ -2219,7 +2626,7 @@ async function exportMarkupJson(tab) {
   // Best-effort save when editable and conflict-free, but never block downloading the in-memory JSON backup.
   if (!transport.crashed && canEditMarkup(tab) && !tab.conflict && unsaved(tab)) {
     try {
-      await save(tab);
+      await saveMarkup(tab);
     } catch {
       // Fall through so the user can always rescue their current defects as JSON.
     }
@@ -2345,7 +2752,8 @@ function renderInspector() {
     return;
   }
   const defect = canEditMarkup(tab) ? selectedDefect(tab) : undefined;
-  const content = tab.tool === "cad" ? cadProps(tab) : defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
+  const content = tab.tool === "cad" && tab.layout !== "Model" ? viewportProps(tab)
+    : tab.tool === "cad" ? cadProps(tab) : defect ? defectEditor(tab, defect) : tab.picked ? pickDetails(tab.picked) : defectList(tab);
   if (tab.restoreFailed) {
     content.push(
       hint(tab.markupBlocked),
@@ -2380,7 +2788,7 @@ function choice(options, value, onPick) {
   const select = el("select", {}, ...(options.some(([v]) => v === at) ? [] : [el("option", extra)]),
     ...options.map(([v, textContent]) => el("option", { value: v, textContent })));
   select.value = at;
-  select.addEventListener("change", () => onPick(select.value));
+  select.addEventListener("change", () => onPick?.(select.value));
   return select;
 }
 
@@ -2430,6 +2838,17 @@ function cadProps(tab) {
     field(t("propLineweight"), choice(lineweightOptions(true), shared("lineweight"), set("lineweight"))),
     field(t("propLinetype"), choice(linetypeOptions(tab, true), shared("linetype"), set("linetype"))),
   );
+  if (all.length === 1) {
+    for (const { tag, value } of all[0].attributes ?? []) {
+      const input = el("input", { value });
+      input.onchange = () => sending(async () => {
+        const handle = handles[0];
+        await editTab(tab, "", [{ op: "edit_attributes", handle, attr_values: [{ tag, value: input.value }] }]);
+        selectEntity(tab, await gripsOf(tab, handle));
+      });
+      nodes.push(field(tag, input));
+    }
+  }
   const { geom } = all[0];
   const keys = all.length === 1 && geom ? GEOM_FIELDS[geom.kind] : [];
   // An arc is read here and reshaped by its grips.
@@ -2449,9 +2868,25 @@ function cadProps(tab) {
   return [el("section", { id: "cad-props" }, ...nodes)];
 }
 
+async function attributeEditor() {
+  const tab = cur();
+  const picked = tab.picked?.edit_handle ?? tab.picked?.handle;
+  if (picked && tab.tool !== "cad") {
+    tab.sel.clear();
+    selectEntity(tab, await gripsOf(tab, picked));
+  }
+  if (cur() !== tab) return;
+  cadCmd = null;
+  showCadProps(false);
+  renderInspector();
+}
+
 /** PR opens the inspector on the Properties of CAD mode, and Ctrl+1 there shows or hides it. Once shown, its first field takes the keys. */
 function showCadProps(toggle) {
-  if (cur().tool !== "cad") setTool("cad");
+  if (cur().tool !== "cad") {
+    setTool("cad");
+    toggle = false;
+  }
   if (toggle || document.body.classList.contains("inspector-hidden")) toggleInspector();
   $("cad-props")?.querySelector("select, input")?.focus();
 }
@@ -2544,6 +2979,7 @@ function defectList(tab) {
 }
 
 function pickDetails(hit) {
+  if (!hit.bbox) return [rows([[t("propType"), hit.kind ?? hit.type], [t("propHandle"), hit.handle]])];
   const { min_x, min_y, max_x, max_y } = hit.bbox;
   const entries = [
     [t("propType"), hit.type],
@@ -2965,7 +3401,7 @@ function createTabState(id, info) {
   const layers = [...byName.values()].map((l) => ({ ...l, on: l.visible }));
   layers.sort((a, b) => a.name.localeCompare(b.name, locale(), { numeric: true }));
   /** The space shown: "Model" or a Paper Space layout, the first one when Model Space holds nothing. */
-  const layout = !info.world_bbox && info.layouts?.length ? info.layouts[0].name : "Model";
+  const layout = !info.world_bbox ? info.layouts?.find((l) => l.has_content !== false)?.name ?? "Model" : "Model";
   /** World point at the stage center and CSS pixels per drawing unit. */
   const cam = fitCam(spaceBbox({ info, layout }));
   return {
@@ -2993,6 +3429,7 @@ function createTabState(id, info) {
     /** Counts edits, so that a save knows whether more followed while it ran. */
     edits: 0,
     savedEdits: 0,
+    get markupDirty() { return this.edits !== this.savedEdits; },
     pendingPhotos: 0,
     /** The defects before each change that Ctrl+Z goes back to, and those it went back from. */
     undo: [],
@@ -3012,7 +3449,9 @@ function createTabState(id, info) {
     sel: new Map(),
     selProps: new Map(),
     editQueue: Promise.resolve(),
-    dirty: false,
+    dirty: Boolean(info.dirty),
+    editSeq: 0,
+    draftWrites: Promise.resolve(),
     canUndo: false,
     canRedo: false,
   };
@@ -3043,6 +3482,7 @@ async function openTab(id) {
       fresh = true;
       // Kept for what has to follow the first read of the defects.
       tab.markupPromise = loadMarkup(tab).catch((e) => toast(e.message));
+      if (recoverable(tab)) tab.draftWrites = findDraft(tab);
     }
   }
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
@@ -3118,7 +3558,9 @@ function activateTab(id, fitInitial = false) {
 
 /** The extent of the space `name` of `tab`: Model Space, or a Paper Space layout. */
 function spaceBbox(tab, name = tab.layout) {
-  return name === "Model" ? tab.info.world_bbox : tab.info.layouts?.find((l) => l.name === name)?.bbox ?? null;
+  if (name === "Model") return tab.info.world_bbox;
+  const paper = tab.info.layouts?.find((l) => l.name === name);
+  return paper?.bbox ?? paper?.paper_bbox ?? null;
 }
 
 /**
@@ -3147,6 +3589,10 @@ function setLayout(tab, nextLayout, focusBox = null) {
   tab.pickSeq += 1;
   if (DEFECT_TOOLS.includes(tab.tool) || tab.tool === "cad") tab.tool = "select";
   cadCmd = null;
+  tab.sel.clear();
+  tab.selProps.clear();
+  tab.viewportHandle = null;
+  cadSnap = null;
   tab.layout = nextLayout;
   const cached = tab.cams.get(nextLayout);
   const home = cached?.cam ?? fitCam(spaceBbox(tab));
@@ -3163,10 +3609,97 @@ function setLayout(tab, nextLayout, focusBox = null) {
   pushAgentState();
 }
 
+const currentPaper = (tab) => tab.info.layouts?.find((l) => l.name === tab.layout);
+
+function layoutAction(tab, op) {
+  const old = tab.layout;
+  const apply = async (data, next) => {
+    await editTab(tab, "", [{ op, ...data }]);
+    if (cur() === tab) setLayout(tab, next);
+  };
+  if (op === "delete_layout") {
+    if (confirm(t("layoutRemove", { name: old }))) run(() => apply({ name: old }, "Model"));
+    return;
+  }
+  const name = el("input", { value: op === "rename_layout" ? old : "", required: true });
+  drawingDialog(op, [field("layoutName", name)], op, () => {
+    const next = name.value.trim();
+    const data = op === "add_layout" ? { name: next }
+      : op === "copy_layout" ? { source: old, new_name: next } : { old_name: old, new_name: next };
+    return apply(data, next);
+  });
+}
+
+function mview(tab, { pts, shape }) {
+  const [a, b] = pts;
+  const radius = shape === "C" ? dist(a, b) : 0;
+  const xs = pts.map(([x]) => x);
+  const ys = pts.map(([, y]) => y);
+  const width = shape === "C" ? radius * 2 : Math.max(...xs) - Math.min(...xs);
+  const height = shape === "C" ? radius * 2 : Math.max(...ys) - Math.min(...ys);
+  const center = shape === "C" ? a : [Math.min(...xs) + width / 2, Math.min(...ys) + height / 2];
+  const model = tab.info.world_bbox;
+  const view_center = model ? [(model.min_x + model.max_x) / 2, (model.min_y + model.max_y) / 2] : [0, 0];
+  const fit = model && Math.max((model.max_x - model.min_x) / width, (model.max_y - model.min_y) / height);
+  const scale = scaleControl();
+  drawingDialog("cadMVIEW", [scale.node], "cadMVIEW", () => {
+    const ratio = scale.value();
+    return editTab(tab, "", [{
+      op: "add_viewport", layout: tab.layout, center, width, height, view_center,
+      scale: ratio === "fit" ? 1 / (fit || 1) : 1 / Number(ratio.slice(2)),
+      clip_circle: shape === "C" ? [...a, radius] : undefined, clip_polygon: shape === "P" ? pts : undefined,
+    }]);
+  });
+}
+
+function viewportProps(tab) {
+  const viewports = currentPaper(tab)?.viewports ?? [];
+  const vp = viewports.find((v) => v.handle === tab.viewportHandle) ?? viewports[0];
+  if (!vp) return [el("p", { className: "hint", textContent: t("noViewport") }), buttonFor("cadMVIEW", () => startCad("MVIEW"))];
+  const { handle, view_center, twist_deg, scale, frozen_layers = [] } = vp;
+  const selector = choice(optionsOf(viewports.map((v) => v.handle)), handle, (value) => {
+    tab.viewportHandle = value;
+    tab.picked = null;
+    renderInspector();
+    requestPaint();
+  });
+  const ratio = numeric(1 / scale);
+  ratio.oninput = () => ratio.setCustomValidity(+ratio.value > 0 ? "" : t("customScale"));
+  const x = numeric(view_center[0]);
+  const y = numeric(view_center[1]);
+  const twist = numeric(twist_deg);
+  const locked = el("input", { type: "checkbox", checked: vp.locked });
+  const active = el("input", { type: "checkbox", checked: vp.active });
+  const clear = el("input", { type: "checkbox", disabled: !vp.non_rectangular });
+  const layers = tab.layers.map(({ name }) => el("input", { type: "checkbox", value: name, checked: frozen_layers.includes(name) }));
+  const form = el("form", { id: "cad-props" }, el("h2", { textContent: t("cadVPLAYER") }), field("viewport", selector),
+    pair(field("scaleRatio", ratio), field("twist", twist)), pair(field("viewX", x), field("viewY", y)),
+    check(t("vpLocked"), locked), check(t("vpActive"), active), check(t("clearClip"), clear),
+    el("h3", { textContent: t("vpFreeze") }), el("div", { className: "cad-list" }, ...layers.map((input) => check(input.value, input))),
+    el("button", { type: "submit", className: "primary", textContent: t("applyChanges") }));
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const target = { layout: tab.layout, handle };
+    const ops = [];
+    if (+ratio.value !== 1 / scale || +x.value !== view_center[0] || +y.value !== view_center[1] ||
+        +twist.value !== twist_deg || locked.checked !== vp.locked || active.checked !== vp.active || clear.checked) {
+      ops.push({ op: "edit_viewport", ...target, scale: 1 / +ratio.value, view_center: [+x.value, +y.value],
+        twist_deg: +twist.value, locked: locked.checked, active: active.checked, clear_clip: clear.checked });
+    }
+    const freeze = [], thaw = [];
+    for (const layer of layers) {
+      if (layer.checked !== frozen_layers.includes(layer.value)) (layer.checked ? freeze : thaw).push(layer.value);
+    }
+    if (freeze.length || thaw.length) ops.push({ op: "set_viewport_layers", ...target, freeze, thaw });
+    if (ops.length) run(() => editTab(tab, "", ops));
+  };
+  return [form];
+}
+
 /** The spaces of the drawing in front as tabs: Model Space plus each Paper Space layout. */
 function renderLayoutTabs(tab) {
   const layouts = tab?.info.layouts ?? [];
-  const spaces = tab ? [...(tab.info.world_bbox ? ["Model"] : []), ...layouts.map((l) => l.name)] : [];
+  const spaces = tab ? ["Model", ...layouts.map((l) => l.name)] : [];
   $("layout-tabs").hidden = !spaces.length;
   $("layout-tabs").replaceChildren(...spaces.map((name) => {
     const button = el("button", {
@@ -3176,6 +3709,16 @@ function renderLayoutTabs(tab) {
     button.setAttribute("aria-pressed", String(name === tab.layout));
     return button;
   }));
+  if (!editableDrawing(tab)) return;
+  const action = (key, onclick, textContent = t(key)) => $("layout-tabs").append(el("button", {
+    className: "layout-action", title: t(key), ariaLabel: t(key), textContent, onclick,
+  }));
+  action("add_layout", () => layoutAction(tab, "add_layout"), "+");
+  if (tab.layout !== "Model") {
+    for (const key of ["copy_layout", "rename_layout", "delete_layout"]) action(key, () => layoutAction(tab, key));
+    action("cadMVIEW", () => startCad("MVIEW"), "+ MVIEW");
+    action("cadVPLAYER", () => showCadProps(false), "VPLAYER");
+  }
 }
 
 /** Show the layout after the one in front, or the first one from Model Space. */
@@ -3266,9 +3809,7 @@ function renderActiveTab() {
   renderFileMeta();
   $("empty-state").hidden = !onStart;
   $("conflict").hidden = onStart || !(tab?.conflict ?? false);
-  const dirty = Boolean(tab && unsaved(tab));
-  $("save").hidden = !dirty;
-  $("save").disabled = !canEditMarkup(tab) || !dirty;
+  renderSave(onStart ? null : tab);
   if (onStart) $("coords").textContent = "";
   else if (model) show3dCoords(null);
   else $("coords").textContent = "";
@@ -3353,6 +3894,10 @@ async function closeTab(id) {
   const at = allTabs().findIndex((t) => t.id === id);
   let closed;
   try {
+    if (tab?.autosaveTimer) {
+      clearTimeout(tab.autosaveTimer);
+      await autosave(tab, tab.editSeq);
+    }
     closed = await apiJson(`/api/tabs/${encodeURIComponent(id)}`, { method: "DELETE" });
   } catch (e) {
     closingTabs.delete(id);
@@ -3820,7 +4365,7 @@ let inspectorMode = "auto";
 function syncInspectorVisibility() {
   const onStart = showingStart || (!cur() && !cur3d());
   const tab = onStart ? null : cur();
-  const hasContent = Boolean(tab ? tab.picked || tab.selectedId || tab.markupBlocked : (!onStart && cur3d()?.selectedPartId));
+  const hasContent = Boolean(tab ? tab.picked || (tab.tool === "cad" && tab.sel.size) || tab.selectedId || tab.markupBlocked : (!onStart && cur3d()?.selectedPartId));
   const show = !onStart && Boolean(activeDoc()) && (inspectorMode === "open" || (inspectorMode === "auto" && hasContent));
   document.body.classList.toggle("inspector-hidden", !show);
   $("toggle-inspector").setAttribute("aria-pressed", show);
@@ -3876,7 +4421,7 @@ function populateKinds() {
   $("kind").value = selected;
 }
 
-/** The commands that the bar of CAD mode keeps in its two menus, under a first entry that names the menu. */
+/** The commands that the bar of CAD mode keeps in its menus, under a first entry that names the menu. */
 function populateCadMenus() {
   for (const menu of $("cad-bar").querySelectorAll("select")) {
     menu.replaceChildren(el("option", { value: "", textContent: t(menu.dataset.label) }),
@@ -3989,7 +4534,7 @@ const COMMANDS = [
   { alias: "MODEL", labelKey: "cmdMODEL", mode: "model", run: () => setLayout(cur(), "Model") },
   { alias: "LAYOUT", labelKey: "cmdLAYOUT", mode: "layout", run: nextLayout },
   // In CAD mode LA is the Layer Properties Manager of the drawing; anywhere else it stays the Layers panel.
-  { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { if (cur()?.tool === "cad" && !showingStart) openLayerMgr(); else openWorkflow("layers"); } },
+  { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { if (cur()?.tool === "cad" && canCadEdit(cur()) && !showingStart) openLayerMgr(); else openWorkflow("layers"); } },
   { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
   { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { openWorkflow("lint"); } },
   { alias: "SHEETS", labelKey: "cmdSHEETS", mode: "2d", run: () => { openWorkflow("attrs"); $("sidebar").scrollTop = 0; } },
@@ -4010,15 +4555,25 @@ const COMMANDS = [
   { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", mode: "any", wasmOnly: true, run: openFeedback },
   { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
   // The drafting commands of CAD mode. R stays the turn of the view: entities turn with RO.
-  ...Object.keys(CAD).map((alias) => ({ alias, labelKey: `cad${alias}`, mode: "cad", run: () => startCad(alias) })),
+  ...Object.keys(CAD).map((alias) => ({ alias, labelKey: `cad${alias}`, mode: alias === "MVIEW" ? "paper" : "cad", run: () => startCad(alias) })),
+  { alias: "PUBLISH", labelKey: "cadPUBLISH", mode: "publish", run: publishDialog },
+  { alias: "VPLAYER", labelKey: "cadVPLAYER", mode: "paper", run: () => showCadProps(false) },
+  { alias: "QSELECT", labelKey: "cadQSELECT", mode: "cad", run: () => queryDialog(cur()) },
+  { alias: "WBLOCK", labelKey: "cadWBLOCK", mode: "cad", run: () => wblockDialog(cur()) },
+  { alias: "ATTEDIT", labelKey: "cadATTEDIT", mode: "cad", run: () => run(attributeEditor) },
+  { alias: "PU", labelKey: "cadPU", mode: "drawing", run: () => run(() => editTab(cur(), "", [{ op: "purge" }])) },
+  { alias: "AUDIT", labelKey: "cadAUDIT", mode: "drawing", run: () => run(() => auditDialog(cur())) },
   { alias: "U", labelKey: "cadU", mode: "cad", run: () => run(() => cadHistory(cur(), "undo")) },
   { alias: "REDO", labelKey: "cadREDO", mode: "cad", run: () => run(() => cadHistory(cur(), "redo")) },
-  { alias: "PR", labelKey: "cadPR", mode: "cad", run: () => showCadProps(false) },
+  { alias: "PR", labelKey: "cadPR", mode: "drawing", run: () => showCadProps(false) },
 ];
 const COMMAND_READY = {
   any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc, not3d: () => !cur3d(),
-  model: () => Boolean(cur()?.info.world_bbox), layout: () => Boolean(cur()?.info.layouts?.length),
+  model: () => Boolean(cur()), layout: () => Boolean(cur()?.info.layouts?.length),
   cad: () => canCadEdit(cur()),
+  drawing: () => editableDrawing(cur()),
+  paper: () => editableDrawing(cur()) && cur().layout !== "Model",
+  publish: () => Boolean(cur() || workspace.folder),
 };
 let chosen = 0;
 
@@ -4033,7 +4588,7 @@ function renderPalette() {
   const typed = $("cmd-input").value.trim().toLowerCase();
   // The commands of a 3D model are listed only with one in front.
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
-  const matches = visible.filter((c) => `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed));
+  const matches = visible.filter((c) => `${c.alias} ${CAD[c.alias]?.name ?? (c.alias === "PU" ? "PURGE" : "")} ${t(c.labelKey)}`.toLowerCase().includes(typed));
   const ready = matches.filter((c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder))));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
@@ -5082,7 +5637,7 @@ async function byokTool(name, args) {
   }
   if (name === "cad_query") {
     const page = new URLSearchParams({ tab: tab.id });
-    for (const key of ["layer", "kind", "text", "limit", "offset"]) if (args[key] != null) page.set(key, args[key]);
+    for (const key of [...Object.keys(queryFields), "text", "limit", "offset"]) if (args[key] != null) page.set(key, args[key]);
     if (args.bbox) page.set("bbox", args.bbox.join(","));
     const res = await apiJson(`/api/query?${page}`);
     const [min_x, min_y, max_x, max_y] = res.entities[0]?.bbox ?? [];
@@ -5091,9 +5646,11 @@ async function byokTool(name, args) {
   }
   if (name === "cad_edit") {
     // The same edit as one made by hand: it waits for those before it, and Ctrl+Z takes it back.
-    const summary = await editTab(tab, "", args.operations);
+    const operations = args.operations.map((op) => op.op.endsWith("viewport") || op.op === "set_viewport_layers"
+      ? { layout: tab.layout, ...op } : op);
+    const summary = await editTab(tab, "", operations);
     const text = `${tab.info.file} (${args.operations.length} operations)`;
-    await heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: "Model", bbox: summary.bbox ?? undefined, summary: text, mutated: true }]);
+    await heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: tab.layout, bbox: tab.layout === "Model" ? summary.bbox ?? undefined : spaceBbox(tab), summary: text, mutated: true }]);
     return { json: summary };
   }
   if (name === "cad_tables") {
@@ -5236,7 +5793,8 @@ $("cad-bar").addEventListener("click", (e) => {
 });
 $("cad-bar").addEventListener("change", (e) => {
   if (!e.target.value) return;
-  startCad(e.target.value);
+  cadCmd = null;
+  COMMANDS.find((cmd) => cmd.alias === e.target.value).run();
   e.target.value = "";
   // What the command asks for next is typed into the command bar, not into the menu.
   $("cmd-bar-input").focus();
@@ -5306,6 +5864,8 @@ $("compass").addEventListener("keydown", (e) => {
     rotateBy(rot !== 0 ? -rot : (e.shiftKey ? -QUARTER_TURN : QUARTER_TURN));
   }
 });
+$("restore-draft").addEventListener("click", () => run(() => restoreDraft(cur())));
+$("discard-draft").addEventListener("click", () => run(() => discardDraft(cur())));
 $("save").addEventListener("click", () => run(() => save(cur())));
 $("reload").addEventListener("click", () => run(() => loadMarkup(cur())));
 $("layers-on").addEventListener("click", () => setAllLayers(true));
@@ -5352,7 +5912,7 @@ function submitCmdBar(raw) {
   const upper = typed.toUpperCase();
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
   const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder)));
-  const exact = visible.find((c) => c.alias.toUpperCase() === upper && isReady(c));
+  const exact = visible.find((c) => (c.alias === upper || CAD[c.alias]?.name === upper || (upper === "PURGE" && c.alias === "PU")) && isReady(c));
   // Mid-command the bar keeps the keys: only another command takes its place, never the palette.
   if (live && !exact) {
     $("cmd-bar-input").value = "";
@@ -5454,7 +6014,8 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {
     const { action } = item.dataset;
-    item.disabled = action.startsWith("upload_") ? transport.crashed
+    item.disabled = action === "publish" ? !(tab || workspace.folder)
+      : action.startsWith("upload_") ? transport.crashed
       : action === "download_generated" ? !activeDoc()?.generatedBlob
       : action === "export_markup_json" ? !(tab && (editable || transport.crashed || Boolean(tab.restoreFailed && tab.markup?.file)))
       : !editable || transport.crashed;
@@ -5471,7 +6032,8 @@ $("export-menu").addEventListener("click", (e) => {
   const { kind, action } = e.target.dataset;
   if (!kind && !action) return;
   e.currentTarget.hidePopover();
-  if (action === "upload_ctb") $("pick-ctb").click();
+  if (action === "publish") publishDialog();
+  else if (action === "upload_ctb") $("pick-ctb").click();
   else if (action === "upload_shx") $("pick-shx").click();
   else if (action === "import_markup_json") $("pick-markup").click();
   else if (action === "export_markup_json") run(() => exportMarkupJson(cur()));

@@ -106,15 +106,23 @@ const chatCalls = (...calls) => ({
   },
 });
 const chatText = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
-/** The `op` tags of cad_edit: the 34 EditOp variants of src/edit.rs in snake_case, the 15 of v0.16 and the 19 of v0.17. */
+/** The `op` tags of cad_edit: the 48 EditOp variants in snake_case. */
 const EDIT_OPS = [
   "add_line", "add_polyline", "add_rect", "add_circle", "add_arc", "add_text",
   "move", "copy", "rotate", "scale", "mirror", "erase", "set_layer", "edit_text", "move_grip",
   "offset", "trim", "extend", "fillet", "chamfer", "stretch", "join", "break", "explode", "array_rect", "array_polar",
   "add_dim_linear", "add_dim_aligned", "add_dim_radius", "add_dim_diameter", "add_hatch",
   "set_properties", "upsert_layer", "delete_layer",
+  "create_block", "insert_block", "edit_attributes", "add_dim_angular", "align", "purge", "audit",
+  "add_layout", "copy_layout", "rename_layout", "delete_layout", "add_viewport", "edit_viewport", "set_viewport_layers",
 ];
-/** The fields the 19 ops of v0.17 add to the flat schema, by their type: a point is [x, y]. */
+const V20 = {
+  number: ["scale_x", "scale_y", "width", "view_height", "twist_deg"],
+  string: ["plot_style_sheet", "layout", "source", "old_name", "new_name"],
+  boolean: ["scale_to_fit", "fix", "locked", "active", "clear_clip"],
+  point: ["base_point", "pos", "vertex", "arc_point", "src1", "dst1", "src2", "dst2", "paper_mm", "view_center"],
+  layers: ["freeze", "thaw", "frozen_layers"],
+};
 const EDIT_FIELDS_V17 = {
   number: ["distance", "radius", "dist1", "dist2", "tol", "col_spacing", "row_spacing", "total_angle_deg", "text_height", "scale"],
   string: ["target", "first", "second", "text_override", "pattern", "color", "lineweight", "linetype", "name"],
@@ -299,6 +307,8 @@ test("the providers and the thirteen tool schemas are the frozen contract", () =
             file,
             layer: file,
             kind: file,
+            block_name: file, color_aci: { type: "integer", minimum: 1, maximum: 255 },
+            linetype: file, attr_tag: file, attr_value: file,
             text: file,
             bbox: { type: "array", items: number, description: "[min_x, min_y, max_x, max_y]" },
             limit: { type: "integer", minimum: 1 },
@@ -338,6 +348,18 @@ test("the providers and the thirteen tool schemas are the frozen contract", () =
                   ...Object.fromEntries(EDIT_FIELDS_V17.count.map((key) => [key, { type: "integer", minimum: 1 }])),
                   ...Object.fromEntries(EDIT_FIELDS_V17.point.map((key) => [key, { type: "array", items: number, description: "[x, y]" }])),
                   ...Object.fromEntries(EDIT_FIELDS_V17.handles.map((key) => [key, { type: "array", items: file }])),
+                  ...Object.fromEntries(V20.number.map((key) => [key, number])),
+                  ...Object.fromEntries(V20.string.map((key) => [key, file])),
+                  ...Object.fromEntries(V20.boolean.map((key) => [key, { type: "boolean" }])),
+                  ...Object.fromEntries(V20.point.map((key) => [key, { type: "array", items: number, description: "[x, y]" }])),
+                  ...Object.fromEntries(V20.layers.map((key) => [key, { type: "array", items: file }])),
+                  clip_polygon: { type: "array", items: { type: "array", items: number, description: "[x, y]" } },
+                  clip_circle: { type: "array", items: number, description: "[cx, cy, radius]" },
+                  attdefs: { type: "array", items: { type: "object", required: ["tag", "pos"], properties: {
+                    tag: file, pos: { type: "array", items: number, description: "[x, y]" },
+                    prompt: file, default_value: file, height: number, invisible: { type: "boolean" },
+                  } } },
+                  attr_values: { type: "array", items: { type: "object", required: ["tag", "value"], properties: { tag: file, value: file } } },
                   crossing_box: { type: "array", items: number, description: "[min_x, min_y, max_x, max_y]" },
                   boundary: { type: "array", items: { type: "array", items: number }, description: "For add_hatch: [[x, y], ...]" },
                 },
@@ -621,17 +643,19 @@ test("Gemini: every schema node of the thirteen declarations holds only the keyw
   assert.throws(() => walk({ type: "array", items: { type: "number", exclusiveMinimum: 0 } }, "probe"), /probe\.items\.exclusiveMinimum/);
 });
 
-test("cad_edit is one flat schema over the fields of the 34 EditOps, with no union and no size on an optional array", () => {
+test("cad_edit is one flat schema over the fields of the 48 EditOps, with no union and no size on an optional array", () => {
   const { parameters } = BYOK_TOOLS.find(({ name }) => name === "cad_edit");
   const op = parameters.properties.operations.items;
   assert.deepEqual(op.properties.op.enum, EDIT_OPS);
-  assert.equal(EDIT_OPS.length, 34);
+  assert.equal(BYOK_TOOLS.length, 13);
+  assert.equal(EDIT_OPS.length, 48);
   // Every field of every EditOp of src/edit.rs, and nothing else: serde reads the batch as it is sent.
   assert.deepEqual(
     Object.keys(op.properties).sort(),
     [
       "op", "layer", "x1", "y1", "x2", "y2", "points", "closed", "x", "y", "w", "h", "cx", "cy", "r", "start_deg", "end_deg",
       "height", "rotation_deg", "text", "handles", "dx", "dy", "angle_deg", "factor", "keep_source", "handle", "grip_index",
+      ...Object.values(V20).flat(), "attdefs", "attr_values", "clip_polygon", "clip_circle",
       ...Object.values(EDIT_FIELDS_V17).flat(), "crossing_box", "boundary",
     ].sort(),
   );
@@ -644,7 +668,7 @@ test("cad_edit is one flat schema over the fields of the 34 EditOps, with no uni
   assert.doesNotMatch(JSON.stringify(BYOK_TOOLS.find(({ name }) => name === "cad_query")), /oneOf|anyOf|additionalProperties|minItems|maxItems/);
 });
 
-test("Gemini: the cad_edit declaration as it is sent lists the 34 ops under the strict schema rules", async () => {
+test("Gemini: the cad_edit declaration as it is sent lists the 48 ops under the strict schema rules", async () => {
   const { calls } = await run("gemini", [gemini({ text: "ok" })]);
   // What goes over the wire: the request body as the JSON text Gemini parses.
   const sent = JSON.parse(JSON.stringify(calls[0].body));
@@ -654,7 +678,7 @@ test("Gemini: the cad_edit declaration as it is sent lists the 34 ops under the 
   assert.equal(edit.length, 1);
   const op = edit[0].parameters.properties.operations.items;
   assert.deepEqual(op.properties.op.enum, EDIT_OPS);
-  assert.equal(new Set(op.properties.op.enum).size, 34);
+  assert.equal(new Set(op.properties.op.enum).size, 48);
   for (const name of EDIT_OPS.slice(15)) assert.match(edit[0].description, new RegExp(`\\b${name} \\(`), name);
   // Every node has one type that Gemini knows, an array says what it holds, and no node is a union or closed off.
   const types = new Set(["string", "number", "integer", "boolean", "array", "object"]);
@@ -668,9 +692,9 @@ test("Gemini: the cad_edit declaration as it is sent lists the 34 ops under the 
     if (schema.items) strict(schema.items, `${path}.items`);
   };
   strict(edit[0].parameters, "cad_edit");
-  // The 28 fields of v0.16 and the 39 of v0.17, each of them walked.
-  assert.equal(Object.keys(op.properties).length, 67);
-  assert.ok(nodes > 67, String(nodes));
+  // All 99 fields, including the nested attribute arrays, are walked.
+  assert.equal(Object.keys(op.properties).length, 99);
+  assert.ok(nodes > 99, String(nodes));
   const text = JSON.stringify(edit[0].parameters);
   assert.doesNotMatch(text, /oneOf|anyOf|allOf|additionalProperties|\$ref|"const"|"nullable"/);
   assert.doesNotMatch(JSON.stringify(op), /minItems|maxItems/);

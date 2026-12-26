@@ -50,6 +50,10 @@ async function serialize(id, path, { method = "GET", headers = {}, body }) {
         transfer.push(bytes);
       }
     }
+  } else if (path.startsWith("/api/restore-draft?") && body instanceof ArrayBuffer) {
+    // The banner retains the original snapshot until the engine accepts the restore.
+    message.body = body.slice(0);
+    transfer.push(message.body);
   } else if (body !== undefined) {
     message.body = body;
   }
