@@ -29,6 +29,7 @@ use crate::model::{
     ResolvedLineType, Rgba, Unit,
 };
 use crate::plot_style::{PlotStyleSpec, apply_plot_style};
+pub use crate::publish::PlotScale;
 use crate::render::{
     Detail, PointStyle, flatten_curve, image_to_world, infinite_lines, is_linework,
     is_truecolor_solid_hatch, leaf_detail, paper_ink, shx_strokes,
@@ -59,6 +60,9 @@ const ADDED: Rgba = Rgba::rgb(0x25, 0x63, 0xEB);
 pub enum PaperSize {
     A4,
     A3,
+    A2,
+    A1,
+    A0,
     Letter,
 }
 
@@ -91,7 +95,7 @@ impl Default for PageFit {
 }
 
 impl PageFit {
-    /// Parse `"a4"`, `"a3"`, `"letter"`, optional `":landscape"` / `":portrait"`, or `"WxHmm"`.
+    /// Parse A0 through A4 or Letter with optional `":landscape"` / `":portrait"`, or `"WxHmm"`.
     pub fn parse(spec: &str) -> Result<Self> {
         let normalized = spec.trim().to_ascii_lowercase();
         if let Some((width, height)) = normalized
@@ -119,8 +123,11 @@ impl PageFit {
         let size = match size {
             "a4" => PaperSize::A4,
             "a3" => PaperSize::A3,
+            "a2" => PaperSize::A2,
+            "a1" => PaperSize::A1,
+            "a0" => PaperSize::A0,
             "letter" => PaperSize::Letter,
-            _ => bail!("invalid page size `{spec}`: expected a4, a3, letter, or WxHmm"),
+            _ => bail!("invalid page size `{spec}`: expected a0 through a4, letter, or WxHmm"),
         };
         Ok(Self::Paper { size, orientation })
     }
@@ -136,6 +143,9 @@ impl PageFit {
                 let (short, long) = match size {
                     PaperSize::A4 => (210.0, 297.0),
                     PaperSize::A3 => (297.0, 420.0),
+                    PaperSize::A2 => (420.0, 594.0),
+                    PaperSize::A1 => (594.0, 841.0),
+                    PaperSize::A0 => (841.0, 1189.0),
                     PaperSize::Letter => (215.9, 279.4),
                 };
                 let is_landscape = match orientation {
@@ -160,6 +170,8 @@ impl PageFit {
 #[derive(Debug, Clone)]
 pub struct PdfOptions {
     pub fit: PageFit,
+    /// Plot factor for Model Space drawings and Paper Space layouts.
+    pub scale: PlotScale,
     pub title: Option<String>,
     /// Language of the title block and the Diff legend.
     pub lang: ReportLang,
@@ -172,6 +184,7 @@ impl Default for PdfOptions {
     fn default() -> Self {
         Self {
             fit: PageFit::default(),
+            scale: PlotScale::Fit,
             title: None,
             lang: ReportLang::En,
             plot_style: PlotStyleSpec::None,
@@ -190,7 +203,7 @@ pub fn drawing_pdf_bytes(drawing: &Drawing, opts: &PdfOptions) -> Result<Vec<u8>
     drawing_sheet(drawing, opts).into_bytes(opts.fit)
 }
 
-fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
+pub(crate) fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
     let mut bbox = Aabb::EMPTY;
     let mut shapes = Vec::new();
     let points = PointStyle::new(drawing, drawing.world_bbox.map_or(0.0, Aabb::height));
@@ -219,6 +232,8 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
         ],
         scale_caption: t("SCALE", "축척"),
         scale: None,
+        fixed_pt_per_unit: None,
+        clip_to_frame: false,
         legend: Vec::new(),
         unit: drawing.unit,
         bbox,
@@ -232,6 +247,7 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
         callouts: Vec::new(),
         ordered: drawing.has_draworder,
     }
+    .with_plot_scale(opts.scale, drawing.unit.to_meters() * 1000.0)
 }
 
 /// The Model Space of `drawing` inside the frame `clip` of the detected `sheet`, as one page.
@@ -263,6 +279,8 @@ pub(crate) fn clipped_model_sheet<'a>(
         ],
         scale_caption: t("SCALE", "축척"),
         scale: Some(sheet.scale.clone()).filter(|scale| !scale.is_empty()),
+        fixed_pt_per_unit: None,
+        clip_to_frame: false,
         legend: Vec::new(),
         unit: drawing.unit,
         bbox: clip,
@@ -453,6 +471,8 @@ pub(crate) fn layout_sheet<'a>(
         ],
         scale_caption: t("SCALE", "축척"),
         scale: None,
+        fixed_pt_per_unit: None,
+        clip_to_frame: false,
         legend: Vec::new(),
         unit: drawing.unit,
         // The sheet is the layout; what Model Space holds outside a viewport does not widen it.
@@ -461,6 +481,8 @@ pub(crate) fn layout_sheet<'a>(
         callouts: Vec::new(),
         ordered: drawing.has_draworder || layout.has_draworder,
     }
+    // Viewport projections already map Model Space to this layout's paper coordinates.
+    .with_plot_scale(opts.scale, layout.paper_unit_mm())
 }
 
 /// Export a geometric [`DiffReport`] to a color-overlay vector PDF with title block and legend.
@@ -561,6 +583,8 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
         ],
         scale_caption: t("SCALE", "축척"),
         scale: None,
+        fixed_pt_per_unit: None,
+        clip_to_frame: false,
         legend: vec![
             (
                 UNCHANGED,
@@ -733,6 +757,8 @@ pub(crate) struct Sheet<'a> {
     scale_caption: &'static str,
     /// The scale to print instead of the fitted one.
     scale: Option<String>,
+    fixed_pt_per_unit: Option<f64>,
+    clip_to_frame: bool,
     legend: Vec<(Rgba, String)>,
     unit: Unit,
     bbox: Aabb,
@@ -744,6 +770,19 @@ pub(crate) struct Sheet<'a> {
 }
 
 impl Sheet<'_> {
+    pub(crate) fn with_plot_scale(mut self, scale: PlotScale, mm_per_unit: f64) -> Self {
+        if let PlotScale::Ratio {
+            paper_mm,
+            model_units,
+        } = scale
+        {
+            self.fixed_pt_per_unit = Some(mm_per_unit * PT_PER_MM * (paper_mm / model_units));
+            self.clip_to_frame = true;
+            self.scale = Some(format!("{paper_mm}:{model_units}"));
+        }
+        self
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn write(self, fit: PageFit, dst: &Path) -> Result<()> {
         let bytes = self.into_bytes(fit)?;
@@ -784,7 +823,19 @@ impl Sheet<'_> {
         let frame = draw_area.expand(-3.0 * PT_PER_MM * k);
         let callout_bounds = draw_area.expand(-2.0 * k);
 
-        let to_page = content.map(|b| fit_to_frame(b, frame));
+        let to_page = content.map(|b| match self.fixed_pt_per_unit {
+            None => fit_to_frame(b, frame),
+            Some(scale) => {
+                let center = Point::new((b.min_x + b.max_x) * 0.5, (b.min_y + b.max_y) * 0.5);
+                Affine2d {
+                    a: scale,
+                    d: -scale,
+                    tx: (frame.min_x + frame.max_x) * 0.5 - center.x * scale,
+                    ty: (frame.min_y + frame.max_y) * 0.5 + center.y * scale,
+                    ..Affine2d::IDENTITY
+                }
+            }
+        });
         let fitted = || to_page.map_or_else(|| "-".to_string(), |m| scale_label(self.unit, m.a));
         let scale = self.scale.take().unwrap_or_else(fitted);
         self.fields.push(Field::new(self.scale_caption, scale, 1.0));
@@ -792,6 +843,10 @@ impl Sheet<'_> {
         let mut page = document.start_page_with(settings);
         let mut surface = page.surface();
         if let Some(to_page) = to_page {
+            if self.clip_to_frame {
+                let clip = rect_path(frame).context("invalid drawing frame")?;
+                surface.push_clip_path(&clip, &FillRule::NonZero);
+            }
             for pass in &self.passes {
                 // Fills, strokes, and text alike stop at the clip rectangle.
                 if !pass.shapes.is_empty() || !pass.rays.is_empty() {
@@ -821,6 +876,9 @@ impl Sheet<'_> {
                 if let Some((frame, pen)) = pass.frame {
                     stroke_rect(&mut surface, to_page.apply_aabb(frame), pen.stroke());
                 }
+            }
+            if self.clip_to_frame {
+                surface.pop();
             }
             for cluster in &self.callouts {
                 draw_callout(&mut surface, text, cluster, to_page, callout_bounds, k);
