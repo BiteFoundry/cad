@@ -1356,18 +1356,27 @@ fn a_tab_is_snapped_selected_and_edited_as_cad_serve_does() {
         { "index": 2, "kind": "midpoint", "x": 50.0, "y": 0.0 },
     ]);
     let window = ws.select_box_json(tab, None, &area(along, 0)).unwrap();
+    let by_layer = json!({
+        "layer": "0", "color": "by_layer", "lineweight": "by_layer", "linetype": "ByLayer",
+    });
+    let mut line_props = by_layer.clone();
+    line_props["geom"] = json!({ "kind": "line", "x1": 0.0, "y1": 0.0, "x2": 100.0, "y2": 0.0 });
     assert_eq!(
         window,
-        json!({ "handles": ["B5"], "grips": { "B5": line } })
+        json!({ "handles": ["B5"], "grips": { "B5": line }, "props": { "B5": line_props } })
     );
     let crossing = ws.select_box_json(tab, None, &area(along, 1)).unwrap();
     assert_eq!(crossing["handles"], json!(["B5", "B6"]));
     let block = area([9.0, 9.0, 15.0, 11.0], 0);
     let block = ws.select_box_json(tab, Some("Model"), &block).unwrap();
     let placed = json!({ "B1": [{ "index": 0, "kind": "insert", "x": 10.0, "y": 10.0 }] });
-    assert_eq!(block, json!({ "handles": ["B1"], "grips": placed }));
+    let selected = json!({ "handles": ["B1"], "grips": placed, "props": { "B1": by_layer } });
+    assert_eq!(block, selected);
     let grips = ws.grips_json(tab, None, "B5").unwrap();
-    assert_eq!(grips, json!({ "handle": "B5", "grips": line }));
+    assert_eq!(
+        grips,
+        json!({ "handle": "B5", "grips": line, "props": line_props })
+    );
     assert_eq!(status(ws.grips_json(tab, None, "A1")), 400);
     let picked = ws
         .pick_json(tab, 12.0, 10.2, 1.0, None, None, None)
@@ -1503,6 +1512,227 @@ fn a_tab_is_snapped_selected_and_edited_as_cad_serve_does() {
             .unwrap()
             .contains(r#""can_redo":false"#)
     );
+}
+
+/// In millimeters. B1 is cut by B2 on WALL and by B3 on HIDE; B4 stops short of B5; C1 with C2
+/// and C3 with C4 would meet at a corner; D1 is an open polyline; E1 and E2 share an end.
+const DRAFT_PLAN: &str = "0 SECTION\n2 HEADER\n9 $ACADVER\n1 AC1015\n9 $INSUNITS\n70 4\n0 ENDSEC
+    0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 2
+    0 LAYER\n2 WALL\n70 0\n62 1\n6 CONTINUOUS
+    0 LAYER\n2 HIDE\n70 0\n62 3\n6 CONTINUOUS
+    0 ENDTAB\n0 ENDSEC
+    0 SECTION\n2 ENTITIES
+    0 LINE\n5 B1\n8 0\n10 0\n20 0\n11 100\n21 0
+    0 LINE\n5 B2\n8 WALL\n10 30\n20 -10\n11 30\n21 10
+    0 LINE\n5 B3\n8 HIDE\n10 60\n20 -10\n11 60\n21 10
+    0 LINE\n5 B4\n8 0\n10 0\n20 20\n11 40\n21 20
+    0 LINE\n5 B5\n8 0\n10 50\n20 12\n11 50\n21 30
+    0 LINE\n5 C1\n8 0\n10 0\n20 40\n11 20\n21 40
+    0 LINE\n5 C2\n8 0\n10 30\n20 50\n11 30\n21 70
+    0 LINE\n5 C3\n8 0\n10 0\n20 100\n11 20\n21 100
+    0 LINE\n5 C4\n8 0\n10 30\n20 110\n11 30\n21 130
+    0 LWPOLYLINE\n5 D1\n8 0\n90 3\n70 0\n10 200\n20 0\n10 210\n20 0\n10 210\n20 10
+    0 LINE\n5 E1\n8 0\n10 300\n20 0\n11 310\n21 0
+    0 LINE\n5 E2\n8 0\n10 310\n20 0\n11 310\n21 10
+    0 CIRCLE\n5 F1\n8 0\n10 400\n20 0\n40 10
+    0 LINE\n5 A7\n8 0\n10 500\n20 0\n11 510\n21 0
+    0 ENDSEC\n0 EOF";
+
+#[test]
+fn a_tab_is_drafted_and_exported_as_a_dwg_file_as_cad_serve_does() {
+    let plan = dxf(DRAFT_PLAN);
+    let mut ws = MemWorkspace::default();
+    let id = open(&mut ws, "plan.dxf", &plan);
+    let tab = Some(id.as_str());
+    let listed = |summary: &serde_json::Value, key: &str| -> Vec<String> {
+        let handles = summary[key].as_array().unwrap().iter();
+        handles.map(|h| h.as_str().unwrap().to_owned()).collect()
+    };
+    let points = |ws: &MemWorkspace, tab: Option<&str>, handle: &str| -> Vec<[f64; 2]> {
+        let grips = ws.grips_json(tab, None, handle).unwrap();
+        let grips = grips["grips"].as_array().unwrap().iter();
+        let round = |v: &serde_json::Value| (v.as_f64().unwrap() * 1e6).round() / 1e6 + 0.0;
+        grips.map(|g| [round(&g["x"]), round(&g["y"])]).collect()
+    };
+    let layer = |ws: &MemWorkspace, name: &str| {
+        let info = ws.info_json(tab).unwrap();
+        let mut layers = info["layers"].as_array().unwrap().iter();
+        layers.find(|layer| layer["name"] == name).cloned()
+    };
+
+    // Before an edit there is no DWG to export, and a layer has what the drawing shows of it.
+    assert_eq!(status(ws.export_dwg(tab)), 400);
+    let export =
+        |ws: &MemWorkspace, kind: &str| ws.export_bytes(kind, None, tab, NOW, None, None, None);
+    assert_eq!(status(export(&ws, "modified_dwg")), 400);
+    let file_type = json!({ "extension": "dwg", "content_type": "application/acad" });
+    assert_eq!(export_file_type("modified_dwg").unwrap(), file_type);
+    let presets = json!(["CONTINUOUS", "DASHED", "CENTER", "HIDDEN", "DOT"]);
+    assert_eq!(ws.info_json(tab).unwrap()["linetypes"], presets);
+    let wall = json!({
+        "name": "WALL", "color": "#ff0000", "visible": true, "doc_on": true, "frozen": false,
+        "lineweight": "0.25", "linetype": "CONTINUOUS",
+    });
+    assert_eq!(layer(&ws, "WALL"), Some(wall));
+
+    // A quick trim cuts at the nearest edge on the layers the page shows.
+    let quick = |shown: serde_json::Value| {
+        let ops = json!([{ "op": "trim", "target": "B1", "pick_point": [10, 0] }]);
+        json!({ "ops": ops, "visible_layers": shown }).to_string()
+    };
+    let alone = ws.edit(tab, None, &quick(json!(["0"]))).unwrap_err();
+    assert_eq!(alone.status, 400);
+    assert!(alone.message.contains("B1"), "{alone:?}");
+    let cut = ws.edit(tab, None, &quick(json!(["0", "HIDE"]))).unwrap();
+    assert_eq!(listed(&cut, "removed_handles"), ["B1"]);
+    let rest = listed(&cut, "created_handles");
+    assert_eq!(points(&ws, tab, &rest[0])[..2], [[60.0, 0.0], [100.0, 0.0]]);
+
+    // Every other operation of v0.17, as one batch.
+    let draft = json!({ "ops": [
+        { "op": "offset", "handle": "B4", "distance": 5, "side_point": [20, 30] },
+        { "op": "extend", "target": "B4", "boundary_edges": ["B5"], "pick_point": [39, 20] },
+        { "op": "fillet", "first": "C1", "second": "C2", "radius": 5, "pick1": [10, 40], "pick2": [30, 60] },
+        { "op": "chamfer", "first": "C3", "second": "C4", "dist1": 4, "dist2": 6, "pick1": [10, 100], "pick2": [30, 120] },
+        { "op": "stretch", "handles": ["D1"], "crossing_box": [205, -5, 215, 15], "dx": 5, "dy": 0 },
+        { "op": "join", "handles": ["E1", "E2"] },
+        { "op": "break", "handle": "F1", "p1": [410, 0], "p2": [400, 10] },
+        { "op": "explode", "handles": ["D1"] },
+        { "op": "array_rect", "handles": ["A7"], "cols": 3, "rows": 2, "col_spacing": 20, "row_spacing": 10 },
+        { "op": "array_polar", "handles": ["A7"], "cx": 500, "cy": -50, "count": 4, "total_angle_deg": 360 },
+        { "op": "add_dim_linear", "layer": "DIM", "p1": [0, 20], "p2": [50, 20], "line_pos": [25, 35] },
+        { "op": "add_dim_aligned", "layer": "DIM", "p1": [0, 40], "p2": [30, 80], "line_pos": [0, 80] },
+        { "op": "add_dim_radius", "layer": "DIM", "center": [400, 0], "chord_point": [410, 0] },
+        { "op": "add_dim_diameter", "layer": "DIM", "p1": [390, 0], "p2": [410, 0] },
+        { "op": "add_hatch", "layer": "FILL", "boundary": [[600, 0], [640, 0], [640, 30]], "color": "aci:2" },
+        { "op": "add_hatch", "layer": "FILL", "boundary": [[700, 0], [740, 0], [740, 30]], "solid": false, "pattern": "cross" },
+        { "op": "set_properties", "handles": ["B4"], "layer": "PROP", "color": "#102030", "lineweight": "0.35", "linetype": "hidden" },
+        { "op": "upsert_layer", "name": "NEW", "color": "aci:5", "lineweight": "0.50", "linetype": "CENTER", "on": false, "frozen": true },
+        { "op": "upsert_layer", "name": "GONE" },
+        { "op": "delete_layer", "name": "gone" },
+    ]});
+    let drafted = ws.edit(tab, None, &draft.to_string()).unwrap();
+    let created = listed(&drafted, "created_handles");
+    assert_eq!(created.len(), 21, "{drafted}");
+    assert_eq!(
+        listed(&drafted, "removed_handles"),
+        ["E1", "E2", "F1", "D1"]
+    );
+    assert_eq!(
+        listed(&drafted, "modified_handles"),
+        ["B4", "C1", "C2", "C3", "C4"]
+    );
+    assert_eq!(points(&ws, tab, "B4")[..2], [[0.0, 20.0], [50.0, 20.0]]);
+    assert_eq!(points(&ws, tab, "C1")[1], [25.0, 40.0]);
+    assert_eq!(points(&ws, tab, "C3")[1], [26.0, 100.0]);
+    let [linear, aligned, radius, diameter] = &created[15..19] else {
+        panic!("four dimensions in {created:?}");
+    };
+
+    // Dimensions are dragged and moved by their grips, and say what they are drawn with.
+    let moves = json!({ "ops": [
+        { "op": "move_grip", "handle": linear, "grip_index": 1, "x": 80, "y": 20 },
+        { "op": "move", "handles": [linear], "dx": 0, "dy": 10 },
+        { "op": "rotate", "handles": [radius], "cx": 400, "cy": 0, "angle_deg": 90 },
+        { "op": "scale", "handles": [diameter], "cx": 400, "cy": 0, "factor": 2 },
+        { "op": "mirror", "handles": [aligned], "x1": 0, "y1": 0, "x2": 0, "y2": 1 },
+        { "op": "copy", "handles": [linear], "dx": 0, "dy": 30 },
+    ]});
+    let moved = ws.edit(tab, None, &moves.to_string()).unwrap();
+    let copy = &listed(&moved, "created_handles")[0];
+    assert_eq!(points(&ws, tab, linear)[..2], [[0.0, 30.0], [80.0, 30.0]]);
+    assert_eq!(points(&ws, tab, copy)[..2], [[0.0, 60.0], [80.0, 60.0]]);
+    assert_eq!(points(&ws, tab, radius), [[400.0, 0.0], [400.0, 10.0]]);
+    assert_eq!(points(&ws, tab, diameter), [[380.0, 0.0], [420.0, 0.0]]);
+    assert_eq!(points(&ws, tab, aligned)[..2], [[0.0, 40.0], [-30.0, 80.0]]);
+    let one = ws.grips_json(tab, None, linear).unwrap();
+    let kinds: Vec<&str> = one["grips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["endpoint", "endpoint", "dimline", "text"]);
+    let dim_props = json!({
+        "layer": "DIM", "color": "by_layer", "lineweight": "by_layer", "linetype": "ByLayer",
+    });
+    assert_eq!(one["props"], dim_props);
+    let around = BoxParams {
+        min_x: 370.0,
+        min_y: -30.0,
+        max_x: 430.0,
+        max_y: 30.0,
+        crossing: 1,
+        layers: None,
+    };
+    let boxed = ws.select_box_json(tab, None, &around).unwrap();
+    for dim in [radius, diameter] {
+        assert_eq!(boxed["props"][dim], dim_props, "{boxed}");
+        assert_eq!(boxed["grips"][dim].as_array().unwrap().len(), 2, "{boxed}");
+    }
+    let line = ws.grips_json(tab, None, "B4").unwrap();
+    let line_props = json!({
+        "layer": "PROP", "color": "#102030", "lineweight": "0.35", "linetype": "HIDDEN",
+        "geom": { "kind": "line", "x1": 0.0, "y1": 20.0, "x2": 50.0, "y2": 20.0 },
+    });
+    assert_eq!(line["props"], line_props);
+
+    // The info of the tab says what the file now sets on a layer, and names its linetypes.
+    let new = json!({
+        "name": "NEW", "color": "#0000ff", "visible": false, "doc_on": false, "frozen": true,
+        "lineweight": "0.50", "linetype": "CENTER",
+    });
+    assert_eq!(layer(&ws, "NEW"), Some(new));
+    assert_eq!(layer(&ws, "GONE"), None);
+    assert_eq!(layer(&ws, "WALL").unwrap()["lineweight"], "default");
+    let info = ws.info_json(tab).unwrap();
+    let linetypes = info["linetypes"].as_array().unwrap();
+    for name in ["CENTER", "HIDDEN", "DASHED", "DOT"] {
+        assert!(linetypes.contains(&json!(name)), "{name}: {linetypes:?}");
+    }
+    assert!(linetypes.len() > 5, "{linetypes:?}");
+
+    // The DWG file comes with the count of its header, and reads back whole: the reader of
+    // `cad` fails on a record it would have to skip, and what it recovers is an error it notes.
+    let (dwg, warned) = ws.export_dwg(tab).unwrap();
+    assert_eq!(warned, 0);
+    assert_eq!(export(&ws, "modified_dwg").unwrap(), dwg);
+    let read = |name: &str, bytes: &[u8]| {
+        let doc = cad::load::read_document_bytes(name, bytes).unwrap();
+        let errors = doc.notifications.error_count();
+        assert_eq!(errors, 0, "{name}: {:?}", doc.notifications);
+        let entities = doc.model_space_entities();
+        let mut handles: Vec<u64> = entities.map(|e| e.common().handle.value()).collect();
+        handles.sort_unstable();
+        handles
+    };
+    let handles = read("out.dwg", &dwg);
+    assert_eq!(
+        handles,
+        read("out.dxf", &export(&ws, "modified_dxf").unwrap())
+    );
+    assert_eq!(handles.len(), 14 + 1 + 21 + 1 - 5);
+    let again = open(&mut ws, "out.dwg", &dwg);
+    let reopened = Some(again.as_str());
+    for handle in &handles {
+        let hex = format!("{handle:X}");
+        assert_eq!(points(&ws, reopened, &hex), points(&ws, tab, &hex), "{hex}");
+    }
+    let names = layer_names(&ws, &again);
+    for name in ["DIM", "FILL", "NEW", "PROP"] {
+        assert!(names.iter().any(|layer| layer == name), "{name}: {names:?}");
+    }
+
+    // The engine of the page gives the file and the count together.
+    let mut engine = WasmEngine::new();
+    engine.open_file("plan.dxf", &plan).unwrap();
+    let t1 = || Some("t1".to_owned());
+    let text = engine.edit_json(t1(), None, &quick(json!(["0", "HIDE"])));
+    assert!(text.unwrap().contains(r#""removed_handles":["B1"]"#));
+    engine.edit_json(t1(), None, &draft.to_string()).unwrap();
+    engine.edit_json(t1(), None, &moves.to_string()).unwrap();
+    let exported = engine.export_modified_dwg(t1()).unwrap();
+    assert_eq!((exported.diagnostics, exported.bytes == dwg), (0, true));
 }
 
 #[test]

@@ -57,7 +57,7 @@ const LEAF_TYPES: [&str; 9] = [
     "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
 ];
 /// The `op` of each [`EditOp`].
-const EDIT_OPS: [&str; 15] = [
+const EDIT_OPS: &[&str] = &[
     "add_line",
     "add_polyline",
     "add_rect",
@@ -73,6 +73,25 @@ const EDIT_OPS: [&str; 15] = [
     "set_layer",
     "edit_text",
     "move_grip",
+    "offset",
+    "trim",
+    "extend",
+    "fillet",
+    "chamfer",
+    "stretch",
+    "join",
+    "break",
+    "explode",
+    "array_rect",
+    "array_polar",
+    "add_dim_linear",
+    "add_dim_aligned",
+    "add_dim_radius",
+    "add_dim_diameter",
+    "add_hatch",
+    "set_properties",
+    "upsert_layer",
+    "delete_layer",
 ];
 
 /// What a tool call that succeeded looked at, for the people watching the `cad serve` viewer.
@@ -513,14 +532,15 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         McpToolDef::write(
             "cad_edit",
             "Draw in and modify the Model Space of a drawing, and write the result as a new DXF \
-             file. The drawing itself is never changed. The operations are applied in order, all \
-             or none. A modify operation names entities by the edit_handle of cad_query.",
+             or DWG file, as the extension of output says. The drawing itself is never changed. \
+             The operations are applied in order, all or none. A modify operation names entities \
+             by the edit_handle of cad_query.",
             schema(
                 &["file", "output", "operations"],
                 json!({
                     "file": file(),
-                    "output": text("New .dxf path inside the server root; a file that exists is \
-                                    refused"),
+                    "output": text("New .dxf or .dwg path inside the server root; a file that \
+                                    exists is refused"),
                     "operations": {
                         "type": "array", "minItems": 1,
                         "description": "Coordinates in drawing units, angles in degrees, layer \
@@ -532,7 +552,28 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                             copy{handles,dx,dy} rotate{handles,cx,cy,angle_deg} \
                             scale{handles,cx,cy,factor} mirror{handles,x1,y1,x2,y2,keep_source} \
                             erase{handles} set_layer{handles,layer} edit_text{handle,text,height} \
-                            move_grip{handle,grip_index,x,y}",
+                            move_grip{handle,grip_index,x,y} \
+                            offset{handle,distance,side_point:[x,y]} \
+                            trim{target,cutting_edges,pick_point:[x,y]} \
+                            extend{target,boundary_edges,pick_point:[x,y]} (without edges: \
+                            every other curve the drawing shows) \
+                            fillet{first,second,radius,pick1:[x,y],pick2:[x,y]} \
+                            chamfer{first,second,dist1,dist2,pick1,pick2} \
+                            stretch{handles,crossing_box:[min_x,min_y,max_x,max_y],dx,dy} \
+                            join{handles,tol} break{handle,p1:[x,y],p2:[x,y]} explode{handles} \
+                            array_rect{handles,cols,rows,col_spacing,row_spacing} \
+                            array_polar{handles,cx,cy,count,total_angle_deg,rotate_items} \
+                            add_dim_linear{layer,p1,p2,line_pos,angle_deg,text_override,text_height} \
+                            add_dim_aligned{layer,p1,p2,line_pos,text_override,text_height} \
+                            add_dim_radius{layer,center,chord_point,text_override,text_height} \
+                            add_dim_diameter{layer,p1,p2,text_override,text_height} \
+                            add_hatch{layer,boundary:[[x,y]],solid,pattern,scale,angle_deg,color} \
+                            (pattern: ANSI31, ANSI32, ANSI37, CROSS, NET, or DOTS) \
+                            set_properties{handles,layer,color,lineweight,linetype} \
+                            upsert_layer{name,color,lineweight,linetype,on,frozen} \
+                            delete_layer{name}. color is by_layer, by_block, aci:<1..255>, or \
+                            #RRGGBB; lineweight is by_layer, by_block, default, or a standard \
+                            width in mm such as 0.25",
                         "items": {
                             "type": "object", "required": ["op"],
                             "properties": { "op": { "type": "string", "enum": EDIT_OPS } },
@@ -1312,21 +1353,28 @@ fn edit(call: &Call) -> McpResult<Value> {
     let file = call.path("file")?;
     let output = call.path("output")?;
     // No file is ever replaced: not the drawing, and not another one.
-    let is_dxf = output
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
-    if !is_dxf || output.exists() {
+    let is = |extension: &str| {
+        let named = output.extension();
+        named.is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    };
+    let as_dwg = is("dwg");
+    if !(as_dwg || is("dxf")) || output.exists() {
         let shown = output.display();
         return Err(McpError::invalid_params(format!(
-            "'output': {shown} must be a new .dxf file"
+            "'output': {shown} must be a new .dxf file or a new .dwg file"
         )));
     }
     let bytes = std::fs::read(&file);
     let bytes = bytes.map_err(|e| failed(anyhow!("cannot read {}: {e}", file.display())))?;
     let mut session = EditSession::from_bytes(&file.to_string_lossy(), &bytes).map_err(failed)?;
     let summary = session.apply_batch(&ops).map_err(failed)?;
-    let dxf = session.export_dxf_bytes().map_err(failed)?;
-    write_atomic_no_follow(&output, &dxf).map_err(|e| failed(e.into()))?;
+    let (written, dwg_diagnostics) = if as_dwg {
+        let (dwg, warned) = session.export_dwg_bytes().map_err(failed)?;
+        (dwg, Some(warned))
+    } else {
+        (session.export_dxf_bytes().map_err(failed)?, None)
+    };
+    write_atomic_no_follow(&output, &written).map_err(|e| failed(e.into()))?;
     let name = output.file_name().unwrap_or_default().to_string_lossy();
     call.saw(
         Some(&file),
@@ -1334,13 +1382,18 @@ fn edit(call: &Call) -> McpResult<Value> {
         summary.bbox,
         format!("edited copy {name}"),
     );
-    Ok(json!({
+    let mut edited = json!({
         "output": output,
         "created_handles": summary.created_handles,
         "modified_handles": summary.modified_handles,
         "removed_handles": summary.removed_handles,
         "bbox": summary.bbox,
-    }))
+    });
+    // The table records the DWG writer warns of, which another program may refuse.
+    if let Some(warned) = dwg_diagnostics {
+        edited["dwg_diagnostics"] = json!(warned);
+    }
+    Ok(edited)
 }
 
 // ── Viewer tool ─────────────────────────────────────────────────────────────

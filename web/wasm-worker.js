@@ -173,9 +173,16 @@ async function answer({ method, path, headers, body, parts }) {
     } catch {
       // No body, or one that is not JSON.
     }
-    const bytes = engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"), plotStyle);
+    // A DWG comes with the count of table records its writer warns of, which is a header.
+    const dwg = kind === "modified_dwg" ? engine.export_modified_dwg(tab) : null;
+    const bytes = dwg?.bytes ?? engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"), plotStyle);
     const { extension, content_type: type } = JSON.parse(WasmEngine.export_file_type(kind));
-    return binary(bytes, type, { "Content-Disposition": `attachment; filename="cad-export.${extension}"` });
+    const more = { "Content-Disposition": `attachment; filename="cad-export.${extension}"` };
+    if (dwg) {
+      more["X-Cad-Dwg-Diagnostics"] = String(dwg.diagnostics);
+      dwg.free();
+    }
+    return binary(bytes, type, more);
   }
   return refuse(404, `no ${at}`);
 }

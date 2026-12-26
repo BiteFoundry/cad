@@ -695,7 +695,7 @@ fn parse_lineweight(text: &str) -> Result<LineWeight> {
     })
 }
 
-fn lineweight_text(weight: LineWeight) -> String {
+pub(super) fn lineweight_text(weight: LineWeight) -> String {
     match weight {
         LineWeight::ByLayer => "by_layer".to_owned(),
         LineWeight::ByBlock => "by_block".to_owned(),

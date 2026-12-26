@@ -23,6 +23,14 @@ fn text(answer: MemResult<Value>) -> Js<String> {
     answer.map(|json| json.to_string()).map_err(thrown)
 }
 
+/// The export `modified_dwg`: the DWG file, and the count of the header
+/// `X-Cad-Dwg-Diagnostics` that `cad serve` sends with it.
+#[wasm_bindgen(getter_with_clone)]
+pub struct DwgExport {
+    pub bytes: Vec<u8>,
+    pub diagnostics: u32,
+}
+
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct WasmEngine {
@@ -182,7 +190,7 @@ impl WasmEngine {
         text(hit)
     }
 
-    /// `POST /api/edit` with the JSON `body` `{ "ops": [...] }`.
+    /// `POST /api/edit` with the JSON `body` `{ "ops": [...], "visible_layers": [...] }`.
     pub fn edit_json(
         &mut self,
         tab: Option<String>,
@@ -360,6 +368,14 @@ impl WasmEngine {
             .ws
             .export_bytes(kind, scope, tab, timestamp_utc, lang, layout, plot);
         bytes.map_err(thrown)
+    }
+
+    /// `POST /api/export` of the kind `modified_dwg`, which `export_bytes` answers too but
+    /// without the count.
+    pub fn export_modified_dwg(&self, tab: Option<String>) -> Js<DwgExport> {
+        let (bytes, warned) = self.ws.export_dwg(tab.as_deref()).map_err(thrown)?;
+        let diagnostics = u32::try_from(warned).unwrap_or(u32::MAX);
+        Ok(DwgExport { bytes, diagnostics })
     }
 
     /// The file extension and `Content-Type` of the export `kind`, as the JSON text

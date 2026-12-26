@@ -794,7 +794,7 @@ async fn edit_writes_a_new_dxf_and_replaces_no_file() {
     for (output, refusal) in [
         ("edited.dxf", "must be a new .dxf file"),
         ("pier.dxf", "must be a new .dxf file"),
-        ("edited.dwg", "must be a new .dxf file"),
+        ("edited.txt", "must be a new .dxf file"),
         ("../edited.dxf", "outside --root"),
     ] {
         let error = server.err("cad_edit", args(output, &ops)).await;
@@ -803,7 +803,7 @@ async fn edit_writes_a_new_dxf_and_replaces_no_file() {
     let failing = json!([ops[0], { "op": "erase", "handles": ["FFFFFF"] }]);
     let error = server.err("cad_edit", args("failed.dxf", &failing)).await;
     assert!(error.contains("FFFFFF"), "{error}");
-    let unknown = json!([{ "op": "explode", "handles": [] }]);
+    let unknown = json!([{ "op": "weld", "handles": [] }]);
     let error = server.err("cad_edit", args("failed.dxf", &unknown)).await;
     assert!(error.contains("operations"), "{error}");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 4);

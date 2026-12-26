@@ -24,7 +24,7 @@ use axum::extract::multipart::MultipartError;
 use axum::extract::{
     DefaultBodyLimit, FromRequest, Multipart, Path as UrlPath, Query, Request, State,
 };
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
@@ -42,7 +42,7 @@ use crate::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
-use crate::edit::{EditOp, EditSession, EditSummary};
+use crate::edit::{EditSession, EditSummary};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use crate::load::{load_drawing, load_drawing_bytes_with_resolver};
 use crate::markup::{
@@ -56,12 +56,13 @@ use crate::report::{ReportLang, ReportOptions};
 use crate::shx;
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
-    BoxParams, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore,
-    Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
-    edited_tab_core, export_tab_bytes, file_name, folder_sidecar_name, folder_upload_name,
-    grips_json, is_cad_name, load_drawing_in_scope, pick_entity, query_entities, read_dir_sidecars,
-    register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name,
-    scope_resolver, select_box_json, snap_json, table_page_json, viewport_cadv,
+    BoxParams, EditBody, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS,
+    TabCore, Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name,
+    edit_session, edited_tab_core, export_tab_bytes, file_name, folder_sidecar_name,
+    folder_upload_name, grips_json, is_cad_name, load_drawing_in_scope, modified_dwg_bytes,
+    pick_entity, query_entities, read_dir_sidecars, register_sidecar, resolve_folder_asset,
+    resolve_layout, resolve_plot_style, sanitize_name, scope_resolver, select_box_json, snap_json,
+    table_page_json, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -1502,11 +1503,6 @@ struct EditTarget {
     layout: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct EditBody {
-    ops: Vec<EditOp>,
-}
-
 /// Run `step` on the edit session of a tab and show its document in the tab from then on. The
 /// tab keeps its id, its unit, and what it names in its folder or beside it.
 async fn edit_tab(
@@ -1532,12 +1528,13 @@ async fn edit_tab(
 }
 
 /// Apply the `ops` of the JSON body to the Model Space of a tab as one undo step, or none of them.
+/// Its `visible_layers` are the layers the page shows, for a trim or an extend that names no edges.
 async fn post_edit(
     State(ws): State<Arc<Workspace>>,
     Query(target): Query<EditTarget>,
-    Json(EditBody { ops }): Json<EditBody>,
+    Json(body): Json<EditBody>,
 ) -> Api<Json<EditSummary>> {
-    edit_tab(ws, target, move |edit| edit.apply_batch(&ops)).await
+    edit_tab(ws, target, move |edit| body.apply(edit)).await
 }
 
 async fn post_edit_undo(
@@ -1939,8 +1936,11 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
     let plot_style = resolve_plot_style(plot_style.as_deref(), &ws.read().plot_styles);
     let plot_style = plot_style.map_err(ApiError::bad_request)?;
     let (extension, content_type) = kind.file_type();
-    let bytes = blocking(move || match &exported {
-        Exported::FolderAttrs(report) => attrs_xlsx_bytes_with_lang(report, lang).map_err(internal),
+    let (bytes, dwg_diagnostics) = blocking(move || match &exported {
+        Exported::FolderAttrs(report) => {
+            let bytes = attrs_xlsx_bytes_with_lang(report, lang).map_err(internal)?;
+            Ok((bytes, None))
+        }
         Exported::Tab(tab) => {
             let markup = || Ok(load_markup(&tab.path, tab.core.drawing.unit)?.file);
             let photo = |photo: &str| Ok(fs::read(resolve_photo_path(&tab.path, photo)?)?);
@@ -1951,7 +1951,13 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
             let layout = resolve_layout(&tab.core.drawing, layout.as_deref());
             let layout = layout.map_err(ApiError::bad_request)?;
             let core = &tab.core;
-            let bytes = export_tab_bytes(kind, core, layout, &report, &plot_style, markup, photo);
+            let bytes = if kind == ExportKind::ModifiedDwg {
+                modified_dwg_bytes(core).map(|(bytes, warned)| (bytes, Some(warned)))
+            } else {
+                let bytes =
+                    export_tab_bytes(kind, core, layout, &report, &plot_style, markup, photo);
+                bytes.map(|bytes| (bytes, None))
+            };
             bytes.map_err(|e| match e {
                 ExportError::BadRequest(message) => ApiError::bad_request(message),
                 ExportError::Conflict(message) => ApiError::conflict(message),
@@ -1965,5 +1971,10 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
         (header::CONTENT_TYPE, content_type.to_string()),
         (header::CONTENT_DISPOSITION, disposition),
     ];
-    Ok((headers, bytes).into_response())
+    let mut response = (headers, bytes).into_response();
+    if let Some(warned) = dwg_diagnostics {
+        let headers = response.headers_mut();
+        headers.insert("x-cad-dwg-diagnostics", HeaderValue::from(warned));
+    }
+    Ok(response)
 }

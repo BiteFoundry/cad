@@ -411,7 +411,11 @@ fn an_unedited_drawing_is_selected_gripped_picked_and_queried() {
     // A line inside a block selects the INSERT that places it, by either box.
     let placed = json!({ "B1": [{ "index": 0, "kind": "insert", "x": 10.0, "y": 10.0 }] });
     let block = select("min_x=9&min_y=9&max_x=15&max_y=11");
-    assert_eq!(block, json!({ "handles": ["B1"], "grips": placed }));
+    let by_layer = json!({
+        "layer": "0", "color": "by_layer", "lineweight": "by_layer", "linetype": "ByLayer",
+    });
+    let selected = json!({ "handles": ["B1"], "grips": placed, "props": { "B1": by_layer } });
+    assert_eq!(block, selected);
     let touched = select("min_x=11&min_y=9.5&max_x=12&max_y=10.5&crossing=1");
     assert_eq!(touched["handles"], json!(["B1"]));
     // Only what is shown is selected.
@@ -425,9 +429,11 @@ fn an_unedited_drawing_is_selected_gripped_picked_and_queried() {
     );
 
     // Grips of one entity, before any edit.
+    let mut props = by_layer;
+    props["geom"] = json!({ "kind": "line", "x1": 0.0, "y1": 0.0, "x2": 100.0, "y2": 0.0 });
     assert_eq!(
         server.ok("/api/grips?tab=t1&handle=B5"),
-        json!({ "handle": "B5", "grips": line })
+        json!({ "handle": "B5", "grips": line, "props": props })
     );
     let circle = json!([
         [200.0, 0.0],

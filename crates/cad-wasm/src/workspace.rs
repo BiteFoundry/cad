@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use cad::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
-use cad::edit::{EditOp, EditSession, EditSummary};
+use cad::edit::{EditSession, EditSummary};
 use cad::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use cad::load::{ResolveFile, load_drawing_bytes_with_resolver};
 use cad::markup::{
@@ -22,12 +22,12 @@ use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
-    BoxParams, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore,
-    Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
-    edited_tab_core, export_tab_bytes, folder_sidecar_name, folder_upload_name, grips_json,
-    is_cad_name, parse_bbox, pick_entity, query_entities, register_sidecar, resolve_folder_asset,
-    resolve_layout, resolve_plot_style, sanitize_name, select_box_json, snap_json, table_page_json,
-    viewport_cadv,
+    BoxParams, EditBody, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS,
+    TabCore, Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name,
+    edit_session, edited_tab_core, export_tab_bytes, folder_sidecar_name, folder_upload_name,
+    grips_json, is_cad_name, modified_dwg_bytes, parse_bbox, pick_entity, query_entities,
+    register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name,
+    select_box_json, snap_json, table_page_json, viewport_cadv,
 };
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -63,6 +63,14 @@ fn not_found(message: impl Display) -> MemError {
 
 fn internal(e: anyhow::Error) -> MemError {
     MemError::new(500, format!("{e:#}"))
+}
+
+fn export_error(e: ExportError) -> MemError {
+    match e {
+        ExportError::BadRequest(message) => bad_request(message),
+        ExportError::Conflict(message) => MemError::new(409, message),
+        ExportError::Internal(message) => MemError::new(500, message),
+    }
 }
 
 /// A query value such as `mode=diff`.
@@ -643,19 +651,15 @@ impl MemWorkspace {
     }
 
     /// `POST /api/edit`: apply the `ops` of the JSON `body` to the Model Space of a tab as one
-    /// undo step, or none of them.
+    /// undo step, or none of them. Its `visible_layers` are the layers the page shows.
     pub fn edit(
         &mut self,
         tab: Option<&str>,
         layout: Option<&str>,
         body: &str,
     ) -> MemResult<Value> {
-        #[derive(Deserialize)]
-        struct Body {
-            ops: Vec<EditOp>,
-        }
-        let Body { ops } = serde_json::from_str(body).map_err(bad_request)?;
-        self.edit_tab(tab, layout, |edit| edit.apply_batch(&ops))
+        let body: EditBody = serde_json::from_str(body).map_err(bad_request)?;
+        self.edit_tab(tab, layout, |edit| body.apply(edit))
     }
 
     /// `POST /api/edit/undo`.
@@ -894,10 +898,12 @@ impl MemWorkspace {
         let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
         let plot = self.plot_style(plot_style)?;
         let bytes = export_tab_bytes(kind, &tab.core, layout, &report, &plot, markup, photo);
-        bytes.map_err(|e| match e {
-            ExportError::BadRequest(message) => bad_request(message),
-            ExportError::Conflict(message) => MemError::new(409, message),
-            ExportError::Internal(message) => MemError::new(500, message),
-        })
+        bytes.map_err(export_error)
+    }
+
+    /// `POST /api/export` of the kind `modified_dwg`: the DWG file of an edited tab, and the
+    /// count its header `X-Cad-Dwg-Diagnostics` carries.
+    pub fn export_dwg(&self, tab: Option<&str>) -> MemResult<(Vec<u8>, usize)> {
+        modified_dwg_bytes(&self.tab(tab)?.core).map_err(export_error)
     }
 }

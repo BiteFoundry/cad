@@ -14,13 +14,16 @@ use smol_str::SmolStr;
 use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes_with_lang};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::edit::{
-    EditSession, SnapMode, SnapModes, edit_pick_handle, grips_for_entity, select_box, snap_point,
+    EditOp, EditSession, EditSummary, SnapMode, SnapModes, edit_pick_handle, entity_props,
+    grips_for_entity, layer_style, linetype_names, select_box, snap_point,
 };
 use crate::geom;
 use crate::lint::{LintOptions, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
 use crate::load::{ResolveFile, translate_document};
 use crate::markup::{MarkupFile, OwnershipError};
-use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, Unit};
+use crate::model::{
+    Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, ResolvedLineType, Unit,
+};
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
 use crate::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use crate::render::{
@@ -125,6 +128,8 @@ pub enum ExportKind {
     DiffDocx,
     /// The drawing with its edits, as a DXF file.
     ModifiedDxf,
+    /// The drawing with its edits, as a DWG file: see [`modified_dwg_bytes`].
+    ModifiedDwg,
 }
 
 impl ExportKind {
@@ -148,6 +153,7 @@ impl ExportKind {
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ),
             Self::ModifiedDxf => ("dxf", "application/dxf"),
+            Self::ModifiedDwg => ("dwg", "application/acad"),
         }
     }
 }
@@ -274,6 +280,17 @@ pub fn edited_tab_core(
     let mut drawing = translate_document(edit.doc(), source_path, unit, resolve);
     index_drawing(&mut drawing);
     let mut core = build_tab_core(drawing, None, uploaded);
+    // The document names what the drawing only draws: its linetypes, and those of its layers.
+    core.info["linetypes"] = json!(linetype_names(Some(edit.doc())));
+    for row in core.info["layers"].as_array_mut().into_iter().flatten() {
+        let style = row["name"]
+            .as_str()
+            .and_then(|name| layer_style(edit.doc(), name));
+        if let Some((lineweight, linetype)) = style {
+            row["lineweight"] = json!(lineweight);
+            row["linetype"] = json!(linetype);
+        }
+    }
     core.edit = Some(edit);
     core
 }
@@ -308,8 +325,12 @@ pub fn check_editable(tab: &TabCore, layout: Option<&str>) -> std::result::Resul
 }
 
 /// `layers` and `diff_layers` are in the `layer_id` order of normal and Diff `CADV` payloads.
-/// `layouts` are the Paper Space layouts that hold something, each with the layers it uses that
-/// the drawing does not declare.
+/// Each layer has what the file sets on it, as `EditOp::UpsertLayer` takes it: `doc_on` and
+/// `frozen`, which the layers a page hides for a while leave as they are, and its `lineweight`
+/// and `linetype`. Those two, and `linetypes`, are the width and the kind that draw and the
+/// presets until the tab is edited, and from then on the names of the document: see
+/// [`edited_tab_core`]. `layouts` are the Paper Space layouts that hold something, each with the
+/// layers it uses that the drawing does not declare.
 pub fn info_json(
     drawing: &Drawing,
     takeoff: &TakeoffReport,
@@ -317,10 +338,23 @@ pub fn info_json(
 ) -> Value {
     let layer_row = |name: &SmolStr, def: Option<&LayerDef>| {
         let color = def.map_or(crate::model::Rgba::WHITE, |l| l.color);
+        let linetype = match def.map_or(ResolvedLineType::Solid, |l| l.linetype) {
+            ResolvedLineType::Solid => "CONTINUOUS",
+            ResolvedLineType::Dashed => "DASHED",
+            ResolvedLineType::DashDot => "DASHDOT",
+            ResolvedLineType::Center => "CENTER",
+            ResolvedLineType::Hidden => "HIDDEN",
+            ResolvedLineType::Dot => "DOT",
+        };
+        let lineweight = def.map(|l| format!("{:.2}", l.lineweight_mm));
         json!({
             "name": name,
             "color": format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b),
             "visible": def.is_none_or(LayerDef::is_visible),
+            "doc_on": def.is_none_or(|l| l.on),
+            "frozen": def.is_some_and(|l| l.frozen),
+            "lineweight": lineweight.unwrap_or_else(|| "default".to_owned()),
+            "linetype": linetype,
         })
     };
     let layers = drawing
@@ -352,6 +386,7 @@ pub fn info_json(
         "layouts": layouts,
         "world_bbox": world_bbox.map(bbox_json),
         "layers": layers.collect::<Vec<_>>(),
+        "linetypes": linetype_names(None),
         "takeoff": takeoff,
         "default_ctb": default_ctb(drawing),
         "unresolved_xrefs": drawing.unresolved_xrefs.iter().map(|xref| {
@@ -725,8 +760,9 @@ pub struct BoxParams {
     pub layers: Option<String>,
 }
 
-/// What the box `params` selects of `drawing` as `{ handles, grips }`: the top-level entities
-/// by handle, and under each handle the grips it has in the document of `edit`.
+/// What the box `params` selects of `drawing` as `{ handles, grips, props }`: the top-level
+/// entities by handle, and under each handle the grips and the properties it has in the document
+/// of `edit`.
 pub fn select_box_json(
     drawing: &Drawing,
     edit: &EditSession,
@@ -748,13 +784,40 @@ pub fn select_box_json(
             (handle.clone(), json!(grips))
         })
         .collect();
-    Ok(json!({ "handles": handles, "grips": grips }))
+    let props: serde_json::Map<String, Value> = handles
+        .iter()
+        .filter_map(|handle| {
+            Some((
+                handle.clone(),
+                json!(entity_props(edit.doc(), handle).ok()?),
+            ))
+        })
+        .collect();
+    Ok(json!({ "handles": handles, "grips": grips, "props": props }))
 }
 
-/// `GET /api/grips`: `{ handle, grips }` of the Model Space entity `handle` names in hex.
+/// `GET /api/grips`: `{ handle, grips, props }` of the Model Space entity `handle` names in hex.
 pub fn grips_json(edit: &EditSession, handle: &str) -> std::result::Result<Value, String> {
     let grips = grips_for_entity(edit.doc(), handle).map_err(|e| format!("{e:#}"))?;
-    Ok(json!({ "handle": handle, "grips": grips }))
+    let props = entity_props(edit.doc(), handle).map_err(|e| format!("{e:#}"))?;
+    Ok(json!({ "handle": handle, "grips": grips, "props": props }))
+}
+
+/// The JSON body of `POST /api/edit`.
+#[derive(Debug, Deserialize)]
+pub struct EditBody {
+    pub ops: Vec<EditOp>,
+    /// The layers the page shows, which a trim or an extend that names no edges cuts against;
+    /// left out, the layers the file shows.
+    #[serde(default)]
+    pub visible_layers: Option<HashSet<String>>,
+}
+
+impl EditBody {
+    /// Apply the operations to `edit` as one undo step, or none of them.
+    pub fn apply(&self, edit: &mut EditSession) -> Result<EditSummary> {
+        edit.apply_batch_with_visibility(&self.ops, self.visible_layers.as_ref())
+    }
 }
 
 /// Which leaves of Model Space [`query_entities`] lists, as `GET /api/query` and `cad_query`
@@ -936,13 +999,24 @@ where
         }
         ExportKind::ModifiedDxf => match &tab.edit {
             Some(edit) => edit.export_dxf_bytes(),
-            None => {
-                let no_edits = "this drawing has no edits to export";
-                return Err(ExportError::BadRequest(no_edits.to_string()));
-            }
+            None => return Err(ExportError::BadRequest(NO_EDITS.to_string())),
         },
+        ExportKind::ModifiedDwg => return modified_dwg_bytes(tab).map(|(bytes, _)| bytes),
     };
     bytes.map_err(internal)
+}
+
+const NO_EDITS: &str = "this drawing has no edits to export";
+
+/// The export `modified_dwg` of `tab`: its drawing with its edits as a DWG file, and the number
+/// of table records the writer warns of, which the header `X-Cad-Dwg-Diagnostics` carries. What
+/// the writer cannot store fails the export; nothing is left out of the file.
+pub fn modified_dwg_bytes(tab: &TabCore) -> std::result::Result<(Vec<u8>, usize), ExportError> {
+    let Some(edit) = &tab.edit else {
+        return Err(ExportError::BadRequest(NO_EDITS.to_string()));
+    };
+    let written = edit.export_dwg_bytes();
+    written.map_err(|e| ExportError::Internal(format!("{e:#}")))
 }
 
 pub fn is_cad_name(name: &str) -> bool {

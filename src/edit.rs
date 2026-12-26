@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
-use acadrust::entities::{Arc as ArcEntity, Circle, Line, LwPolyline, Text};
+use acadrust::entities::{Arc as ArcEntity, BoundaryEdge, Circle, Line, LwPolyline, Text};
 use acadrust::tables::Layer;
 use acadrust::types::{Handle, Transform, Vector2, Vector3};
 use acadrust::{CadDocument, DxfWriter, EntityType};
@@ -19,19 +19,30 @@ use crate::model::{Drawing, EffectiveStyle, EntityKind};
 use crate::spatial::{Aabb, Point, VisitedLeaf, resolve_effective_style, walk_viewport};
 
 #[path = "edit_annot.rs"]
-#[allow(dead_code)] // Removed in v0.17 Wave 2 when EditOp variants wire into apply_op.
 mod edit_annot;
 #[path = "edit_geom.rs"]
-#[allow(dead_code)] // Removed in v0.17 Wave 2 when EditOp variants wire into apply_op.
 mod edit_geom;
+
+pub use edit_annot::{EntityGeom, EntityProps};
 
 /// Undo steps kept per session; the oldest is dropped first.
 pub const MAX_UNDO: usize = 64;
 
-const DIMENSION_REFUSAL: &str = "dimension entities cannot be transformed in v0.16 because their *D display block would become stale";
+const DIMENSION_REFUSAL: &str = "only linear, aligned, radius, and diameter dimensions can be transformed: the *D display block of an angular, ordinate, or other dimension would become stale";
+
+/// The linetypes an edit can name in any drawing: each is registered when first used.
+const PRESET_LINETYPES: [&str; 5] = ["CONTINUOUS", "DASHED", "CENTER", "HIDDEN", "DOT"];
 
 fn default_layer() -> String {
     "0".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_join_tol() -> f64 {
+    1e-6
 }
 
 /// One edit. Draw operations add to Model Space, on a layer that is created when it is new.
@@ -137,6 +148,147 @@ pub enum EditOp {
         x: f64,
         y: f64,
     },
+    Offset {
+        handle: String,
+        distance: f64,
+        side_point: [f64; 2],
+    },
+    /// Without `cutting_edges`, every other shown curve of Model Space cuts.
+    Trim {
+        target: String,
+        #[serde(default)]
+        cutting_edges: Vec<String>,
+        pick_point: [f64; 2],
+    },
+    /// Without `boundary_edges`, every other shown curve of Model Space stops the extension.
+    Extend {
+        target: String,
+        #[serde(default)]
+        boundary_edges: Vec<String>,
+        pick_point: [f64; 2],
+    },
+    Fillet {
+        first: String,
+        second: String,
+        #[serde(default)]
+        radius: f64,
+        pick1: [f64; 2],
+        pick2: [f64; 2],
+    },
+    Chamfer {
+        first: String,
+        second: String,
+        #[serde(default)]
+        dist1: f64,
+        #[serde(default)]
+        dist2: f64,
+        pick1: [f64; 2],
+        pick2: [f64; 2],
+    },
+    /// `crossing_box` is `[min_x, min_y, max_x, max_y]`.
+    Stretch {
+        handles: Vec<String>,
+        crossing_box: [f64; 4],
+        dx: f64,
+        dy: f64,
+    },
+    Join {
+        handles: Vec<String>,
+        #[serde(default = "default_join_tol")]
+        tol: f64,
+    },
+    Break {
+        handle: String,
+        p1: [f64; 2],
+        p2: [f64; 2],
+    },
+    Explode {
+        handles: Vec<String>,
+    },
+    ArrayRect {
+        handles: Vec<String>,
+        cols: usize,
+        rows: usize,
+        col_spacing: f64,
+        row_spacing: f64,
+    },
+    ArrayPolar {
+        handles: Vec<String>,
+        cx: f64,
+        cy: f64,
+        count: usize,
+        total_angle_deg: f64,
+        #[serde(default = "default_true")]
+        rotate_items: bool,
+    },
+    AddDimLinear {
+        #[serde(default = "default_layer")]
+        layer: String,
+        p1: [f64; 2],
+        p2: [f64; 2],
+        line_pos: [f64; 2],
+        #[serde(default)]
+        angle_deg: f64,
+        text_override: Option<String>,
+        text_height: Option<f64>,
+    },
+    AddDimAligned {
+        #[serde(default = "default_layer")]
+        layer: String,
+        p1: [f64; 2],
+        p2: [f64; 2],
+        line_pos: [f64; 2],
+        text_override: Option<String>,
+        text_height: Option<f64>,
+    },
+    AddDimRadius {
+        #[serde(default = "default_layer")]
+        layer: String,
+        center: [f64; 2],
+        chord_point: [f64; 2],
+        text_override: Option<String>,
+        text_height: Option<f64>,
+    },
+    AddDimDiameter {
+        #[serde(default = "default_layer")]
+        layer: String,
+        p1: [f64; 2],
+        p2: [f64; 2],
+        text_override: Option<String>,
+        text_height: Option<f64>,
+    },
+    /// A solid hatch reads no `pattern`, `scale`, or `angle_deg`.
+    AddHatch {
+        #[serde(default = "default_layer")]
+        layer: String,
+        boundary: Vec<[f64; 2]>,
+        #[serde(default = "default_true")]
+        solid: bool,
+        pattern: Option<String>,
+        scale: Option<f64>,
+        angle_deg: Option<f64>,
+        color: Option<String>,
+    },
+    /// `color` is `by_layer`, `by_block`, `aci:<1..255>`, or `#RRGGBB`; `lineweight` is
+    /// `by_layer`, `by_block`, `default`, or a standard width in mm such as `0.25`.
+    SetProperties {
+        handles: Vec<String>,
+        layer: Option<String>,
+        color: Option<String>,
+        lineweight: Option<String>,
+        linetype: Option<String>,
+    },
+    UpsertLayer {
+        name: String,
+        color: Option<String>,
+        lineweight: Option<String>,
+        linetype: Option<String>,
+        on: Option<bool>,
+        frozen: Option<bool>,
+    },
+    DeleteLayer {
+        name: String,
+    },
 }
 
 /// What a batch, an undo, or a redo left behind. Handles are uppercase hex.
@@ -148,8 +300,9 @@ pub struct EditSummary {
     pub created_handles: Vec<String>,
     pub modified_handles: Vec<String>,
     pub removed_handles: Vec<String>,
-    /// Bounds of the grips of what was created or modified, to bring the edit into view.
-    /// Entities without grips add nothing; exact bounds are those of the re-indexed drawing.
+    /// Bounds of the grips of what was created or modified, and of the boundary vertices of a
+    /// hatch, to bring the edit into view. Other entities without grips add nothing; exact
+    /// bounds are those of the re-indexed drawing.
     pub bbox: Option<Aabb>,
 }
 
@@ -206,10 +359,20 @@ impl EditSession {
     /// Apply every operation as one undo step, or none of them: an operation that fails leaves
     /// the session as it was.
     pub fn apply_batch(&mut self, ops: &[EditOp]) -> Result<EditSummary> {
+        self.apply_batch_with_visibility(ops, None)
+    }
+
+    /// [`Self::apply_batch`] for a viewer: a trim or an extend that names no edges takes the
+    /// curves on `visible_layers`, when given, in place of the ones the layers of the file show.
+    pub fn apply_batch_with_visibility(
+        &mut self,
+        ops: &[EditOp],
+        visible_layers: Option<&HashSet<String>>,
+    ) -> Result<EditSummary> {
         let mut next = CadDocument::clone(&self.doc);
         let mut touched = Touched::default();
         for op in ops {
-            apply_op(&mut next, op, &mut touched)?;
+            apply_op(&mut next, op, visible_layers, &mut touched)?;
         }
         if self.undo.len() == MAX_UNDO {
             self.undo.remove(0);
@@ -240,6 +403,11 @@ impl EditSession {
             .map_err(|cause| anyhow!("cannot write DXF: {cause}"))
     }
 
+    /// The document as a DWG file, with the number of table records its writer warns of.
+    pub fn export_dwg_bytes(&self) -> Result<(Vec<u8>, usize)> {
+        edit_annot::export_dwg_bytes(&self.doc)
+    }
+
     fn summary(&self, touched: Touched) -> EditSummary {
         // Each handle is reported once: removed wins over created, created over modified.
         let mut seen = HashSet::new();
@@ -251,9 +419,13 @@ impl EditSession {
         let created_handles = hex(&touched.created);
         let modified_handles = hex(&touched.modified);
         let changed = touched.created.iter().chain(&touched.modified);
-        let grips = changed
+        let points = changed
             .filter_map(|h| self.doc.get_entity(*h))
-            .flat_map(grips);
+            .flat_map(|entity| {
+                let grips = entity_grips(entity).into_iter();
+                let grips = grips.map(|g| Point::new(g.x, g.y));
+                grips.chain(hatch_vertices(entity))
+            });
         EditSummary {
             dirty: self.dirty,
             can_undo: self.can_undo(),
@@ -261,12 +433,17 @@ impl EditSession {
             created_handles,
             modified_handles,
             removed_handles,
-            bbox: Aabb::from_points(grips.map(|g| Point::new(g.x, g.y))),
+            bbox: Aabb::from_points(points),
         }
     }
 }
 
-fn apply_op(doc: &mut CadDocument, op: &EditOp, touched: &mut Touched) -> Result<()> {
+fn apply_op(
+    doc: &mut CadDocument,
+    op: &EditOp,
+    visible_layers: Option<&HashSet<String>>,
+    touched: &mut Touched,
+) -> Result<()> {
     let at = |x: f64, y: f64| Vector3::new(x, y, 0.0);
     match op {
         EditOp::AddLine {
@@ -358,12 +535,21 @@ fn apply_op(doc: &mut CadDocument, op: &EditOp, touched: &mut Touched) -> Result
                 if !doc.mirror_entity(target, at(*x1, *y1), at(*x2, *y2)) {
                     bail!("entity {handle:X} cannot be mirrored");
                 }
+                redraw_dimension(doc, target, *keep_source)?;
             }
         }
         EditOp::Erase { handles } => {
             for handle in resolve_all(doc, handles)? {
+                // The `*D` block that shows a dimension goes with the last dimension it shows.
+                let block = match doc.get_entity(handle) {
+                    Some(EntityType::Dimension(d)) => Some(d.base().block_name.clone()),
+                    _ => None,
+                };
                 doc.remove_entity(handle);
                 touched.removed.push(handle);
+                if let Some(block) = block {
+                    edit_annot::purge_orphan_dim_block(doc, &block);
+                }
             }
         }
         EditOp::SetLayer { handles, layer } => {
@@ -405,7 +591,174 @@ fn apply_op(doc: &mut CadDocument, op: &EditOp, touched: &mut Touched) -> Result
             if !move_grip(entity_mut(doc, target)?, *grip_index, Point::new(*x, *y)) {
                 bail!("entity {handle:X} has no grip {grip_index}");
             }
+            redraw_dimension(doc, target, false)?;
         }
+        EditOp::Offset {
+            handle,
+            distance,
+            side_point,
+        } => edit_geom::apply_offset(doc, handle, *distance, *side_point, touched)?,
+        EditOp::Trim {
+            target,
+            cutting_edges,
+            pick_point,
+        } => {
+            let shown = visible_layers;
+            edit_geom::apply_trim(doc, target, cutting_edges, *pick_point, shown, touched)?;
+        }
+        EditOp::Extend {
+            target,
+            boundary_edges,
+            pick_point,
+        } => {
+            let shown = visible_layers;
+            edit_geom::apply_extend(doc, target, boundary_edges, *pick_point, shown, touched)?;
+        }
+        EditOp::Fillet {
+            first,
+            second,
+            radius,
+            pick1,
+            pick2,
+        } => edit_geom::apply_fillet(doc, first, second, *radius, *pick1, *pick2, touched)?,
+        EditOp::Chamfer {
+            first,
+            second,
+            dist1,
+            dist2,
+            pick1,
+            pick2,
+        } => {
+            let (d1, d2) = (*dist1, *dist2);
+            edit_geom::apply_chamfer(doc, first, second, d1, d2, *pick1, *pick2, touched)?;
+        }
+        EditOp::Stretch {
+            handles,
+            crossing_box,
+            dx,
+            dy,
+        } => edit_geom::apply_stretch(doc, handles, *crossing_box, *dx, *dy, touched)?,
+        EditOp::Join { handles, tol } => edit_geom::apply_join(doc, handles, *tol, touched)?,
+        EditOp::Break { handle, p1, p2 } => {
+            edit_geom::apply_break(doc, handle, *p1, *p2, touched)?;
+        }
+        EditOp::Explode { handles } => edit_annot::apply_explode(doc, handles, touched)?,
+        EditOp::ArrayRect {
+            handles,
+            cols,
+            rows,
+            col_spacing,
+            row_spacing,
+        } => {
+            let (dx, dy) = (*col_spacing, *row_spacing);
+            edit_annot::apply_array_rect(doc, handles, *cols, *rows, dx, dy, touched)?;
+        }
+        EditOp::ArrayPolar {
+            handles,
+            cx,
+            cy,
+            count,
+            total_angle_deg,
+            rotate_items,
+        } => {
+            let (angle, rotate) = (*total_angle_deg, *rotate_items);
+            edit_annot::apply_array_polar(doc, handles, *cx, *cy, *count, angle, rotate, touched)?;
+        }
+        EditOp::AddDimLinear {
+            layer,
+            p1,
+            p2,
+            line_pos,
+            angle_deg,
+            text_override,
+            text_height,
+        } => {
+            let (text, height) = (text_override.as_deref(), *text_height);
+            edit_annot::apply_add_dim_linear(
+                doc, layer, *p1, *p2, *line_pos, *angle_deg, text, height, touched,
+            )?;
+        }
+        EditOp::AddDimAligned {
+            layer,
+            p1,
+            p2,
+            line_pos,
+            text_override,
+            text_height,
+        } => {
+            let (text, height) = (text_override.as_deref(), *text_height);
+            edit_annot::apply_add_dim_aligned(
+                doc, layer, *p1, *p2, *line_pos, text, height, touched,
+            )?;
+        }
+        EditOp::AddDimRadius {
+            layer,
+            center,
+            chord_point,
+            text_override,
+            text_height,
+        } => {
+            let (text, height) = (text_override.as_deref(), *text_height);
+            edit_annot::apply_add_dim_radius(
+                doc,
+                layer,
+                *center,
+                *chord_point,
+                text,
+                height,
+                touched,
+            )?;
+        }
+        EditOp::AddDimDiameter {
+            layer,
+            p1,
+            p2,
+            text_override,
+            text_height,
+        } => {
+            let (text, height) = (text_override.as_deref(), *text_height);
+            edit_annot::apply_add_dim_diameter(doc, layer, *p1, *p2, text, height, touched)?;
+        }
+        EditOp::AddHatch {
+            layer,
+            boundary,
+            solid,
+            pattern,
+            scale,
+            angle_deg,
+            color,
+        } => {
+            let (pattern, color) = (pattern.as_deref(), color.as_deref());
+            edit_annot::apply_add_hatch(
+                doc, layer, boundary, *solid, pattern, *scale, *angle_deg, color, touched,
+            )?;
+        }
+        EditOp::SetProperties {
+            handles,
+            layer,
+            color,
+            lineweight,
+            linetype,
+        } => {
+            let (layer, color) = (layer.as_deref(), color.as_deref());
+            let (weight, linetype) = (lineweight.as_deref(), linetype.as_deref());
+            edit_annot::apply_set_properties(
+                doc, handles, layer, color, weight, linetype, touched,
+            )?;
+        }
+        EditOp::UpsertLayer {
+            name,
+            color,
+            lineweight,
+            linetype,
+            on,
+            frozen,
+        } => {
+            let (color, weight) = (color.as_deref(), lineweight.as_deref());
+            let linetype = linetype.as_deref();
+            edit_annot::apply_upsert_layer(doc, name, color, weight, linetype, *on, *frozen)?;
+        }
+        EditOp::DeleteLayer { name } => edit_annot::apply_delete_layer(doc, name)?,
     }
     Ok(())
 }
@@ -503,7 +856,8 @@ fn polyline(points: &[[f64; 2]], closed: bool) -> EntityType {
 }
 
 /// The entity a transform lands on: `handle` itself, or a fresh copy of it when `copy`. A
-/// dimension is refused, since nothing here redraws the `*D` block that shows it.
+/// dimension that [`redraw_dimension`] cannot draw again is refused, since its `*D` block would
+/// go on showing it where it was.
 fn transform_target(
     doc: &mut CadDocument,
     touched: &mut Touched,
@@ -513,7 +867,9 @@ fn transform_target(
     let source = doc
         .get_entity_arc(handle)
         .ok_or_else(|| anyhow!("no entity has handle {handle:X}"))?;
-    if matches!(*source, EntityType::Dimension(_)) {
+    if matches!(*source, EntityType::Dimension(_))
+        && !edit_annot::is_supported_dim_transform(&source)
+    {
         bail!(DIMENSION_REFUSAL);
     }
     if !copy {
@@ -535,6 +891,17 @@ fn transform_all(
     for handle in resolve_all(doc, handles)? {
         let target = transform_target(doc, touched, handle, copy)?;
         entity_mut(doc, target)?.apply_transform(transform);
+        redraw_dimension(doc, target, copy)?;
+    }
+    Ok(())
+}
+
+/// Draw the `*D` block of `target` again when it is a dimension, which a transform or a dragged
+/// grip has changed: the block it has, or for a `copy` one of its own, so that the original
+/// keeps its block to itself.
+fn redraw_dimension(doc: &mut CadDocument, target: Handle, copy: bool) -> Result<()> {
+    if matches!(doc.get_entity(target), Some(EntityType::Dimension(_))) {
+        edit_annot::rebuild_dimension_block(doc, target, copy)?;
     }
     Ok(())
 }
@@ -575,13 +942,48 @@ pub struct Grip {
 /// for the entity types that have none.
 pub fn grips_for_entity(doc: &CadDocument, handle_hex: &str) -> Result<Vec<Grip>> {
     let handle = resolve_all(doc, &[handle_hex])?[0];
-    Ok(doc.get_entity(handle).map(grips).unwrap_or_default())
+    Ok(doc.get_entity(handle).map(entity_grips).unwrap_or_default())
+}
+
+/// The grips of any entity: those of a dimension are what [`edit_annot::dimension_grips`] lists,
+/// and those of every other entity what [`grips`] does.
+fn entity_grips(entity: &EntityType) -> Vec<Grip> {
+    if matches!(entity, EntityType::Dimension(_)) {
+        return edit_annot::dimension_grips(entity);
+    }
+    grips(entity)
+}
+
+/// Properties of the Model Space entity `handle_hex` names, which is the INSERT of an ATTRIB:
+/// what [`EditOp::SetProperties`] sets, and the geometry a properties panel edits.
+pub fn entity_props(doc: &CadDocument, handle_hex: &str) -> Result<EntityProps> {
+    edit_annot::entity_props(doc, handle_hex)
+}
+
+/// The lineweight and the linetype of the layer `name` of `doc`, as [`EditOp::UpsertLayer`]
+/// takes them. `None` for a layer the document does not declare, as that of an XREF.
+pub fn layer_style(doc: &CadDocument, name: &str) -> Option<(String, String)> {
+    let layer = doc.layers.get(name)?;
+    let lineweight = edit_annot::lineweight_text(layer.line_weight);
+    Some((lineweight, layer.line_type.clone()))
+}
+
+/// The linetypes an edit of `doc` can name: the ones it has, then the presets it lacks.
+pub fn linetype_names(doc: Option<&CadDocument>) -> Vec<String> {
+    let own = doc.into_iter().flat_map(|doc| doc.line_types.iter());
+    let mut names: Vec<String> = own.map(|linetype| linetype.name.clone()).collect();
+    for preset in PRESET_LINETYPES {
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(preset)) {
+            names.push(preset.to_owned());
+        }
+    }
+    names
 }
 
 /// Grips in world coordinates, in the index order `move_grip` reads them by:
 /// a line has its start, end, and midpoint; a circle its center and the quadrants at +x, +y,
 /// -x, -y; an arc its center, start, and end; a polyline its vertices; a text or an INSERT its
-/// insertion point.
+/// insertion point. A dimension has its grips from [`entity_grips`].
 fn grips(entity: &EntityType) -> Vec<Grip> {
     let mut out = Vec::new();
     let mut grip = |kind: &'static str, p: Point| {
@@ -640,8 +1042,29 @@ fn grips(entity: &EntityType) -> Vec<Grip> {
     out
 }
 
+/// The boundary vertices of a hatch in world coordinates: it has no grips, and these bound it.
+fn hatch_vertices(entity: &EntityType) -> Vec<Point> {
+    let EntityType::Hatch(hatch) = entity else {
+        return Vec::new();
+    };
+    let m = ocs(hatch.normal, hatch.elevation);
+    let edges = hatch.paths.iter().flat_map(|path| &path.edges);
+    let vertices = edges.flat_map(|edge| match edge {
+        BoundaryEdge::Polyline(p) => p.vertices.iter().map(|v| Point::new(v.x, v.y)).collect(),
+        BoundaryEdge::Line(l) => vec![
+            Point::new(l.start.x, l.start.y),
+            Point::new(l.end.x, l.end.y),
+        ],
+        _ => Vec::new(),
+    });
+    vertices.map(|p| m.apply(p)).collect()
+}
+
 /// Drag grip `index` of `entity` to the world point `to`. False when it has no such grip.
 fn move_grip(entity: &mut EntityType, index: usize, to: Point) -> bool {
+    if matches!(entity, EntityType::Dimension(_)) {
+        return edit_annot::move_dimension_grip(entity, index, to);
+    }
     let all = grips(entity);
     let Some(from) = all.get(index) else {
         return false;
@@ -1023,7 +1446,7 @@ pub fn snap_point(
 
 #[cfg(test)]
 mod tests {
-    use acadrust::entities::{Dimension, DimensionLinear, UnknownEntity};
+    use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionOrdinate, UnknownEntity};
     use acadrust::types::Color;
     use serde_json::{Value, json};
 
@@ -1343,45 +1766,217 @@ mod tests {
     #[test]
     fn dimensions_and_unsupported_mirrors_are_refused() {
         let mut doc = CadDocument::new();
-        let dimension = DimensionLinear::new(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
-        let dimension = EntityType::Dimension(Box::new(Dimension::Linear(dimension)));
-        let dim = format!("{:X}", doc.add_entity(dimension).unwrap());
+        let (o, x, y) = (
+            Vector3::ZERO,
+            Vector3::new(5.0, 0.0, 0.0),
+            Vector3::new(0.0, 5.0, 0.0),
+        );
+        let others = [
+            Dimension::Angular3Pt(DimensionAngular3Pt::new(o, x, y)),
+            Dimension::Ordinate(DimensionOrdinate::x_ordinate(x, y)),
+        ];
+        let [angular, ordinate] = others.map(|other| {
+            let added = doc.add_entity(EntityType::Dimension(Box::new(other)));
+            format!("{:X}", added.unwrap())
+        });
         let odd = EntityType::Unknown(UnknownEntity::new("ODD"));
         let odd = format!("{:X}", doc.add_entity(odd).unwrap());
         let mut s = EditSession::from_document(doc);
-        for op in [
-            json!({"op": "move", "handles": [dim], "dx": 1, "dy": 1}),
-            json!({"op": "copy", "handles": [dim], "dx": 1, "dy": 1}),
-            json!({"op": "rotate", "handles": [dim], "cx": 0, "cy": 0, "angle_deg": 90}),
-            json!({"op": "scale", "handles": [dim], "cx": 0, "cy": 0, "factor": 2}),
-            json!({"op": "mirror", "handles": [dim], "x1": 0, "y1": 0, "x2": 1, "y2": 0}),
-            json!({"op": "move_grip", "handle": dim, "grip_index": 0, "x": 1, "y": 1}),
-        ] {
-            let err = apply(&mut s, json!([op])).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "dimension entities cannot be transformed in v0.16 because their *D display block would become stale",
-                "{op}"
-            );
+        // The six operations that move a dimension, the last of them dragging its grip 1.
+        let six = |dim: &str, [x, y]: [f64; 2]| {
+            [
+                json!({"op": "move_grip", "handle": dim, "grip_index": 1, "x": x, "y": y}),
+                json!({"op": "move", "handles": [dim], "dx": 1, "dy": 1}),
+                json!({"op": "rotate", "handles": [dim], "cx": 0, "cy": 0, "angle_deg": 90}),
+                json!({"op": "scale", "handles": [dim], "cx": 0, "cy": 0, "factor": 2}),
+                json!({"op": "mirror", "handles": [dim], "x1": 0, "y1": 0, "x2": 1, "y2": 0}),
+                json!({"op": "copy", "handles": [dim], "dx": 1, "dy": 1}),
+            ]
+        };
+        for dim in [&angular, &ordinate] {
+            for op in six(dim, [1.0, 1.0]) {
+                let err = apply(&mut s, json!([op])).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "only linear, aligned, radius, and diameter dimensions can be transformed: the *D display block of an angular, ordinate, or other dimension would become stale",
+                    "{op}"
+                );
+            }
         }
         for keep_source in [false, true] {
             let mirror = json!([{"op": "mirror", "handles": [odd], "x1": 0, "y1": 0, "x2": 1, "y2": 0, "keep_source": keep_source}]);
             let err = apply(&mut s, mirror).unwrap_err();
             assert_eq!(err.to_string(), format!("entity {odd} cannot be mirrored"));
         }
-        assert!(!s.can_undo() && s.doc().entity_count() == 2);
+        assert!(!s.can_undo() && s.doc().entity_count() == 3);
 
-        // What does not move a dimension still applies to it.
-        let kept = apply(
+        // The four kinds that are drawn again take all six, and stay measured as they then are.
+        let drawn = apply(
             &mut s,
             json!([
-                {"op": "set_layer", "handles": [dim], "layer": "DIMS"},
-                {"op": "erase", "handles": [dim]},
+                {"op": "add_dim_linear", "p1": [0, 0], "p2": [10, 0], "line_pos": [5, 5]},
+                {"op": "add_dim_aligned", "p1": [0, 20], "p2": [6, 28], "line_pos": [0, 30]},
+                {"op": "add_dim_radius", "center": [50, 0], "chord_point": [55, 0]},
+                {"op": "add_dim_diameter", "p1": [80, 0], "p2": [90, 0]},
             ]),
         )
         .unwrap();
-        assert_eq!(kept.removed_handles, [dim.as_str()]);
+        let state = |doc: &CadDocument, hex: &str| match doc.get_entity(handle(hex)) {
+            Some(EntityType::Dimension(d)) => {
+                let base = d.base();
+                (round(base.actual_measurement), base.block_name.clone())
+            }
+            other => panic!("a dimension, not {other:?}"),
+        };
+        // How many entities a `*D` block holds, each of them its own.
+        let parts = |doc: &CadDocument, block: &str| {
+            let record = doc.block_records.get(block).unwrap();
+            let members = record.entity_handles.iter();
+            let members = members.map(|h| doc.get_entity(*h).unwrap());
+            assert!(
+                members
+                    .clone()
+                    .all(|part| part.common().owner_handle == record.handle)
+            );
+            members.count()
+        };
+        let measured = drawn
+            .created_handles
+            .iter()
+            .map(|dim| state(s.doc(), dim).0);
+        assert_eq!(measured.collect::<Vec<_>>(), [10.0, 10.0, 5.0, 10.0]);
+        let dragged = [[20.0, 0.0], [0.0, 32.0], [57.0, 0.0], [94.0, 0.0]];
+        let mut copies = Vec::new();
+        for ((dim, to), measure) in (drawn.created_handles.iter())
+            .zip(dragged)
+            .zip([20.0, 12.0, 7.0, 14.0])
+        {
+            let block = state(s.doc(), dim).1;
+            assert!(block.starts_with("*D") && parts(s.doc(), &block) > 0);
+            let [grip, by, turn, scale, mirror, copy] = six(dim, to);
+            let in_place = [
+                (grip, measure),
+                (by, measure),
+                (turn, measure),
+                (scale, 2.0 * measure),
+                (mirror, 2.0 * measure),
+            ];
+            for (op, expected) in in_place {
+                let done = apply(&mut s, json!([op])).unwrap();
+                assert_eq!(done.modified_handles, [dim.as_str()], "{op}");
+                assert!(
+                    done.created_handles.is_empty() && done.bbox.is_some(),
+                    "{op}"
+                );
+                // It is drawn again in the block it had.
+                assert_eq!(state(s.doc(), dim), (expected, block.clone()), "{op}");
+                assert!(parts(s.doc(), &block) > 0, "{op}");
+            }
+            let kept = json!({"op": "mirror", "handles": [dim], "x1": 0, "y1": 0, "x2": 0, "y2": 1, "keep_source": true});
+            for op in [copy, kept] {
+                let done = apply(&mut s, json!([op])).unwrap();
+                let [made] = &done.created_handles[..] else {
+                    panic!("one copy, not {done:?}");
+                };
+                assert!(done.modified_handles.is_empty(), "{op}");
+                // A copy is drawn in a block of its own, and the original keeps its block.
+                let (measured, own) = state(s.doc(), made);
+                assert_eq!(measured, 2.0 * measure, "{op}");
+                assert_ne!(own, block, "{op}");
+                assert!(
+                    parts(s.doc(), &own) > 0 && parts(s.doc(), &block) > 0,
+                    "{op}"
+                );
+                assert_eq!(state(s.doc(), dim), (2.0 * measure, block.clone()), "{op}");
+                copies.push((made.clone(), own));
+            }
+        }
+        let blocks: HashSet<&String> = copies.iter().map(|(_, block)| block).collect();
+        assert_eq!((copies.len(), blocks.len()), (8, 8));
+
+        // What does not move a dimension still applies to every kind, and an erased dimension
+        // takes its block with it while its copies keep theirs.
+        let linear = &drawn.created_handles[0];
+        let block = state(s.doc(), linear).1;
+        let kept = apply(
+            &mut s,
+            json!([
+                {"op": "set_layer", "handles": [angular, linear], "layer": "DIMS"},
+                {"op": "erase", "handles": [angular, linear]},
+            ]),
+        )
+        .unwrap();
+        assert_eq!(kept.removed_handles, [angular.as_str(), linear.as_str()]);
         assert!(kept.modified_handles.is_empty());
+        assert!(!s.doc().block_records.contains(&block));
+        for (copy, own) in &copies {
+            assert_eq!(state(s.doc(), copy).1, *own);
+            assert!(parts(s.doc(), own) > 0);
+        }
+        s.undo().unwrap();
+        assert!(parts(s.doc(), &block) > 0);
+    }
+
+    #[test]
+    fn a_trim_without_edges_cuts_at_what_is_shown_and_a_hatch_has_bounds() {
+        let mut s = blank();
+        let drawn = apply(
+            &mut s,
+            json!([
+                {"op": "add_line", "x1": 0, "y1": 0, "x2": 100, "y2": 0},
+                {"op": "add_line", "layer": "A", "x1": 30, "y1": -10, "x2": 30, "y2": 10},
+                {"op": "add_line", "layer": "B", "x1": 60, "y1": -10, "x2": 60, "y2": 10},
+                {"op": "add_hatch", "boundary": [[200, 0], [210, 0], [210, 20]]},
+            ]),
+        )
+        .unwrap();
+        // A hatch has no grips, and is bounded by the vertices of its boundary.
+        assert_eq!(drawn.bbox, Some(Aabb::new(0.0, -10.0, 210.0, 20.0)));
+        let target = drawn.created_handles[0].clone();
+        let trim = |s: &mut EditSession, shown: Option<&[&str]>| {
+            let ops = json!([{"op": "trim", "target": target, "pick_point": [10, 0]}]);
+            let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
+            let shown = shown.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let done = s.apply_batch_with_visibility(&ops, shown.as_ref()).unwrap();
+            assert_eq!(done.removed_handles, [target.as_str()]);
+            let [left] = &done.created_handles[..] else {
+                panic!("one piece, not {done:?}");
+            };
+            let ends = points(s.doc(), left)[..2].to_vec();
+            s.undo().unwrap();
+            ends
+        };
+        // Every layer of the file is shown, so the nearest edge cuts.
+        assert_eq!(trim(&mut s, None), [(30.0, 0.0), (100.0, 0.0)]);
+        // A page that hides the layer A cuts at the edge on B, whatever the file shows.
+        let shown = ["0", "B"];
+        assert_eq!(trim(&mut s, Some(&shown[..])), [(60.0, 0.0), (100.0, 0.0)]);
+        let off = json!([{"op": "upsert_layer", "name": "A", "on": false}]);
+        apply(&mut s, off).unwrap();
+        assert_eq!(trim(&mut s, None), [(60.0, 0.0), (100.0, 0.0)]);
+        let all = ["0", "A", "B"];
+        assert_eq!(trim(&mut s, Some(&all[..])), [(30.0, 0.0), (100.0, 0.0)]);
+
+        // The names an edit can give a linetype, and what a layer has of them.
+        let dashed = json!([{"op": "upsert_layer", "name": "A", "linetype": "dashed", "lineweight": "0.50"}]);
+        apply(&mut s, dashed).unwrap();
+        let style = ("0.50".to_owned(), "DASHED".to_owned());
+        assert_eq!(layer_style(s.doc(), "a"), Some(style));
+        assert_eq!(layer_style(s.doc(), "X|WALL"), None);
+        let names = linetype_names(Some(s.doc()));
+        let preset = |name: &str| {
+            names
+                .iter()
+                .filter(|n| n.eq_ignore_ascii_case(name))
+                .count()
+        };
+        assert_eq!(PRESET_LINETYPES.map(preset), [1; 5], "{names:?}");
+        assert_eq!(linetype_names(None), PRESET_LINETYPES);
+        let props = entity_props(s.doc(), &target).unwrap();
+        assert_eq!(
+            (props.layer.as_str(), props.color.as_str()),
+            ("0", "by_layer")
+        );
     }
 
     #[test]
