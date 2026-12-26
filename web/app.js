@@ -31,7 +31,7 @@ const MIN_POINTS = { point: 1, line: 2, polygon: 3 };
 const DEFECT_TOOLS = ["line", "polygon", "point"];
 const CAD_FILE = /\.(dwg|dxf)$/i;
 /** What a drawing draws with and is sent beside it: plot style tables, SHX fonts, and the images it places. */
-const SIDECAR_FILE = /\.(ctb|shx|png|jpe?g)$/i;
+const SIDECAR_FILE = /\.(ctb|stb|shx|png|jpe?g)$/i;
 /** The paper of a plot style preview, in either theme: see CADV_FLAG_PLOT_STYLE in src/render.rs. */
 const PAPER = "#fbfbf8";
 const MODEL_FILE = /\.(stl|step|stp|iges|igs)$/i;
@@ -562,7 +562,7 @@ function renderPlotStyles() {
 /** The Plot button: back to the colours of the drawing, or on with the table its layouts name when the workspace has it, else its first table, else monochrome. */
 function togglePlotPreview() {
   const tables = workspace.plot_styles ?? [];
-  const own = cur()?.info.default_ctb?.split(/[\\/]/).at(-1).toLowerCase();
+  const own = (cur()?.info.default_plot_style ?? cur()?.info.default_ctb)?.split(/[\\/]/).at(-1).toLowerCase();
   setPlotStyle(plotStyle ? "" : tables.find((name) => name.toLowerCase() === own) ?? tables[0] ?? "monochrome");
 }
 
@@ -2548,16 +2548,19 @@ function pickDetails(hit) {
   if (hit.area > 0) entries.push([t("propArea"), areaLabel(hit.area)]);
   if (hit.text !== undefined) entries.push([t("propText"), hit.text]);
   if (hit.diff_status) entries.push([t("propDiff"), diffLabel(hit.diff_status)]);
+  const dynamic = Array.isArray(hit.dynamic_props) ? hit.dynamic_props.map(({ name, value }) => [name, value]) : [];
   const copyBtn = el("button", {
     type: "button",
     className: "text-btn",
     textContent: t("copyProps"),
     onclick: () => {
-      const text = entries.map(([k, v]) => `${k}: ${v}`).join("\n");
+      const text = [...entries, ...dynamic].map(([k, v]) => `${k}: ${v}`).join("\n");
       navigator.clipboard?.writeText(text).then(() => toast(t("copiedProps")), () => {});
     },
   });
-  return [el("h2", {}, el("span", { textContent: t("entityHeading") }), copyBtn), rows(entries)];
+  const details = [el("h2", {}, el("span", { textContent: t("entityHeading") }), copyBtn), rows(entries)];
+  if (dynamic.length > 0) details.push(el("h2", { textContent: t("dynamicPropsHeading") }), rows(dynamic));
+  return details;
 }
 
 function defectEditor(tab, defect) {
@@ -3532,7 +3535,7 @@ async function openAny(items) {
 let pickKind = "file";
 function pickFiles(kind) {
   pickKind = kind;
-  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs,.ctb,.shx,.png,.jpg,.jpeg";
+  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs,.ctb,.stb,.shx,.png,.jpg,.jpeg";
   $(kind === "folder" ? "pick-folder" : "pick-file").click();
 }
 

@@ -369,3 +369,33 @@ test("drawCadv draws the passes of a wipeout in order, each mask in the ground c
     "fill s0", "stroke s0", "text s0", "fill ground", "stroke s1", "text s1",
   ]);
 });
+
+test("drawCadv sorts unsorted fills and texts into their passes once, each in the order it arrived", () => {
+  // Three passes of two styles each; styles 1 and 5 are added, and 3 is removed.
+  const cadv = diffViewport([0, 1, 0, 2, 0, 1], 0, { passes: [2, 4] });
+  assert.deepEqual(cadv.passes, [[0, 2], [2, 4], [4, 6]]);
+  const pick = (items, order) => order.map((i) => items[i]);
+  cadv.fills = pick(cadv.fills, [5, 3, 0, 2, 1, 4]);
+  cadv.texts = pick(cadv.texts, [4, 1, 3, 0, 2, 5]);
+  // A fill or a text of no style is in no pass.
+  cadv.fills.push({ styleId: 6, loops: [] });
+  cadv.texts.unshift({ ...cadv.texts[0], styleId: 9 });
+
+  assert.deepEqual(drawnBy(cadv).order, [
+    "fill s0", "fill s1", "stroke s0", "stroke s1", "text s1", "text s0",
+    "fill s3", "fill s2", "stroke s2", "stroke s3", "text s3", "text s2",
+    "fill s5", "fill s4", "stroke s4", "stroke s5", "text s4", "text s5",
+  ]);
+  const removed = drawnBy(cadv, new Set(["removed"]));
+  assert.deepEqual(removed.order, [
+    "fill s0", "stroke s0", "text s0",
+    "fill s3", "fill s2", "stroke s2", "stroke s3", "text s3", "text s2",
+    "fill s4", "stroke s4", "text s4",
+  ]);
+  assert.deepEqual(removed.strokes, [run(0), run(2), run(3), run(4)]);
+  assert.deepEqual(drawnBy(cadv, new Set(["added"])).order, [
+    "fill s0", "fill s1", "stroke s0", "stroke s1", "text s1", "text s0",
+    "fill s2", "stroke s2", "text s2",
+    "fill s5", "fill s4", "stroke s4", "stroke s5", "text s4", "text s5",
+  ]);
+});

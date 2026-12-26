@@ -130,8 +130,21 @@ export function drawCadv(ctx, cadv, {
   const hidden = cadv.styles.map(({ diffState }) =>
     Boolean(diffFilter && DIFF_STATUSES[diffState] && !diffFilter.has(DIFF_STATUSES[diffState])));
 
-  for (const [lo, hi] of passes) {
-    for (const { styleId, loops } of cadv.fills) {
+  // What each pass fills and writes, sorted out in one scan of each: DRAWORDER makes hundreds of passes.
+  let byPass = (items) => [items];
+  if (passes.length > 1) {
+    const passOf = new Int32Array(cadv.styles.length).fill(-1);
+    passes.forEach(([lo, hi], p) => passOf.fill(p, lo, hi));
+    byPass = (items) => {
+      const buckets = passes.map(() => []);
+      for (const item of items) buckets[passOf[item.styleId]]?.push(item);
+      return buckets;
+    };
+  }
+  const [fills, texts] = [byPass(cadv.fills), byPass(cadv.texts)];
+
+  for (const [p, [lo, hi]] of passes.entries()) {
+    for (const { styleId, loops } of fills[p]) {
       if (styleId < lo || styleId >= hi || hidden[styleId]) continue;
       const path = createPath();
       for (const loop of loops) {
@@ -178,7 +191,7 @@ export function drawCadv(ctx, cadv, {
       ctx.stroke();
     }
 
-    for (const text of cadv.texts) {
+    for (const text of texts[p]) {
       if (text.styleId < lo || text.styleId >= hi || hidden[text.styleId]) continue;
       const size = text.height * k;
       const lines = text.text.split("\n");
