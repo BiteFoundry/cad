@@ -71,6 +71,24 @@ async function run(provider, replies, { tool = () => ({ json: { ok: true } }), .
 
 const openaiCalls = (...calls) => ({
   body: {
+    status: "completed",
+    output: calls.map(([id, name, args], i) => ({
+      id: `fc_${i}`,
+      type: "function_call",
+      call_id: id,
+      name,
+      arguments: typeof args === "string" ? args : JSON.stringify(args),
+    })),
+  },
+});
+const openaiText = (text) => ({
+  body: {
+    status: "completed",
+    output: [{ id: "msg_0", type: "message", role: "assistant", content: [{ type: "output_text", text }] }],
+  },
+});
+const chatCalls = (...calls) => ({
+  body: {
     choices: [
       {
         finish_reason: "tool_calls",
@@ -87,6 +105,7 @@ const openaiCalls = (...calls) => ({
     ],
   },
 });
+const chatText = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
 /** The `op` tags of cad_edit: the 34 EditOp variants of src/edit.rs in snake_case, the 15 of v0.16 and the 19 of v0.17. */
 const EDIT_OPS = [
   "add_line", "add_polyline", "add_rect", "add_circle", "add_arc", "add_text",
@@ -104,7 +123,6 @@ const EDIT_FIELDS_V17 = {
   point: ["side_point", "pick_point", "pick1", "pick2", "p1", "p2", "line_pos", "center", "chord_point"],
   handles: ["cutting_edges", "boundary_edges"],
 };
-const openaiText = (content) => ({ body: { choices: [{ finish_reason: "stop", message: { role: "assistant", content } }] } });
 const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
 const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
 
@@ -336,54 +354,59 @@ test("the providers and the thirteen tool schemas are the frozen contract", () =
   }
 });
 
-test("OpenAI: a tool call, its capture in a follow-up user message, then the answer", async () => {
+test("OpenAI Responses API: encrypted reasoning, tool call, inline image capture, then the answer", async () => {
   const focus = { camera_3d: { azimuth: 120, elevation: 25 }, capture: true };
+  const reasoning = { id: "rs_1", type: "reasoning", summary: [], encrypted_content: "enc-tok" };
+  const unencrypted = { id: "rs_drop", type: "reasoning", summary: [] };
+  const fc = { id: "fc_1", type: "function_call", call_id: "call_1", name: "cad_focus", arguments: JSON.stringify(focus) };
   const { result, calls, events, toolCalls } = await run(
     "openai",
-    [openaiCalls(["call_1", "cad_focus", focus]), openaiText("A bracket with two holes.")],
-    { tool: () => ({ json: { focused: true }, pngBase64: PNG }), messages: [...ASK, { role: "assistant", text: "One STEP file." }, { role: "user", text: "Show it." }] },
+    [{ body: { status: "completed", output: [unencrypted, reasoning, fc] } }, openaiText("A bracket with two holes.")],
+    {
+      model: "gpt-6.3-astra",
+      tool: () => ({ json: { focused: true }, pngBase64: PNG }),
+      messages: [...ASK, { role: "assistant", text: "One STEP file." }, { role: "user", text: "Show it." }],
+    },
   );
 
   assert.deepEqual(result, { text: "A bracket with two holes.", turns: 2 });
   assert.deepEqual(toolCalls, [{ name: "cad_focus", args: focus }]);
   assert.equal(calls.length, 2);
   for (const call of calls) {
-    assert.equal(call.url, "https://api.openai.com/v1/chat/completions");
+    assert.equal(call.url, "https://api.openai.com/v1/responses");
     assert.equal(call.method, "POST");
     assert.deepEqual(call.headers, { "Content-Type": "application/json", Authorization: "Bearer sk-test" });
-    assert.equal(call.body.model, "gpt-5.2");
+    assert.equal(call.body.model, "gpt-6.3-astra");
+    assert.equal(call.body.store, false);
+    assert.deepEqual(call.body.include, ["reasoning.encrypted_content"]);
+    assert.match(call.body.instructions, /cad_viewer_state/);
+    assert.match(call.body.instructions, /camera_3d/);
+    assert.match(call.body.instructions, /capture: true/);
+    assert.match(call.body.instructions, /360/);
+    assert.match(call.body.instructions, /cad_create_2d .* cad_create_3d .* append: true/);
+    assert.match(call.body.instructions, /file name returned by the tool/);
     assert.deepEqual(
       call.body.tools,
-      BYOK_TOOLS.map((tool) => ({ type: "function", function: tool })),
+      BYOK_TOOLS.map((tool) => ({ type: "function", ...tool, strict: false })),
     );
   }
 
-  const [first, second] = calls.map((call) => call.body.messages);
-  assert.equal(first[0].role, "system");
-  assert.match(first[0].content, /cad_viewer_state/);
-  assert.match(first[0].content, /camera_3d/);
-  assert.match(first[0].content, /capture: true/);
-  assert.match(first[0].content, /360/);
-  assert.match(first[0].content, /cad_create_2d .* cad_create_3d .* append: true/);
-  assert.match(first[0].content, /file name returned by the tool/);
-  assert.deepEqual(first.slice(1), [
+  const [first, second] = calls.map((call) => call.body.input);
+  assert.deepEqual(first, [
     { role: "user", content: "What is open?" },
     { role: "assistant", content: "One STEP file." },
     { role: "user", content: "Show it." },
   ]);
   assert.deepEqual(second.slice(0, first.length), first);
   assert.deepEqual(second.slice(first.length), [
+    reasoning,
+    fc,
     {
-      role: "assistant",
-      content: null,
-      tool_calls: [{ id: "call_1", type: "function", function: { name: "cad_focus", arguments: JSON.stringify(focus) } }],
-    },
-    { role: "tool", tool_call_id: "call_1", content: '{"focused":true}' },
-    {
-      role: "user",
-      content: [
-        { type: "text", text: "Captured viewport image from cad_focus" },
-        { type: "image_url", image_url: { url: "data:image/png;base64," + PNG } },
+      type: "function_call_output",
+      call_id: "call_1",
+      output: [
+        { type: "input_text", text: '{"focused":true}' },
+        { type: "input_image", image_url: "data:image/png;base64," + PNG },
       ],
     },
   ]);
@@ -395,7 +418,7 @@ test("OpenAI: a tool call, its capture in a follow-up user message, then the ans
   assert.deepEqual(events[2], { type: "text", text: "A bracket with two holes." });
 });
 
-test("OpenAI: every tool message follows the assistant turn before any capture", async () => {
+test("OpenAI Responses API: parallel tool calls replay output items before each function_call_output", async () => {
   const { calls, toolCalls } = await run(
     "openai",
     [openaiCalls(["a", "cad_focus", { capture: true }], ["b", "cad_info", {}], ["c", "cad_viewer_state", ""]), openaiText("ok")],
@@ -403,17 +426,52 @@ test("OpenAI: every tool message follows the assistant turn before any capture",
   );
   assert.deepEqual(toolCalls.map((call) => call.args), [{ capture: true }, {}, {}]);
   assert.deepEqual(
-    calls[1].body.messages.slice(2).map((message) => message.tool_call_id ?? message.role),
-    ["assistant", "a", "b", "c", "user"],
+    calls[1].body.input.slice(1).map((item) => `${item.type}:${item.call_id}`),
+    ["function_call:a", "function_call:b", "function_call:c", "function_call_output:a", "function_call_output:b", "function_call_output:c"],
   );
 });
 
-test("OpenAI: arguments that are not JSON answer the model with an error", async () => {
+test("OpenAI Responses API: arguments that are not JSON answer the model with an error", async () => {
   const { calls, events, toolCalls } = await run("openai", [openaiCalls(["a", "cad_grep", '{"query": "PI']), openaiText("ok")]);
   assert.deepEqual(toolCalls, []);
   assert.deepEqual(events[0], { type: "tool_start", name: "cad_grep", args: {} });
   assert.match(events[1].summary, /^error: invalid tool arguments/);
-  assert.match(JSON.parse(calls[1].body.messages.at(-1).content).error, /^invalid tool arguments/);
+  assert.match(JSON.parse(calls[1].body.input.at(-1).output).error, /^invalid tool arguments/);
+});
+
+test("OpenRouter Chat Completions: every tool message follows the assistant turn before any capture, and cut replies stop cleanly", async () => {
+  const { calls, toolCalls } = await run(
+    "openrouter",
+    [chatCalls(["a", "cad_focus", { capture: true }], ["b", "cad_info", {}]), chatText("ok")],
+    { tool: (name) => (name === "cad_focus" ? { json: { n: 1 }, pngBase64: PNG } : { json: { name } }) },
+  );
+  assert.equal(calls[0].url, "https://openrouter.ai/api/v1/chat/completions");
+  assert.deepEqual(toolCalls.map((call) => call.args), [{ capture: true }, {}]);
+  assert.deepEqual(
+    calls[1].body.messages.slice(2).map((message) => message.tool_call_id ?? message.role),
+    ["assistant", "a", "b", "user"],
+  );
+
+  const cut = {
+    body: {
+      choices: [
+        {
+          finish_reason: "length",
+          message: {
+            role: "assistant",
+            content: "Partial review.",
+            tool_calls: [{ id: "a", type: "function", function: { name: "cad_diff", arguments: '{"sec' } }],
+          },
+        },
+      ],
+    },
+  };
+  const cutRun = await run("openrouter", [cut]);
+  assert.deepEqual(cutRun.toolCalls, []);
+  assert.deepEqual(cutRun.events, [
+    { type: "text", text: "Partial review." },
+    { type: "error", message: "Model stopped at the output token limit before finishing (finish_reason: length)" },
+  ]);
 });
 
 test("Anthropic: browser headers, no sampling or forced tool, thinking kept, capture in the tool result", async () => {
@@ -649,7 +707,7 @@ test("a tool result over 24,000 characters goes to the model as a truncated prev
     [openaiCalls(["a", "cad_info", {}], ["b", "cad_takeoff", {}]), openaiText("ok")],
     { tool: (name) => ({ json: name === "cad_info" ? big : edge }) },
   );
-  const [cut, whole] = calls[1].body.messages.filter((message) => message.role === "tool").map((message) => message.content);
+  const [cut, whole] = calls[1].body.input.filter((item) => item.type === "function_call_output").map((item) => item.output);
   assert.equal(cut, JSON.stringify({ truncated: true, preview: raw.slice(0, 23_800) }));
   assert.ok(cut.length <= 24_000, String(cut.length));
   assert.equal(whole, JSON.stringify(edge));
@@ -662,7 +720,7 @@ test("a preview that grows when escaped is shortened until the result fits 24,00
   const raw = JSON.stringify({ layers });
   assert.ok(JSON.stringify({ truncated: true, preview: raw.slice(0, 23_800) }).length > 27_000);
   const { calls } = await run("openai", [openaiCalls(["a", "cad_info", {}]), openaiText("ok")], { tool: () => ({ json: { layers } }) });
-  const text = calls[1].body.messages.at(-1).content;
+  const text = calls[1].body.input.at(-1).output;
   const { truncated, preview } = JSON.parse(text);
   assert.ok(text.length <= 24_000 && text.length > 20_000, String(text.length));
   assert.equal(truncated, true);
@@ -787,18 +845,14 @@ test("the default maxTurns lets a long review make 24 requests", async () => {
   assert.deepEqual(events.at(-1), { type: "error", message: "stopped after 24 turns without a final answer" });
 });
 
-test("OpenAI: an answer cut at the token limit keeps its text, says so, and runs none of its cut tool calls", async () => {
+test("OpenAI Responses API: incomplete and refusal replies keep text, report the error, and run no tool calls", async () => {
   const cut = {
     body: {
-      choices: [
-        {
-          finish_reason: "length",
-          message: {
-            role: "assistant",
-            content: "Review so far: 12 layers changed.",
-            tool_calls: [{ id: "a", type: "function", function: { name: "cad_diff", arguments: '{"section": "text_ch' } }],
-          },
-        },
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output: [
+        { id: "msg_0", type: "message", role: "assistant", content: [{ type: "output_text", text: "Review so far: 12 layers changed." }] },
+        { id: "fc_0", type: "function_call", call_id: "a", name: "cad_diff", arguments: '{"section": "text_ch' },
       ],
     },
   };
@@ -808,10 +862,34 @@ test("OpenAI: an answer cut at the token limit keeps its text, says so, and runs
   assert.deepEqual(toolCalls, []);
   assert.deepEqual(events, [
     { type: "text", text: "Review so far: 12 layers changed." },
-    { type: "error", message: "Model stopped at the output token limit before finishing (finish_reason: length)" },
+    { type: "error", message: "Model stopped before finishing (incomplete: max_output_tokens)" },
   ]);
-  // No request carries max_tokens: gpt-5.2 rejects it.
   assert.equal("max_tokens" in calls[0].body, false);
+
+  const refused = await run("openai", [
+    {
+      body: {
+        status: "completed",
+        output: [{ id: "msg_0", type: "message", role: "assistant", content: [{ type: "refusal", refusal: "Cannot assist." }] }],
+      },
+    },
+  ]);
+  assert.deepEqual(refused.events, [{ type: "error", message: "Cannot assist." }]);
+});
+
+test("Anthropic adapts max_tokens for legacy Claude 3/3.5 models and Gemini stops cleanly on MAX_TOKENS", async () => {
+  const h3 = await run("anthropic", [claude("end_turn", { type: "text", text: "ok" })], { model: "claude-3-haiku-20240307" });
+  assert.equal(h3.calls[0].body.max_tokens, 4096);
+  const h35 = await run("anthropic", [claude("end_turn", { type: "text", text: "ok" })], { model: "claude-3-5-haiku-20241022" });
+  assert.equal(h35.calls[0].body.max_tokens, 8192);
+  const gCut = await run("gemini", [
+    { body: { candidates: [{ finishReason: "MAX_TOKENS", content: { role: "model", parts: [{ text: "Halfway." }, { functionCall: { name: "cad_lint", args: {} } }] } }] } },
+  ]);
+  assert.deepEqual(gCut.toolCalls, []);
+  assert.deepEqual(gCut.events, [
+    { type: "text", text: "Halfway." },
+    { type: "error", message: "Gemini stopped at the output token limit (MAX_TOKENS)" },
+  ]);
 });
 
 /** The /api/info of a Diff tab as src/workspace.rs writes it: 602 text changes, 12 layers of which 9 changed, and quantity deltas. */

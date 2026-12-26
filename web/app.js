@@ -5058,8 +5058,10 @@ async function sendByok(promptOverride, displayText) {
       },
     });
     if (answer.text) byokMessages.push({ role: "assistant", text: answer.text });
+    else if (errored) byokMessages.pop();
     if (answer.text && answer.text !== said) byokSay("assistant", answer.text);
   } catch (e) {
+    byokMessages.pop();
     if (!errored && e.name !== "AbortError") byokSay("error", e.message);
   } finally {
     // A turn stopped in the middle of a tool hears no tool_end for it.

@@ -408,55 +408,127 @@ function asStruct(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : { result: value };
 }
 
+function anthropicMaxTokens(model) {
+  if (/^claude-3-(?:opus|sonnet|haiku)\b/i.test(model)) return 4096;
+  if (/^claude-3-5-/i.test(model)) return 8192;
+  return 16000;
+}
+
+const CHAT_COMPLETIONS = {
+  start: (messages) => [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...messages.map(({ role, text }) => ({ role, content: text })),
+  ],
+  body: (model, convo) => ({
+    model,
+    messages: convo,
+    tools: BYOK_TOOLS.map(({ name, description, parameters }) => ({
+      type: "function",
+      function: { name, description, parameters },
+    })),
+  }),
+  // An answer cut at the token limit ends the turn with its text: its tool calls are cut JSON.
+  read(data) {
+    const choice = data?.choices?.[0];
+    const message = choice?.message ?? {};
+    const cut = choice?.finish_reason === "length";
+    return {
+      text: message.content ?? message.refusal ?? "",
+      calls: (cut ? [] : message.tool_calls ?? []).map((call) => ({
+        id: call.id,
+        name: call.function.name,
+        args: call.function.arguments,
+      })),
+      error: cut ? "Model stopped at the output token limit before finishing (finish_reason: length)" : undefined,
+    };
+  },
+  // The tool role takes no image, and every tool message has to follow the assistant turn directly,
+  // so the captures come after them as user messages.
+  append(convo, data, results) {
+    convo.push(data.choices[0].message);
+    for (const { id, text } of results) convo.push({ role: "tool", tool_call_id: id, content: text });
+    for (const { name, pngBase64 } of results) {
+      if (!pngBase64) continue;
+      convo.push({
+        role: "user",
+        content: [
+          { type: "text", text: "Captured viewport image from " + name },
+          { type: "image_url", image_url: { url: "data:image/png;base64," + pngBase64 } },
+        ],
+      });
+    }
+  },
+};
+
 // One entry per provider: `start` turns the chat into the provider's conversation, `request` is the
 // call for it, `read` takes `{ text, calls, error }` out of an answer, and `append` adds that answer
-// and the results of its tool calls to the conversation.
+// and the results of its tool calls to the conversation. OpenAI uses the Responses API so reasoning
+// models (o3/o4-mini, GPT-5.x, GPT-6.x / Astra, Codex) run function tools without reasoning_effort conflicts.
 const ADAPTERS = {
   openai: {
-    start: (messages) => [
-      { role: "system", content: SYSTEM_PROMPT },
-      ...messages.map(({ role, text }) => ({ role, content: text })),
-    ],
+    start: (messages) => messages.map(({ role, text }) => ({ role, content: text })),
     request: (model, apiKey, convo) => ({
-      url: "https://api.openai.com/v1/chat/completions",
+      url: "https://api.openai.com/v1/responses",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
       body: {
         model,
-        messages: convo,
+        store: false,
+        include: ["reasoning.encrypted_content"],
+        instructions: SYSTEM_PROMPT,
+        input: convo,
         tools: BYOK_TOOLS.map(({ name, description, parameters }) => ({
           type: "function",
-          function: { name, description, parameters },
+          name,
+          description,
+          parameters,
+          strict: false,
         })),
       },
     }),
-    // An answer cut at the token limit ends the turn with its text: its tool calls are cut JSON.
     read(data) {
-      const choice = data?.choices?.[0];
-      const message = choice?.message ?? {};
-      const cut = choice?.finish_reason === "length";
+      const output = Array.isArray(data?.output) ? data.output : [];
+      const texts = [];
+      let refusal = "";
+      for (const item of output) {
+        if (item?.type !== "message" || !Array.isArray(item.content)) continue;
+        for (const part of item.content) {
+          if (part?.type === "output_text" && typeof part.text === "string") texts.push(part.text);
+          else if (part?.type === "refusal" && typeof part.refusal === "string" && !refusal) refusal = part.refusal;
+        }
+      }
+      const failed = data?.status === "failed";
+      const cut = data?.status === "incomplete";
+      const reason = data?.incomplete_details?.reason || "unknown";
+      const error = failed
+        ? data?.error?.message || "Model request failed"
+        : cut
+          ? `Model stopped before finishing (incomplete: ${reason})`
+          : refusal || undefined;
       return {
-        text: message.content ?? message.refusal ?? "",
-        calls: (cut ? [] : message.tool_calls ?? []).map((call) => ({
-          id: call.id,
-          name: call.function.name,
-          args: call.function.arguments,
-        })),
-        error: cut ? "Model stopped at the output token limit before finishing (finish_reason: length)" : undefined,
+        text: texts.length ? texts.join("") : typeof data?.output_text === "string" ? data.output_text : "",
+        calls: (failed || cut || refusal ? [] : output)
+          .filter((item) => item?.type === "function_call")
+          .map((call) => ({ id: call.call_id, name: call.name, args: call.arguments })),
+        error,
       };
     },
-    // The tool role takes no image, and every tool message has to follow the assistant turn directly,
-    // so the captures come after them as user messages.
     append(convo, data, results) {
-      convo.push(data.choices[0].message);
-      for (const { id, text } of results) convo.push({ role: "tool", tool_call_id: id, content: text });
-      for (const { name, pngBase64 } of results) {
-        if (!pngBase64) continue;
+      // Keep every output item in sequence so encrypted reasoning pairs with its function_call items;
+      // drop only reasoning items without encrypted_content, which cannot be resolved when store is false.
+      for (const item of data?.output ?? []) {
+        if (item?.type === "reasoning" && !item.encrypted_content) continue;
+        convo.push(item);
+      }
+      for (const { id, text, pngBase64 } of results) {
         convo.push({
-          role: "user",
-          content: [
-            { type: "text", text: "Captured viewport image from " + name },
-            { type: "image_url", image_url: { url: "data:image/png;base64," + pngBase64 } },
-          ],
+          type: "function_call_output",
+          call_id: id,
+          output: pngBase64
+            ? [
+                { type: "input_text", text },
+                { type: "input_image", image_url: "data:image/png;base64," + pngBase64 },
+              ]
+            : text,
         });
       }
     },
@@ -475,7 +547,7 @@ const ADAPTERS = {
       },
       body: {
         model,
-        max_tokens: 16000,
+        max_tokens: anthropicMaxTokens(model),
         system: SYSTEM_PROMPT,
         tools: BYOK_TOOLS.map(({ name, description, parameters }) => ({
           name,
@@ -541,13 +613,19 @@ const ADAPTERS = {
     read(data) {
       const candidate = data?.candidates?.[0];
       const parts = candidate?.content?.parts ?? [];
-      const reason = candidate?.finishReason ?? data?.promptFeedback?.blockReason ?? "empty response";
+      const finish = candidate?.finishReason;
+      const cut = finish === "MAX_TOKENS";
+      const reason = finish ?? data?.promptFeedback?.blockReason ?? "empty response";
       return {
         text: parts.filter((part) => typeof part.text === "string" && !part.thought).map((part) => part.text).join(""),
-        calls: parts
+        calls: (cut ? [] : parts)
           .filter((part) => part.functionCall)
           .map(({ functionCall }) => ({ id: functionCall.id, name: functionCall.name, args: functionCall.args })),
-        error: parts.length ? undefined : `Gemini returned no answer (${reason})`,
+        error: cut
+          ? "Gemini stopped at the output token limit (MAX_TOKENS)"
+          : parts.length
+            ? undefined
+            : `Gemini returned no answer (${reason})`,
       };
     },
     // The model parts go back as they came (thought signatures ride on them); the captures follow
@@ -569,20 +647,20 @@ const ADAPTERS = {
   },
 
   openrouter: {
-    start: (messages) => ADAPTERS.openai.start(messages),
+    start: (messages) => CHAT_COMPLETIONS.start(messages),
     request: (model, apiKey, convo) => ({
       url: "https://openrouter.ai/api/v1/chat/completions",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
-      body: ADAPTERS.openai.request(model, apiKey, convo).body,
+      body: CHAT_COMPLETIONS.body(model, convo),
     }),
-    read: (data) => ADAPTERS.openai.read(data),
-    append: (convo, data, results) => ADAPTERS.openai.append(convo, data, results),
+    read: (data) => CHAT_COMPLETIONS.read(data),
+    append: (convo, data, results) => CHAT_COMPLETIONS.append(convo, data, results),
   },
 };
 
-const OPENAI_CHAT_RE = /^(?:gpt-|o[134](?:-|$)|chatgpt-)/i;
-const OPENAI_SKIP_RE = /(?:realtime|audio|transcribe|tts|image|search|instruct|embedding|moderation|whisper|dall-e|sora)/i;
-const GEMINI_SKIP_RE = /(?:embedding|imagen|veo|tts|audio)/i;
+const OPENAI_CHAT_RE = /^(?:gpt-|o[134](?:-|$)|chatgpt-|codex-)/i;
+const OPENAI_SKIP_RE = /(?:realtime|audio|transcribe|tts|image|search|instruct|embedding|moderation|whisper|dall-e|sora|deep-research|computer-use|babbage|davinci)/i;
+const GEMINI_SKIP_RE = /(?:embedding|imagen|veo|tts|audio|live|robotics|computer-use|image|aqa)/i;
 
 const MODEL_ENDPOINTS = {
   openai: {
