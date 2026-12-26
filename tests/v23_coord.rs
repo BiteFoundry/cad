@@ -992,3 +992,127 @@ fn insulation_snaps_only_floating_point_noise() {
         );
     }
 }
+
+#[test]
+fn run_coord_enforces_global_downgrades_origin_holdback_and_bounded_paging() {
+    use cad::coord::{
+        CoordOptions, CoordSource, FindingKind, SelectedCoordItem, coord_revcloud_ops,
+        coord_xlsx_bytes_with_lang, page_coord_layers, page_coord_run, run_coord,
+        suggest_layer_map,
+    };
+
+    // 1. Single drawing: unconfirmed roles downgrade Tier A to CoordinationQuery; confirmed roles keep Tier A.
+    let plan = drawing([
+        rect("S-COL", [0, 0, 400, 400]),
+        line("M-DUCT", [-200, 200, 600, 200]),
+    ]);
+    let unconfirmed = CoordOptions {
+        rules: vec!["service-column-overlap".into()],
+        ..Default::default()
+    };
+    let r_unconf = run_coord(&plan, "plan.dxf", None, &unconfirmed, Ko).unwrap();
+    assert_eq!(r_unconf.items.len(), 1);
+    assert_eq!(r_unconf.items[0].id, 1);
+    assert_eq!(r_unconf.items[0].kind, FindingKind::CoordinationQuery);
+    assert!(
+        r_unconf.items[0]
+            .missing_info
+            .iter()
+            .any(|m| m.contains("미확인"))
+    );
+
+    let mut confirmed = unconfirmed.clone();
+    confirmed.roles_confirmed = true;
+    let r_conf = run_coord(&plan, "plan.dxf", None, &confirmed, Ko).unwrap();
+    assert_eq!(r_conf.items.len(), 1);
+    assert_eq!(r_conf.items[0].kind, FindingKind::ConfirmedOverlap);
+    assert_eq!(r_conf.items[0].fingerprint.len(), 64);
+
+    // End-to-end XLSX & selected Revcloud round-trip
+    let xlsx = coord_xlsx_bytes_with_lang(&r_conf).unwrap();
+    assert!(xlsx.starts_with(b"PK\x03\x04"));
+    let ops = coord_revcloud_ops(
+        &r_conf,
+        r_conf.unit,
+        &[SelectedCoordItem {
+            id: 1,
+            fingerprint: r_conf.items[0].fingerprint.clone(),
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ops.len(), 1);
+
+    // 2. Two drawings: unconfirmed overlay alignment downgrades Cross Tier A, EXCEPT Rule 2 with shaft_floor_to_floor.
+    let base_ov = drawing([
+        rect("S-COL", [0, 0, 400, 400]),
+        rect("A-SHAFT", [5000, 0, 6000, 1000]),
+    ]);
+    let ov_diff = drawing([
+        rect("S-COL", [200, 0, 600, 400]),
+        rect("A-SHAFT", [5200, 0, 6200, 1000]),
+    ]);
+    let mut f2f = CoordOptions {
+        roles_confirmed: true,
+        rules: vec![
+            "arch-struct-column-diff".into(),
+            "shaft-alignment-diff".into(),
+        ],
+        ..Default::default()
+    };
+    f2f.premises.shaft_floor_to_floor = Some(true);
+    let r_f2f = run_coord(
+        &base_ov,
+        "arch.dxf",
+        Some((&ov_diff, "struct.dxf")),
+        &f2f,
+        En,
+    )
+    .unwrap();
+    let col_item = r_f2f
+        .items
+        .iter()
+        .find(|i| i.rule == "arch-struct-column-diff")
+        .unwrap();
+    let shaft_item = r_f2f
+        .items
+        .iter()
+        .find(|i| i.rule == "shaft-alignment-diff")
+        .unwrap();
+    assert_eq!(col_item.source, CoordSource::Cross);
+    assert_eq!(col_item.kind, FindingKind::CoordinationQuery);
+    assert_eq!(shaft_item.source, CoordSource::Cross);
+    assert_eq!(shaft_item.kind, FindingKind::AlignmentMismatch);
+
+    // 3. 1,200 unclassified layers stay well below 18k BYOK / 24k MCP byte caps when paged!
+    let mut big_entities = Vec::with_capacity(1200);
+    for i in 0..1200 {
+        let layer = format!("CUSTOM_UNCLASSIFIED_LAYER_{i:04}_DATA");
+        big_entities.push(line(&layer, [i * 10, 0, i * 10 + 5, 0]));
+    }
+    let big = drawing(big_entities);
+    let r_big = run_coord(&big, "big.dxf", None, &CoordOptions::default(), En).unwrap();
+    assert!(r_big.coverage.base_unclassified_layers.len() >= 1200);
+    let paged_run = page_coord_run(&r_big, 0, None, 18_000);
+    let run_json = serde_json::to_vec(&paged_run).unwrap();
+    assert!(
+        run_json.len() < 18_000,
+        "paged run JSON was {} bytes",
+        run_json.len()
+    );
+    assert_eq!(
+        paged_run.coverage.base_unclassified_layer_count,
+        r_big.coverage.base_unclassified_layers.len()
+    );
+
+    let suggestions = suggest_layer_map(&big);
+    let paged_layers = page_coord_layers(&suggestions, &[], 0, None, 18_000);
+    let layers_json = serde_json::to_vec(&paged_layers).unwrap();
+    assert!(
+        layers_json.len() <= 18_000,
+        "paged layers JSON was {} bytes",
+        layers_json.len()
+    );
+    assert!(paged_layers.next_offset.is_some());
+}
