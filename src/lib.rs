@@ -2,6 +2,7 @@ pub mod attrs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod batch;
 pub mod diff;
+pub mod edit;
 pub mod fonts;
 pub mod geom;
 pub mod grep;

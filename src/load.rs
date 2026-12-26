@@ -45,7 +45,7 @@ pub type ResolveFile<'r> = dyn FnMut(&str) -> Option<(String, Arc<[u8]>)> + 'r;
 pub fn load_raw(path: &Path, input_unit_override: Option<Unit>) -> Result<Drawing> {
     let doc = read_document(path)?;
     Ok(translate_document(
-        doc,
+        &doc,
         path.to_path_buf(),
         input_unit_override,
         &mut |_| None,
@@ -71,15 +71,18 @@ pub fn load_raw_bytes_with_resolver(
 ) -> Result<Drawing> {
     let doc = read_document_bytes(file_name, bytes)?;
     Ok(translate_document(
-        doc,
+        &doc,
         PathBuf::from(file_name),
         input_unit_override,
         resolve,
     ))
 }
 
-fn translate_document(
-    doc: CadDocument,
+/// Translate a parsed document into an unindexed [`Drawing`] named `source_path`, with the XREFs
+/// and raster images that `resolve` finds read into it. The document stays the caller's, so an
+/// edited one is translated again without being parsed again.
+pub fn translate_document(
+    doc: &CadDocument,
     source_path: PathBuf,
     input_unit_override: Option<Unit>,
     resolve: &mut ResolveFile<'_>,
@@ -108,9 +111,9 @@ fn translate_document(
         unresolved_images: Vec::new(),
         skipped: BTreeMap::new(),
     };
-    let block_index = host.add_document(&doc, "");
+    let block_index = host.add_document(doc, "");
     let mut translator = Translator {
-        doc: &doc,
+        doc,
         block_index: &block_index,
         prefix: "",
         host: &mut host,
@@ -403,7 +406,8 @@ impl Host<'_> {
     }
 }
 
-fn read_document_bytes(file_name: &str, bytes: &[u8]) -> Result<CadDocument> {
+/// Parse the `bytes` of a drawing named `file_name`, whose extension tells DWG from DXF.
+pub fn read_document_bytes(file_name: &str, bytes: &[u8]) -> Result<CadDocument> {
     let (_, ext) = file_name.rsplit_once('.').unwrap_or_default();
     let doc = match ext.to_ascii_lowercase().as_str() {
         "dwg" => DwgReader::from_stream_with_options(
@@ -1396,7 +1400,7 @@ fn hatch_loop(path: &BoundaryPath, m: Affine2d) -> HatchLoop {
 
 // ── OCS projection ──────────────────────────────────────────────────────────
 
-fn xy(v: Vector3) -> Point {
+pub(crate) fn xy(v: Vector3) -> Point {
     Point::new(v.x, v.y)
 }
 
@@ -1406,7 +1410,7 @@ fn xy2(v: Vector2) -> Point {
 
 /// OCS → WCS plan projection by the DXF Arbitrary Axis Algorithm for geometry at `elevation`.
 /// The determinant of the linear part equals the unit normal's `z`.
-fn ocs(normal: Vector3, elevation: f64) -> Affine2d {
+pub(crate) fn ocs(normal: Vector3, elevation: f64) -> Affine2d {
     // An all-zero extrusion means "not set", i.e. the default +Z.
     if normal.x.abs() < 1e-9 && normal.y.abs() < 1e-9 && normal.z >= 0.0 {
         return Affine2d::IDENTITY;
@@ -1843,7 +1847,7 @@ mod tests {
             doc.add_entity(EntityType::Wipeout(wipeout)).unwrap();
         }
         doc.set_wipeout_frame(2);
-        let d = translate_document(doc, "mask.dxf".into(), None, &mut |_| None);
+        let d = translate_document(&doc, "mask.dxf".into(), None, &mut |_| None);
 
         assert_eq!(d.wipeout_frame, 2);
         assert!(d.skipped_types.is_empty(), "{:?}", d.skipped_types);
@@ -1909,7 +1913,7 @@ mod tests {
                 _ => None,
             }
         };
-        let d = translate_document(doc, "host.dxf".into(), None, &mut resolve);
+        let d = translate_document(&doc, "host.dxf".into(), None, &mut resolve);
 
         let [image] = &d.images[..] else {
             panic!("one image, not {}", d.images.len());
