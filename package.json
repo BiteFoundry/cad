@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/cad",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "mcpName": "io.github.BiteFoundry/cad",
   "description": "Pure-Rust DWG/DXF viewer, diff, takeoff, tables, lint, sanitize, and MCP server.",
   "repository": {
@@ -26,11 +26,11 @@
     "sync-version": "node scripts/sync-version.mjs"
   },
   "optionalDependencies": {
-    "@bitefoundry/cad-win32-x64": "0.11.0",
-    "@bitefoundry/cad-win32-arm64": "0.11.0",
-    "@bitefoundry/cad-darwin-x64": "0.11.0",
-    "@bitefoundry/cad-darwin-arm64": "0.11.0",
-    "@bitefoundry/cad-linux-x64": "0.11.0",
-    "@bitefoundry/cad-linux-arm64": "0.11.0"
+    "@bitefoundry/cad-win32-x64": "0.11.1",
+    "@bitefoundry/cad-win32-arm64": "0.11.1",
+    "@bitefoundry/cad-darwin-x64": "0.11.1",
+    "@bitefoundry/cad-darwin-arm64": "0.11.1",
+    "@bitefoundry/cad-linux-x64": "0.11.1",
+    "@bitefoundry/cad-linux-arm64": "0.11.1"
   }
 }
