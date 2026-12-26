@@ -66,6 +66,20 @@ test("reads a binary STL", () => {
   assertBlock(parseStl(binaryStl(BLOCK), "block.stl"));
 });
 
+test("origin_offset restores survey coordinates once and keeps GPU vertices local", () => {
+  const bytes = binaryStl(BLOCK);
+  const local = parseStl(bytes, "block.stl");
+  const origin_offset = [1e9, 1e9, 0];
+  const extrude = { origin_offset };
+  for (const meta of [{ origin_offset }, { extrude }, { origin_offset, extrude }]) {
+    const model = parseStl(bytes, "block.stl", meta);
+    assert.deepEqual(model.origin, [1e9 + 5, 1e9 + 10, 15]);
+    assert.deepEqual(model.bbox, { min_x: 1e9, min_y: 1e9, min_z: 0, max_x: 1e9 + 10, max_y: 1e9 + 20, max_z: 30 });
+    assert.deepEqual(model.parts[0].bbox, model.bbox);
+    assert.deepEqual(model.parts[0].positions, local.parts[0].positions);
+  }
+});
+
 test("reads an ASCII STL", () => {
   assertBlock(parseStl(asciiStl(BLOCK), "block.STL"));
 });

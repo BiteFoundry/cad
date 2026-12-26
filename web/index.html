@@ -50,6 +50,9 @@
     <button id="save" aria-keyshortcuts="Control+s Meta+s" class="head-save" hidden data-i18n="save">Save</button>
     <button id="export" class="head-cta" popovertarget="export-menu" data-i18n="exportBtn">Export</button>
     <button class="head-btn" data-toggle-lang aria-label="Switch to Korean (한국어)" title="Switch to Korean (한국어)">한국어</button>
+    <button id="toggle-workspace" class="head-icon-btn" aria-pressed="false" aria-label="AutoCAD Classic" title="AutoCAD Classic" data-i18n-aria="classic" data-i18n-title="classic">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8h5m4 0h5M8 1v5m0 4v5M6 6h4v4H6z"/></svg>
+    </button>
     <button class="head-icon-btn" data-toggle-theme aria-label="Switch to dark theme" title="Switch to dark theme">
       <svg class="icon-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/></svg>
       <svg class="icon-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.7 10.2A5.5 5.5 0 0 1 5.8 3.3a5.5 5.5 0 1 0 6.9 6.9z"/></svg>
@@ -84,6 +87,10 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5v7M13.5 4.5v7M3 8h10M5.2 5.8 3 8l2.2 2.2M10.8 5.8 13 8l-2.2 2.2"/></svg>
           <span class="tool-label" data-i18n="dockMeasure">Measure</span>
           <kbd>DI</kbd>
+        </button>
+        <button class="tool-btn" id="extrude-3d" aria-label="Extrude walls" title="Extrude walls" data-i18n-aria="extrudeTitle" data-i18n-title="extrudeTitle">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m2 6 7-4 5 3-7 4zM2 6v5l5 3 7-4V5M7 9v5"/></svg>
+          <span class="tool-label" data-i18n="extrude">Extrude 3D</span>
         </button>
         <button class="tool-btn" id="defect-toggle" aria-pressed="false" aria-label="Defect markup" title="Defect markup" data-i18n-aria="toolDefect" data-i18n-title="toolDefect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3z"/></svg>
@@ -253,7 +260,10 @@
       </div>
       <div id="side-lint" class="side-pane" hidden>
         <div class="pane-head">
-          <h2 data-i18n="paneLint">Drawing Lint</h2>
+          <div class="scope" id="review-switch">
+            <button id="show-lint" aria-pressed="true" aria-controls="lint-pane" data-i18n="sideLint">Lint</button>
+            <button id="show-clash" aria-pressed="false" aria-controls="clash-pane" data-i18n="clash">Clash</button>
+          </div>
           <select id="lint-profile" aria-label="Lint profile" data-i18n-aria="lintProfile">
             <option value="default" data-i18n="lintDefault">Default</option>
             <option value="aia">AIA</option>
@@ -263,11 +273,22 @@
           </select>
           <span class="count" id="lint-count"></span>
         </div>
-        <div class="pane-body">
+        <div class="pane-body" id="lint-pane">
           <p class="hint" id="lint-note"></p>
           <div id="lint-chips" class="lint-chips"></div>
           <ul class="jump-list" id="lint-list"></ul>
           <button id="lint-export" class="subtle-btn pane-cta" hidden data-i18n="exportLintExcel">Export Lint Excel</button>
+        </div>
+        <div class="pane-body" id="clash-pane" hidden>
+          <select id="clash-overlay-tab" aria-label="Overlay drawing" data-i18n-aria="clashOverlay"></select>
+          <button id="clash-run" class="primary" data-i18n="clashRun">Run Clash</button>
+          <p class="hint" id="clash-disjoint" hidden data-i18n="clashDisjoint">Drawing extents do not overlap. Align their origins and run again.</p>
+          <div class="lint-chips" id="clash-counts"></div>
+          <div id="clash-trades"></div>
+          <button id="clash-revclouds" class="subtle-btn" disabled data-i18n="clashClouds">Create Revclouds</button>
+          <button id="clash-export" class="subtle-btn" disabled data-i18n="clashExport">Export RFI Excel</button>
+          <p class="hint" data-i18n="precheckNotice"></p>
+          <ul class="jump-list" id="clash-list"></ul>
         </div>
       </div>
       <div id="side-attrs" class="side-pane" hidden>
@@ -319,6 +340,7 @@
         <canvas id="grid" aria-hidden="true"></canvas>
         <canvas id="canvas"></canvas>
         <svg id="overlay" aria-hidden="true"></svg>
+        <svg id="crosshair" aria-hidden="true" hidden><path/></svg>
       </section>
       <section id="stage3d" aria-label="3D model" data-i18n-aria="modelAria" hidden><canvas id="canvas3d"></canvas><svg id="overlay3d" aria-hidden="true"></svg></section>
       <aside id="agent-pip" hidden aria-label="Agent View" data-i18n-aria="agentViewTitle">
@@ -341,7 +363,22 @@
         <p class="hint" id="byok-note" data-i18n="byokNote">Enter an API key to list callable models automatically. The key stays in this tab only.</p>
         <button id="byok-to-mcp" type="button" class="quiet-link inline-btn byok-mcp-link"><span data-i18n="byokToMcp">Using Claude, Codex, or Cursor? Connect via MCP</span><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg></button>
         <ol id="byok-log"></ol>
+        <div id="byok-presets">
+          <button data-preset="sketch" data-i18n="presetSketch">Sketch → CAD</button>
+          <button data-preset="detail" data-i18n="presetDetail">Detail 1:5/1:10</button>
+          <button data-preset="clash" data-i18n="presetClash">MEP/Fire Clash</button>
+          <button data-preset="extrude" data-i18n="presetExtrude">3D Extrude</button>
+        </div>
+        <div id="byok-attachments" hidden></div>
+        <div id="byok-selection" hidden>
+          <span></span>
+          <button id="byok-clear" class="icon-btn" aria-label="Clear selection" data-i18n-aria="clearSelection"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M4 12l8-8"/></svg></button>
+        </div>
         <form id="byok-form">
+          <button id="byok-attach" type="button" class="icon-btn" aria-label="Attach sketch" title="Attach sketch" data-i18n-aria="byokAttach" data-i18n-title="byokAttach">
+            <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M12 6 6 12a2.5 2.5 0 0 1-3.5-3.5l6-6a3.5 3.5 0 0 1 5 5L7 14a4.5 4.5 0 0 1-6-1M5 9.5l5-5"/></svg>
+          </button>
+          <input id="byok-file-img" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
           <input id="byok-prompt" type="text" autocomplete="off" placeholder="Ask about the open drawing or model" aria-label="Ask about the open drawing or model" data-i18n-placeholder="byokPrompt" data-i18n-aria="byokPrompt">
           <button id="byok-send" class="subtle-btn" data-i18n="send">Send</button>
           <button id="byok-stop" type="button" class="subtle-btn" hidden data-i18n="byokStop">Stop</button>
@@ -431,6 +468,7 @@
     </div>
     <aside class="panel" id="inspector" aria-label="Properties" data-i18n-aria="inspectorAria"></aside>
   </main>
+  <div id="cmd-history" role="log" hidden></div>
   <form id="cmd-bar" class="cmdbar" autocomplete="off">
     <label for="cmd-bar-input" class="cmd-prefix" data-i18n="cmdPrefix">Command:</label>
     <input id="cmd-bar-input" type="text" spellcheck="false" autocomplete="off" placeholder="DI, ZE, LA, R, LINT, MODEL, LAYOUT" data-i18n-placeholder="cmdBarPlaceholder">

@@ -60,6 +60,8 @@ const $ = (id) => document.getElementById(id);
 const stage = $("stage");
 const canvas = $("canvas");
 const overlay = $("overlay");
+const crosshair = $("crosshair");
+const classic = () => document.documentElement.dataset.workspace === "classic";
 const grid = $("grid");
 
 /** What the server has open: `{ tabs, folder }` of /api/workspace, with its `plot_styles` and `shx_fonts` when it has any. */
@@ -72,6 +74,7 @@ let activeTabId = null;
 /** True while the AutoCAD-style Start tab is displayed in the canvas area. */
 let showingStart = true;
 const activeDrawing = () => tabsMap.get(activeTabId) ?? null;
+const hasMesh = (tab) => Boolean(tab?.info.mesh3d || tab?.model3d);
 // Only the visible stage gets commands, shortcuts and pointer events.
 const cur = () => activeDrawing()?.viewMode === "3d" ? null : activeDrawing();
 /** The 3D models open in the page, by tab id. The server never hears of them: see open3dFiles. */
@@ -508,6 +511,11 @@ function draw(cadv, view, dpr, target = canvas, {
  */
 function cssColor(style, { light, plotStyled }) {
   const { r, g, b, a } = style;
+  if (classic() && !plotStyled) {
+    const max = Math.max(r, g, b);
+    const ink = max < 48 && max - Math.min(r, g, b) <= 18 ? "255 255 255" : `${r} ${g} ${b}`;
+    return `rgb(${ink} / ${a / 255})`;
+  }
   const [red, green, blue] = plotStyled || (light && style.literalColor) ? [r, g, b] : adjustCadColor(r, g, b, light);
   return `rgb(${red} ${green} ${blue} / ${a / 255})`;
 }
@@ -596,6 +604,17 @@ function paintOverlay() {
 
   // Defects, revision callout pins, and diff clusters are of Model Space.
   const inModel = tab.layout === "Model";
+  if (inModel && sideTab === "lint" && !$("clash-pane").hidden && tab.clash) {
+    for (const finding of visibleClashes(tab)) {
+      const [x, y] = toScreen(finding.point);
+      if (x < -24 || y < -24 || x > stage.clientWidth + 24 || y > stage.clientHeight + 24) continue;
+      const pin = svg("g", { class: "diff-pin clash-pin" + (tab.clashFocus === finding.id ? " is-active" : "") });
+      pin.append(svg("circle", { cx: x, cy: y, r: 10 }), svg("text", { x, y }, String(finding.id)));
+      pin.addEventListener("pointerdown", (e) => e.stopPropagation());
+      pin.addEventListener("click", () => focusClash(tab, finding));
+      nodes.push(pin);
+    }
+  }
   if (!inModel && currentPaper(tab)?.has_content === false) {
     const box = spaceBbox(tab);
     if (box) {
@@ -920,6 +939,15 @@ const eventPoint = (e) => {
   return [e.clientX - box.left, e.clientY - box.top];
 };
 
+function showCrosshair(at) {
+  const visible = at && classic() && cur() && !showingStart && pointers.size < 2 && (!drag || drag.mode === "cad");
+  crosshair.toggleAttribute("hidden", !visible);
+  if (!visible) return;
+  const [x, y] = at.map((v) => Math.floor(v) + 0.5);
+  crosshair.firstElementChild.setAttribute("d",
+    `M0 ${y}H${x - 4}m8 0H${stage.clientWidth}M${x} 0V${y - 4}m0 8V${stage.clientHeight}M${x - 4} ${y - 4}h8v8h-8z`);
+}
+
 stage.addEventListener("pointerdown", (e) => {
   const tab = cur();
   if (!tab) return;
@@ -927,6 +955,7 @@ stage.addEventListener("pointerdown", (e) => {
   pointers.set(e.pointerId, eventPoint(e));
   if (pointers.size > 1) {
     drag = null;
+    showCrosshair(null);
     return;
   }
   const { vertex, id, grip } = e.target.dataset;
@@ -934,6 +963,7 @@ stage.addEventListener("pointerdown", (e) => {
   const mode = e.altKey && e.button === 0 ? "rotate" : tab.tool === "cad" && e.button === 0 ? "cad" : "pan";
   drag = { start: eventPoint(e), moved: false, mode, vertex: mode === "pan" && tab.tool === "select" && canEditMarkup(tab) ? vertex : undefined, id, button: e.button };
   if (mode === "cad") drag.grip = gripUnder(tab, grip);
+  showCrosshair(drag.start);
 });
 
 stage.addEventListener("pointermove", (e) => {
@@ -941,6 +971,7 @@ stage.addEventListener("pointermove", (e) => {
   if (!tab) return;
   const at = eventPoint(e);
   lastPointer = { at, alt: e.altKey };
+  showCrosshair(at);
   const resolved = resolvePoint(tab, at, e.altKey);
   hover = resolved.point;
   snap = resolved.kind ? resolved : null;
@@ -1000,6 +1031,7 @@ function endPointer(e) {
   pointers.delete(e.pointerId);
   const ended = drag;
   drag = null;
+  showCrosshair(e.type === "pointercancel" || !ended ? null : eventPoint(e));
   if (!ended || e.type === "pointercancel") return;
   if (ended.mode === "cad") {
     run(() => cadPointerUp(tab, ended, eventPoint(e), e.shiftKey));
@@ -1024,6 +1056,7 @@ stage.addEventListener("pointerup", endPointer);
 stage.addEventListener("pointercancel", endPointer);
 stage.addEventListener("pointerleave", () => {
   lastPointer = null;
+  showCrosshair(null);
   if (snap) {
     snap = null;
     requestPaint();
@@ -1161,7 +1194,7 @@ function renderTools() {
   stage.dataset.tool = tool;
   $("tools").hidden = !tab && !model;
   const toggle = $("view-dim-toggle");
-  toggle.hidden = !(activeDrawing()?.info.mesh3d?.triangle_count > 0);
+  toggle.hidden = !hasMesh(activeDrawing());
   for (const button of toggle.children) button.setAttribute("aria-pressed", button.dataset.dim === activeDrawing()?.viewMode);
   $("compass").hidden = !tab;
   $("osnap-pill").hidden = !tab;
@@ -1176,11 +1209,16 @@ function renderTools() {
   const inCad = Boolean(tab) && tool === "cad";
   $("draft-toggle").setAttribute("aria-pressed", inCad);
   $("draft-toggle").disabled = !editableDrawing(tab);
-  $("cad-bar").hidden = !inCad || !canCadEdit(tab);
-  $("layer-mgr-open").hidden = !inCad || !canCadEdit(tab);
+  $("extrude-3d").disabled = !editableDrawing(tab);
+  const editable = canCadEdit(tab);
+  $("cad-bar").hidden = !tab || !(classic() || (inCad && editable));
+  $("layer-mgr-open").hidden = $("cad-bar").hidden || !editable;
+  for (const control of $("cad-bar").querySelectorAll("button, select")) control.disabled = !editable;
+  $("cmd-history").hidden = !classic() || !tab;
+  if (!tab || !classic()) showCrosshair(null);
   for (const button of $("cad-bar").querySelectorAll("[data-cad]")) button.setAttribute("aria-pressed", button.dataset.cad === cadCmd?.alias);
-  $("cad-undo").disabled = !tab?.canUndo;
-  $("cad-redo").disabled = !tab?.canRedo;
+  $("cad-undo").disabled = !editable || !tab.canUndo;
+  $("cad-redo").disabled = !editable || !tab.canRedo;
   $("cad-osnap").setAttribute("aria-pressed", osnapOn);
   $("cad-ortho").setAttribute("aria-pressed", orthoOn);
   $("cad-polar").setAttribute("aria-pressed", polarStep > 0);
@@ -1606,6 +1644,7 @@ function cadMove(tab, at) {
 }
 
 function replaceDrawingInfo(tab, info) {
+  invalidateClashes(tab);
   disposeDrawingModel(tab);
   tab.info = info;
   tab.profileLint = null;
@@ -1667,6 +1706,7 @@ function editTab(tab, step, ops) {
     const query = new URLSearchParams({ tab: tab.id, layout });
     const summary = await apiJson(`/api/edit${step}?${query}`, options);
     await acceptEdit(tab, summary);
+    recordCommand(t("editDone", { op: step.slice(1) || ops.map(({ op }) => op).join(", ") }));
     return summary;
   };
   return (tab.editQueue = tab.editQueue.then(send, send));
@@ -2686,6 +2726,9 @@ const EXPORTS = {
 };
 
 async function exportFile(kind, tab = activeDrawing()) {
+  if (kind === "mesh_stl" && tab.model3d?.generatedFromExtrude) {
+    return download(new Blob([tab.model3d.generatedStl], { type: "model/stl" }), stemOf(tab) + EXPORTS[kind]);
+  }
   const scope = kind === "attrs_xlsx" ? scopeOf(wantedScope) : "tab";
   if (kind.startsWith("report_")) {
     if (tab.pendingPhotos > 0) {
@@ -2841,6 +2884,7 @@ async function importMarkupJson(tab, picked) {
 // ── Inspector ───────────────────────────────────────────────────────────────
 
 function renderInspector() {
+  if (!$("byok-drawer").hidden) renderByokSelection();
   const tab = cur();
   const hint = (textContent) => el("p", { className: "hint", textContent });
   if (cur3d()) {
@@ -3425,6 +3469,134 @@ function renderLint(tab) {
   $("lint-export").hidden = !tab;
 }
 
+function showReview(clash) {
+  $("show-lint").setAttribute("aria-pressed", !clash);
+  $("show-clash").setAttribute("aria-pressed", clash);
+  $("lint-pane").hidden = $("lint-profile").hidden = $("lint-count").hidden = clash;
+  $("clash-pane").hidden = !clash;
+  requestPaint();
+}
+
+function clearClash(tab) {
+  tab.clash = tab.clashQuery = tab.clashFocus = null;
+  tab.clashTrade = "all";
+}
+
+function invalidateClashes(changed) {
+  for (const tab of tabsMap.values()) {
+    if (tab !== changed && tab.clashOverlay !== changed.id) continue;
+    clearClash(tab);
+    if (tab === cur()) renderClash(tab);
+  }
+}
+
+function visibleClashes(tab) {
+  const trade = tab.clashTrade;
+  return tab.clash.findings.filter((f) => trade === "all" || f.target_trade === trade || f.disciplines.includes(trade));
+}
+
+function focusClash(tab, finding) {
+  tab.clashFocus = finding.id;
+  setLayout(tab, "Model");
+  flyTo(tab, textChangeBox(tab.info, finding));
+  for (const button of $("clash-list").querySelectorAll("button")) {
+    button.classList.toggle("is-selected-item", button.dataset.finding === String(finding.id));
+  }
+}
+
+function renderClash(tab) {
+  const select = $("clash-overlay-tab");
+  const choices = workspace.tabs.filter((other) => other.id !== tab?.id && !other.diff_mode);
+  select.replaceChildren(new Option(t("clashSingle"), ""), ...choices.map((other) => new Option(other.file, other.id)));
+  if (tab) {
+    select.value = tab.clashOverlay || "";
+    if (!select.value) tab.clashOverlay = "";
+  }
+  select.disabled = $("clash-run").disabled = !tab;
+  const summary = tab?.clash?.summary;
+  $("clash-disjoint").hidden = !summary?.overlay_disjoint;
+  $("clash-revclouds").disabled = !canCadEdit(tab) || !summary?.total || summary.overlay_disjoint;
+  $("clash-export").disabled = !summary;
+  $("clash-counts").replaceChildren();
+  $("clash-trades").replaceChildren();
+  $("clash-list").replaceChildren();
+  requestPaint();
+  if (!summary) return;
+  for (const [count, severity, label] of LINT_COUNTS) {
+    $("clash-counts").append(el("span", { className: `lint-chip is-${severity}`, textContent: t(label, { n: num(summary[count], 0) }) }));
+  }
+  for (const trade of ["all", "struct", "mech", "fire", "elec", "insul"]) {
+    const chip = el("button", { textContent: t("trade_" + trade), onclick: () => {
+      tab.clashTrade = trade;
+      renderClash(tab);
+    } });
+    chip.setAttribute("aria-pressed", trade === tab.clashTrade);
+    $("clash-trades").append(chip);
+  }
+  for (const f of visibleClashes(tab)) {
+    const li = jumpItem([
+      el("span", { className: `kind is-${f.severity}`, textContent: t("trade_" + f.target_trade) }),
+      el("span", { className: "layer", textContent: f.layers.join(", ") }),
+    ], f.detail, () => focusClash(tab, f), f.id);
+    li.firstChild.dataset.finding = f.id;
+    li.firstChild.classList.toggle("is-selected-item", f.id === tab.clashFocus);
+    $("clash-list").append(li);
+  }
+}
+
+// A drawing may be replaced under the same id. Edits advance editSeq before /info returns.
+function drawingSnapshot(tab) {
+  const { info, editSeq } = tab;
+  return () => tabsMap.get(tab.id) === tab && tab.info === info && tab.editSeq === editSeq;
+}
+
+async function runClash(tab, query) {
+  clearClash(tab);
+  tab.clashOverlay = query.overlay_tab ?? "";
+  tab.clashQuery = query;
+  if (cur() === tab) renderClash(tab);
+  if (query.overlay_tab && !tabsMap.has(query.overlay_tab)) await loadDrawingTab(query.overlay_tab);
+  if (tab.clashQuery !== query) return;
+  const current = clashSnapshot(tab);
+  const report = await apiJson(`/api/clash?${tabQuery(tab)}`, postJson(query));
+  if (!current()) return;
+  tab.clash = report;
+  if (cur() === tab) renderClash(tab);
+  return report;
+}
+
+function clashSnapshot(tab) {
+  const { clashQuery } = tab;
+  const baseCurrent = drawingSnapshot(tab);
+  const other = tabsMap.get(clashQuery.overlay_tab);
+  if (clashQuery.overlay_tab && !other) throw new Error(t("drawingChanged"));
+  const overlayCurrent = other && drawingSnapshot(other);
+  return () => tab.clashQuery === clashQuery && baseCurrent() && (!overlayCurrent || overlayCurrent());
+}
+
+function clashClouds(tab) {
+  const { clashQuery, layout } = tab;
+  const current = clashSnapshot(tab);
+  const send = async () => {
+    if (!current()) return;
+    const params = new URLSearchParams({ tab: tab.id, layout });
+    const { edit, info, count } = await apiJson(`/api/clash-revclouds?${params}`, postJson(clashQuery));
+    if (!edit || tabsMap.get(tab.id) !== tab) return;
+    // A committed edit still needs undo history if the overlay changed. Re-read the base in that case.
+    await acceptEdit(tab, edit, current() ? info : undefined);
+    toast(t("cloudsCreated", { n: count }));
+  };
+  return (tab.editQueue = tab.editQueue.then(send, send));
+}
+
+async function exportClash(tab) {
+  const { clashQuery } = tab;
+  const current = clashSnapshot(tab);
+  const res = await api(`/api/export?kind=clash_xlsx&${tabQuery(tab)}&lang=${getLang()}`, postJson(clashQuery));
+  const blob = await res.blob();
+  if (current()) download(blob, stemOf(tab) + "-rfi.xlsx");
+}
+
 /** The sheets found in the drawing in front: each goes to its layout, or to its frame in Model Space. */
 function renderSheets(tab) {
   const sheets = tab?.info.sheets ?? [];
@@ -3583,22 +3755,60 @@ function createTabState(id, info) {
 
 const closingTabs = new Set();
 
-async function readMesh(path) {
-  const body = new Uint8Array(await (await api(path)).arrayBuffer());
+async function readMesh(path, init) {
+  const body = new Uint8Array(await (await api(path, init)).arrayBuffer());
   const metaLen = new DataView(body.buffer).getUint32(0, true);
   const meta = metaLen ? JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + metaLen))) : null;
   return { meta, stl: body.subarray(4 + metaLen) };
 }
 
-async function drawingModel(tab) {
-  if (tab.model3d) return tab.model3d;
-  const { info } = tab;
-  const { meta, stl } = await readMesh(`/api/mesh3d?${tabQuery(tab)}`);
-  if (tabsMap.get(tab.id) !== tab || tab.info !== info) return null;
-  return tab.model3d ??= {
+function extrudeDialog() {
+  const tab = cur();
+  const inputs = {};
+  const dimension = (name, value) => {
+    const input = numeric(value);
+    input.name = name;
+    inputs[name] = input;
+    return field(name, input);
+  };
+  const slab = el("input", { type: "checkbox", name: "include_slab", checked: true });
+  drawingDialog("extrudeTitle", [
+    pair(dimension("wall_height_mm", 2800), dimension("wall_thickness_mm", 200)),
+    pair(dimension("window_sill_mm", 900), dimension("window_head_mm", 2100)),
+    pair(dimension("door_height_mm", 2100), dimension("slab_thickness_mm", 200)),
+    check(t("includeSlab"), slab),
+  ], "extrude", () => {
+    const options = { include_slab: slab.checked };
+    for (const [key, input] of Object.entries(inputs)) options[key] = input.valueAsNumber;
+    return extrudeDrawing(tab, options);
+  });
+}
+
+function meshModel(tab, { meta, stl }) {
+  return {
     id: tab.id, kind: "3d", file: tab.info.file, ...parseStl(stl, tab.info.file, meta),
     tool: "orbit", edges: true, measurePts: [], selectedPartId: null,
   };
+}
+
+async function extrudeDrawing(tab, options) {
+  const current = drawingSnapshot(tab);
+  const mesh = await readMesh(`/api/extrude-3d?${tabQuery(tab)}`, postJson(options));
+  if (!current()) throw new Error(t("drawingChanged"));
+  const { meta, stl } = mesh;
+  const parsed = meshModel(tab, mesh);
+  disposeDrawingModel(tab);
+  tab.model3d = { ...parsed, stl, generatedStl: stl, generatedFromExtrude: true, extrudeMeta: meta.extrude };
+  switchView(tab, "3d");
+  return { file: tab.info.file, ...meta.extrude, parts: parsed.parts.map(({ id, name, triangles }) => ({ id, name, triangles })) };
+}
+
+async function drawingModel(tab) {
+  if (tab.model3d) return tab.model3d;
+  const { info } = tab;
+  const mesh = await readMesh(`/api/mesh3d?${tabQuery(tab)}`);
+  if (tabsMap.get(tab.id) !== tab || tab.info !== info) return null;
+  return tab.model3d ??= meshModel(tab, mesh);
 }
 
 function disposeDrawingModel(tab) {
@@ -3764,6 +3974,7 @@ function setLayout(tab, nextLayout, focusBox = null) {
   showCoords(tab);
   renderLayoutTabs(tab);
   renderTools();
+  renderClash(tab);
   renderDiffBar(tab);
   renderInspector();
   requestPaint();
@@ -3985,6 +4196,7 @@ function renderActiveTab() {
   renderLayers(tab);
   renderTakeoff(tab);
   renderLint(tab);
+  renderClash(tab);
   renderSheets(tab);
   renderTables(tab);
   renderCompare(tab);
@@ -4016,6 +4228,7 @@ function applyWorkspace(next) {
   workspace = next;
   for (const [id, state] of tabsMap) {
     if (!next.tabs.some((tab) => tab.id === id)) {
+      invalidateClashes(state);
       disposeDrawingModel(state);
       tabsMap.delete(id);
     }
@@ -4025,6 +4238,7 @@ function applyWorkspace(next) {
   document.body.classList.toggle("is-start-only", onStart && !workspace.folder);
   renderTabs();
   renderSide();
+  renderClash(cur());
   renderScopes();
   renderPlotStyles();
 }
@@ -4355,6 +4569,7 @@ let query = "";
 
 function showSide(name) {
   sideTab = name;
+  requestPaint();
   renderSide();
   refreshSide();
 }
@@ -4385,7 +4600,7 @@ const canExport = () => Boolean(activeDrawing() || cur3d()?.generatedBlob || (!c
 function renderScopes() {
   const { folder } = workspace;
   $("export").disabled = !canExport();
-  $("export-menu").querySelector('[data-kind="mesh_stl"]').hidden = !activeDrawing()?.info.mesh3d;
+  $("export-menu").querySelector('[data-kind="mesh_stl"]').hidden = !hasMesh(activeDrawing());
   $("folder-badge").hidden = !folder;
   $("folder-badge").textContent = folder ? t("folderBadge", { n: num(folder.files.length, 0) }) : "";
   $("folder-badge").title = folder?.label ?? "";
@@ -4567,15 +4782,19 @@ function syncThemeLabels() {
   }
 }
 
-function setTheme(next) {
+let savedCadTheme = document.documentElement.dataset.theme;
+function setTheme(next, { persist = true } = {}) {
   document.documentElement.classList.add("no-theme-transition");
   document.documentElement.dataset.theme = next;
   void document.documentElement.offsetWidth;
   document.documentElement.classList.remove("no-theme-transition");
-  try {
-    localStorage.setItem("cad-theme", next);
-  } catch {
-    // Private browsing or blocked storage.
+  if (persist) {
+    savedCadTheme = next;
+    try {
+      localStorage.setItem("cad-theme", next);
+    } catch {
+      // Private browsing or blocked storage.
+    }
   }
   syncThemeLabels();
   if (cur3d()) viewer3d.setTheme();
@@ -4585,8 +4804,24 @@ function setTheme(next) {
   }
 }
 
+function setWorkspace(useClassic, nordicTheme) {
+  if (useClassic) document.documentElement.dataset.workspace = "classic";
+  else delete document.documentElement.dataset.workspace;
+  try {
+    localStorage.setItem("cad-workspace", useClassic ? "classic" : "nordic");
+  } catch {
+    // Private browsing or blocked storage.
+  }
+  $("toggle-workspace").setAttribute("aria-pressed", useClassic);
+  if (nordicTheme) setTheme(nordicTheme);
+  else setTheme(useClassic ? "dark" : savedCadTheme, { persist: false });
+  renderTools();
+}
+
 function toggleTheme() {
-  setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  if (classic()) setWorkspace(false, next);
+  else setTheme(next);
 }
 
 function populateKinds() {
@@ -4682,13 +4917,6 @@ async function submitFeedback(e) {
   }
 }
 
-try {
-  const saved = localStorage.getItem("cad-theme");
-  if (saved === "light" || saved === "dark") setTheme(saved);
-} catch {
-  // Default light (Nordic Drafting).
-}
-
 /**
  * AutoCAD aliases. `mode` names what a command needs in front: a drawing (`2d`), a 3D model (`3d`), either
  * (`doc`) or nothing (`any`). `anyData` is for the export, of a drawing or a folder and never of a 3D model.
@@ -4711,7 +4939,8 @@ const COMMANDS = [
   // In CAD mode LA is the Layer Properties Manager of the drawing; anywhere else it stays the Layers panel.
   { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { if (cur()?.tool === "cad" && canCadEdit(cur()) && !showingStart) openLayerMgr(); else openWorkflow("layers"); } },
   { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
-  { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { openWorkflow("lint"); } },
+  { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { showReview(false); openWorkflow("lint"); } },
+  { alias: "CLASH", labelKey: "clash", mode: "2d", run: () => { showReview(true); openWorkflow("lint"); } },
   { alias: "SHEETS", labelKey: "cmdSHEETS", mode: "2d", run: () => { openWorkflow("attrs"); $("sidebar").scrollTop = 0; } },
   { alias: "TABLES", labelKey: "cmdTABLES", mode: "2d", run: () => { openWorkflow("attrs"); $("tables").scrollIntoView({ block: "start" }); } },
   { alias: "DIFF", labelKey: "cmdDIFF", mode: "not3d", run: () => { openWorkflow("compare"); } },
@@ -4729,6 +4958,10 @@ const COMMANDS = [
   { alias: "FOLDER", labelKey: "cmdFOLDER", mode: "any", run: () => pickFiles("folder") },
   { alias: "INSPECTOR", labelKey: "cmdINSPECTOR", mode: "doc", run: toggleInspector },
   { alias: "THEME", labelKey: "cmdTHEME", mode: "any", run: toggleTheme },
+  { alias: "CLASSIC", labelKey: "classic", mode: "any", run: () => setWorkspace(true) },
+  { alias: "NORDIC", labelKey: "nordic", mode: "any", run: () => setWorkspace(false) },
+  { alias: "EXTRUDE3D", labelKey: "extrudeTitle", mode: "drawing", run: extrudeDialog },
+  { alias: "WALL3D", labelKey: "extrudeTitle", mode: "drawing", run: extrudeDialog },
   { alias: "LANG", labelKey: "cmdLANG", mode: "any", run: toggleLang },
   { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", mode: "any", wasmOnly: true, run: openFeedback },
   { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
@@ -4776,9 +5009,17 @@ function renderPalette() {
   return ready[chosen];
 }
 
+function recordCommand(text) {
+  if (!classic()) return;
+  const log = $("cmd-history");
+  log.append(el("div", { textContent: text }));
+  log.scrollTop = log.scrollHeight;
+}
+
 function runCommand(command) {
   $("cmd-palette").close();
   command.run();
+  recordCommand(`${command.alias}  ${t(command.labelKey)}`);
 }
 
 function openPalette() {
@@ -4896,7 +5137,7 @@ async function agentTab3d(event) {
     ?? (name ? workspace.tabs.find((tab) => tab.file === name || tabsMap.get(tab.id)?.info.file === name) : activeDrawing());
   if (target && !tabsMap.has(target.id)) await loadDrawingTab(target.id);
   const drawing = tabsMap.get(target?.id);
-  if (drawing?.info.mesh3d?.triangle_count > 0) return drawingModel(drawing);
+  if (hasMesh(drawing)) return drawingModel(drawing);
   if (!name) return cur3d() ?? models.at(-1) ?? null;
   if (name.includes("/")) return null;
   return models.find((model) => !model.generated && model.modelKey == null && model.file === name) ?? null;
@@ -5435,10 +5676,85 @@ let byokModelTimer = 0;
 let choreoSpeed = "live";
 const choreoLive = () => choreoSpeed === "live" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-function byokSay(kind, text) {
+function byokSelection() {
+  const model = cur3d();
+  if (model) {
+    const part = model.parts.find((p) => p.id === model.selectedPartId);
+    return { file: model.file, part3d: part && { part_id: part.id, name: part.name, bbox: part.bbox } };
+  }
+  const tab = cur();
+  if (!tab) return {};
+  const pick = tab.picked;
+  const picked = pick?.edit_handle ?? pick?.handle;
+  const handles = new Set(tab.sel.keys());
+  if (picked != null) handles.add(picked);
+  const items = Array.from(handles, (handle) => {
+    if (handle === picked) return { handle, type: pick.type, layer: pick.layer, text: pick.text, bbox: pick.bbox };
+    const props = tab.selProps.get(handle);
+    const geom = props?.geom;
+    const item = { handle, layer: props?.layer, type: geom?.kind, text: geom?.text };
+    const grips = tab.sel.get(handle);
+    if (geom?.kind === "line" && grips.length) {
+      const xs = grips.map((p) => p.x), ys = grips.map((p) => p.y);
+      item.bbox = { min_x: Math.min(...xs), min_y: Math.min(...ys), max_x: Math.max(...xs), max_y: Math.max(...ys) };
+    }
+    return item;
+  });
+  return { file: tab.info.file, layout: tab.layout, items };
+}
+
+const currentSelectionContext = () => byok.formatSelectionContext(byokSelection());
+
+function renderByokSelection() {
+  const { items = [], part3d } = byokSelection();
+  const bar = $("byok-selection");
+  bar.hidden = !part3d && !items.length;
+  const layers = [...new Set(items.map((item) => item.layer).filter(Boolean))];
+  const summary = [t("byokSelected", { n: part3d ? 1 : items.length }), part3d?.name ?? layers.join(", ")].filter(Boolean).join(" · ");
+  bar.firstElementChild.textContent = bar.title = summary;
+}
+
+const pendingImages = [];
+const sketchThumb = ({ previewUrl, name }) => el("img", { src: previewUrl, alt: name });
+
+function renderAttachments() {
+  const strip = $("byok-attachments");
+  strip.hidden = !pendingImages.length;
+  strip.replaceChildren(...pendingImages.map((image, i) =>
+    el("button", {
+      type: "button", title: t("removeSketch", { name: image.name }),
+      onclick: () => {
+        pendingImages.splice(i, 1);
+        renderAttachments();
+      },
+    }, sketchThumb(image), closeIcon())));
+}
+
+async function attachSketches(files) {
+  for (const file of files) {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) continue;
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+    const canvas = el("canvas", {
+      width: Math.max(1, Math.round(bitmap.width * scale)), height: Math.max(1, Math.round(bitmap.height * scale)),
+    });
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    // Reuse the encoded JPEG for both thumbnails, without allocating blob URLs.
+    const previewUrl = canvas.toDataURL("image/jpeg", 0.82);
+    pendingImages.push({ mediaType: "image/jpeg", base64: previewUrl.split(",")[1], name: file.name, previewUrl });
+    renderAttachments();
+  }
+}
+
+function byokSay(kind, text, images = []) {
   const line = el("li", { className: `is-${kind}` });
   if (kind === "assistant" && byok?.renderMarkdown) line.append(byok.renderMarkdown(text));
   else line.textContent = text;
+  if (images.length) line.append(el("div", { className: "sketch-strip" }, ...images.map(sketchThumb)));
   $("byok-log").append(line);
   line.scrollIntoView({ block: "nearest" });
 }
@@ -5589,14 +5905,18 @@ async function openByok() {
     syncByokModels({ immediate: true });
   }
   $("byok-drawer").hidden = false;
+  renderByokSelection();
   ($("byok-key").value.trim() || byok.BYOK_PROVIDERS.demo?.noKey ? $("byok-prompt") : $("byok-key")).focus();
 }
 
 /** The state of the open drawing `file`, or of the one in front. */
 async function drawingNamed(file) {
-  const id = file ? workspace.tabs.find((tab) => tab.file === file)?.id : activeDrawing()?.id;
-  if (!id) throw new Error(file ? `no open drawing named ${file}` : "no drawing is in front: name one with file");
-  return drawingState(id);
+  const id = file == null ? activeDrawing()?.id : workspace.tabs.find((tab) => tab.file === file)?.id;
+  if (!id) throw new Error(file ? `no open drawing named ${file}. Open it in a separate 2D tab first.` : "no drawing is in front: name one with file");
+  if (!tabsMap.has(id)) await loadDrawingTab(id);
+  const tab = tabsMap.get(id);
+  if (!tab) throw new Error(t("drawingChanged"));
+  return tab;
 }
 
 /** Normalize a BYOK cad_focus bbox ([min_x, min_y, max_x, max_y] array or {min_x..max_y} object) for the 2D viewer. */
@@ -5793,6 +6113,22 @@ async function byokTool(name, args) {
   if (name === "cad_create_2d") return create2dByok(args);
   if (name === "cad_create_3d") return create3dByok(args);
   const tab = await drawingNamed(args.file);
+  if (name === "cad_extrude_3d") {
+    const { file, ...options } = args;
+    return { json: await extrudeDrawing(tab, options) };
+  }
+  if (name === "cad_clash") {
+    const { file, overlay_file, ...options } = args;
+    const other = overlay_file == null ? null : await drawingNamed(overlay_file);
+    if (other && (other === tab || other.info.diff_mode)) throw new Error(t("clashOther"));
+    const report = await runClash(tab, { ...(other ? { overlay_tab: other.id } : {}), ...options });
+    if (!report) throw new Error(t("drawingChanged"));
+    if (cur() === tab) {
+      showReview(true);
+      openWorkflow("lint");
+    }
+    return { json: report };
+  }
   // Each of these has a tool of its own, so cad_info leaves them out.
   const {
     takeoff, lint: defaultLint, clusters = [], text_changes = [], diff_layers = [], diff_by_layer = [], takeoff_delta = null,
@@ -5871,14 +6207,19 @@ async function sendByok(promptOverride, displayText) {
   const hasTrial = Boolean(byok?.BYOK_PROVIDERS?.demo?.noKey);
   const provider = apiKey ? (byok.detectByokProvider(apiKey) || $("byok-provider").value) : (hasTrial ? "demo" : "");
   const noKey = provider === "demo";
-  if ((!noKey && !apiKey) || !provider || !text || byokStop) return;
+  if ((!noKey && !apiKey) || !provider || !(text || pendingImages.length) || byokStop) return;
   if (!noKey) {
     byok.saveByokKey("", apiKey);
     byok.saveByokKey(provider, apiKey);
   }
-  byokMessages.push({ role: "user", text });
+  const selCtx = currentSelectionContext();
+  const effectiveText = text || byok.REVIEW_PRESETS.sketch[getLang()];
+  const modelText = selCtx ? `${selCtx}\n\n${effectiveText}` : effectiveText;
+  const images = pendingImages.splice(0);
+  byokMessages.push({ role: "user", text: modelText, images });
   $("byok-drawer").classList.add("has-history");
-  byokSay("user", displayText || text);
+  renderAttachments();
+  byokSay("user", displayText || text || t("presetSketch"), images);
   if (typeof promptOverride !== "string") $("byok-prompt").value = "";
   byokStop = new AbortController();
   $("byok-send").hidden = true;
@@ -5941,6 +6282,16 @@ async function sendByok(promptOverride, displayText) {
 // ── Start ───────────────────────────────────────────────────────────────────
 
 async function start() {
+  let useClassic = false;
+  try {
+    const saved = localStorage.getItem("cad-theme");
+    if (saved === "light" || saved === "dark") savedCadTheme = saved;
+    useClassic = localStorage.getItem("cad-workspace") === "classic";
+  } catch {
+    // Use the page defaults.
+  }
+  if (useClassic) setWorkspace(true);
+  else setTheme(savedCadTheme, { persist: false });
   track("pv", "/cad");
   // Agents are met in either page: the MCP client of a server, or the one that runs in the page itself.
   $("agent-btn").hidden = false;
@@ -5970,6 +6321,8 @@ renderPlotStyles();
 // A narrow page starts with all of its height for the drawing: the navigation panel opens from its button.
 if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar();
 $("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
+$("toggle-workspace").addEventListener("click", () => setWorkspace(!classic()));
+$("extrude-3d").addEventListener("click", extrudeDialog);
 $("view-dim-toggle").addEventListener("click", (e) => run(async () => {
   const mode = e.target.dataset.dim;
   const tab = activeDrawing();
@@ -6074,7 +6427,10 @@ $("discard-draft").addEventListener("click", () => run(() => discardDraft(cur())
 $("save").addEventListener("click", () => run(() => save(cur())));
 $("reload").addEventListener("click", () => run(() => {
   const tab = cur();
+  invalidateClashes(tab);
   disposeDrawingModel(tab);
+  renderTools();
+  renderScopes();
   return loadMarkup(tab);
 }));
 $("layers-on").addEventListener("click", () => setAllLayers(true));
@@ -6118,6 +6474,7 @@ function submitCmdBar(raw) {
   // A command of CAD mode takes what is typed first: a point, its value, or a bare Enter.
   const live = cur()?.tool === "cad" && cadCmd;
   if (live && cadTyped(cur(), typed)) {
+    if (typed) recordCommand(typed);
     $("cmd-bar-input").value = "";
     return;
   }
@@ -6139,7 +6496,7 @@ function submitCmdBar(raw) {
     $("cmd-bar-hint").textContent = `Last: ${cmd.alias}`;
     $("cmd-bar-input").value = "";
     $("cmd-bar-input").blur();
-    cmd.run();
+    runCommand(cmd);
     // A drafting command goes on taking its points and values here.
     if (cadCmd) $("cmd-bar-input").focus();
     return;
@@ -6203,6 +6560,20 @@ $("attr-block").addEventListener("change", () => {
 });
 $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
 $("lint-export").addEventListener("click", () => run(() => exportFile("lint_xlsx")));
+$("show-lint").addEventListener("click", () => showReview(false));
+$("show-clash").addEventListener("click", () => showReview(true));
+$("clash-overlay-tab").addEventListener("change", (e) => {
+  const tab = cur();
+  clearClash(tab);
+  tab.clashOverlay = e.target.value;
+  renderClash(tab);
+});
+$("clash-run").addEventListener("click", () => {
+  const tab = cur();
+  run(() => runClash(tab, tab.clashOverlay ? { overlay_tab: tab.clashOverlay } : {}));
+});
+$("clash-revclouds").addEventListener("click", () => run(() => clashClouds(cur())));
+$("clash-export").addEventListener("click", () => run(() => exportClash(cur())));
 $("lint-profile").addEventListener("change", (e) => run(() => updateLint(cur(), e.target.value)));
 $("sheets-pdf").addEventListener("click", () => run(() => exportFile("sheets_pdf")));
 $("sheets-xlsx").addEventListener("click", () => run(() => exportFile("sheets_xlsx")));
@@ -6220,7 +6591,7 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   const sheetCount = tab?.info.sheets?.length ?? 0;
   for (const item of e.target.querySelectorAll("[data-kind]")) {
     const { kind } = item.dataset;
-    item.disabled = !(kind === "mesh_stl" ? activeDrawing()?.info.mesh3d : kind.startsWith("diff_") ? tab?.info.diff_mode
+    item.disabled = !(kind === "mesh_stl" ? hasMesh(activeDrawing()) : kind.startsWith("diff_") ? tab?.info.diff_mode
       : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount
       : kind === "tables_xlsx" ? tab?.info.tables?.length : kind.startsWith("modified_") ? tab?.dirty : tab);
     if (kind === "sheets_pdf") item.textContent = t("expSheetsPdf") + (sheetCount ? ` (${num(sheetCount, 0)})` : "");
@@ -6333,9 +6704,52 @@ $("byok-key").addEventListener("input", () => syncByokModels());
 $("byok-key").addEventListener("change", () => syncByokModels({ immediate: true }));
 $("byok-provider").addEventListener("change", () => syncByokModels({ immediate: true, manualProvider: true }));
 $("byok-stop").addEventListener("click", () => byokStop?.abort());
+$("byok-clear").addEventListener("click", () => {
+  const tab = cur();
+  if (tab) {
+    tab.pickSeq++;
+    tab.picked = null;
+    tab.sel.clear();
+    tab.selProps.clear();
+    requestPaint();
+  } else if (cur3d()) {
+    cur3d().selectedPartId = null;
+    viewer3d.redraw();
+  }
+  renderInspector();
+});
+const presetPrompt = (key) => byok.REVIEW_PRESETS[key][getLang()].replaceAll("\n", " ");
+$("byok-presets").addEventListener("click", (e) => {
+  const key = e.target.dataset.preset;
+  if (!key) return;
+  $("byok-prompt").value = presetPrompt(key);
+  $("byok-prompt").focus();
+});
+$("byok-attach").addEventListener("click", () => $("byok-file-img").click());
+$("byok-file-img").addEventListener("change", (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  run(() => attachSketches(files));
+});
+$("byok-prompt").addEventListener("paste", (e) => {
+  const files = [...e.clipboardData.files];
+  if (!files.some((file) => file.type.startsWith("image/"))) return;
+  e.preventDefault();
+  run(() => attachSketches(files));
+});
+for (const type of ["dragenter", "dragover", "drop"]) {
+  $("byok-drawer").addEventListener(type, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    $("drop-overlay").hidden = true;
+    if (type === "drop") run(() => attachSketches([...e.dataTransfer.files]));
+  });
+}
 $("byok-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  run(sendByok);
+  const text = $("byok-prompt").value.trim();
+  const preset = [...$("byok-presets").children].find((button) => presetPrompt(button.dataset.preset) === text);
+  run(() => sendByok(undefined, preset?.textContent));
 });
 
 $("toggle-inspector").addEventListener("click", toggleInspector);

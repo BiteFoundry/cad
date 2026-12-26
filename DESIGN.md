@@ -187,6 +187,10 @@ The scale is `4 / 6 / 8 / 10px`, and nested corners are concentric: `inner = out
 
 ## Components
 
+- **AutoCAD Classic:** `[data-workspace="classic"]` uses `--ground` #1b1f26 for Model Space, `--panel` #222730 and `--tint` #2a303c for controls, and `--accent` #76c5ff. Keep the Nordic theme preference when entering Classic. The full-sheet `#crosshair` and its pickbox sit above the drawing overlay. Dock the drafting tools and three lines of `#cmd-history` above the command input.
+- **Drawing review:** The hairline `Lint | Clash` switch in `#side-lint` shares one workflow slot. Match the numbers on clash pins and list badges across trade filters.
+- **AI drawer:** Keep `#byok-presets` and `#byok-attachments` in separate horizontally scrolling rows. The removable `#byok-selection` summary sits above the prompt. On phones the conversation scrolls with the drawer and the input stays at the bottom.
+
 - **Satin Header & Workflow Switcher:** Recessed translucent track holding `Layers`/`Parts`, `Diff`, `Takeoff`, `Lint`, `Attrs`, `Search`, and `Inspect`. The active segment is solid white in Light and elevated slate in Dark; disabled tabs stay legible (`#8296af`). Counts are plain figures beside the tab, never filled badges. The brand mark is a wordmark, not a boxed button.
 - **Docked AutoCAD Toolstrip:** Solid `38px` elevated bar. The active tool or command has the solid `--accent` fill; a switch that is on (`Grid`, `Edges`, `F3`, `F8`, `F10`) has the `--accent-tint` fill. Draft mode docks a second row, `#cad-bar`, with one `.cad-grp` for each job (Draw, Modify, menus, Properties, Edit history, Drafting aids) between hairlines, and a `16px` stroke icon with its alias in each button. It wraps and never scrolls: no command may be out of sight.
 - **Numbered Revision Ledger & On-Canvas Callout Pins:** Circular numbered badges (`1`–`N`) in `#change-list` pair 1:1 with clickable SVG `.diff-pin` circles on the 2D canvas; selecting either highlights and flies to the change. Every side list is a ledger of edge-to-edge rows.
