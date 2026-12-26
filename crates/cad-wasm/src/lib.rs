@@ -7,6 +7,7 @@
 mod workspace;
 
 use cad::spatial::Aabb;
+use cad::workspace::{BoxParams, EntityQuery, SnapParams};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
@@ -179,6 +180,112 @@ impl WasmEngine {
             .ws
             .pick_json(tab, x, y, tol, mode, layers, layout.as_deref());
         text(hit)
+    }
+
+    /// `POST /api/edit` with the JSON `body` `{ "ops": [...] }`.
+    pub fn edit_json(
+        &mut self,
+        tab: Option<String>,
+        layout: Option<String>,
+        body: &str,
+    ) -> Js<String> {
+        text(self.ws.edit(tab.as_deref(), layout.as_deref(), body))
+    }
+
+    /// `POST /api/edit/undo`.
+    pub fn edit_undo(&mut self, tab: Option<String>, layout: Option<String>) -> Js<String> {
+        text(self.ws.edit_undo(tab.as_deref(), layout.as_deref()))
+    }
+
+    /// `POST /api/edit/redo`.
+    pub fn edit_redo(&mut self, tab: Option<String>, layout: Option<String>) -> Js<String> {
+        text(self.ws.edit_redo(tab.as_deref(), layout.as_deref()))
+    }
+
+    /// `GET /api/snap`. `modes` is a comma-separated list, every mode when left out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_json(
+        &self,
+        tab: Option<String>,
+        x: f64,
+        y: f64,
+        tol: f64,
+        modes: Option<String>,
+        last_x: Option<f64>,
+        last_y: Option<f64>,
+        layers: Option<String>,
+    ) -> Js<String> {
+        let params = SnapParams {
+            x,
+            y,
+            tol,
+            modes,
+            last_x,
+            last_y,
+            layers,
+        };
+        text(self.ws.snap_json(tab.as_deref(), &params))
+    }
+
+    /// `GET /api/select-box`: `view` is `[min_x, min_y, max_x, max_y]`.
+    pub fn select_box_json(
+        &self,
+        tab: Option<String>,
+        view: &[f64],
+        crossing: bool,
+        layers: Option<String>,
+        layout: Option<String>,
+    ) -> Js<String> {
+        // Not finite when a side is missing, so it is refused as any other bad coordinate.
+        let side = |i: usize| view.get(i).copied().unwrap_or(f64::NAN);
+        let params = BoxParams {
+            min_x: side(0),
+            min_y: side(1),
+            max_x: side(2),
+            max_y: side(3),
+            crossing: u8::from(crossing),
+            layers,
+        };
+        let selected = self
+            .ws
+            .select_box_json(tab.as_deref(), layout.as_deref(), &params);
+        text(selected)
+    }
+
+    /// `GET /api/grips`.
+    pub fn grips_json(
+        &self,
+        tab: Option<String>,
+        handle: &str,
+        layout: Option<String>,
+    ) -> Js<String> {
+        text(
+            self.ws
+                .grips_json(tab.as_deref(), layout.as_deref(), handle),
+        )
+    }
+
+    /// `GET /api/query`. `bbox` is `min_x,min_y,max_x,max_y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_json(
+        &self,
+        tab: Option<String>,
+        layer: Option<String>,
+        kind: Option<String>,
+        text_contains: Option<String>,
+        bbox: Option<String>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Js<String> {
+        let filter = EntityQuery {
+            layer,
+            kind,
+            text: text_contains,
+            bbox: None,
+            limit,
+            offset,
+        };
+        text(self.ws.query_json(tab.as_deref(), bbox.as_deref(), filter))
     }
 
     /// `GET /api/attrs`.

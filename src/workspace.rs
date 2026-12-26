@@ -3,7 +3,8 @@
 //! uploads are kept under.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -12,8 +13,12 @@ use smol_str::SmolStr;
 
 use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes_with_lang};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
+use crate::edit::{
+    EditSession, SnapMode, SnapModes, edit_pick_handle, grips_for_entity, select_box, snap_point,
+};
 use crate::geom;
 use crate::lint::{LintOptions, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
+use crate::load::{ResolveFile, translate_document};
 use crate::markup::{MarkupFile, OwnershipError};
 use crate::model::{Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, Unit};
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
@@ -24,7 +29,7 @@ use crate::render::{
 use crate::report::{ReportOptions, diff_docx_bytes, inspection_docx_bytes, inspection_pdf_bytes};
 use crate::sheets::{SheetReport, detect_sheets, sheets_pdf_bytes, sheets_xlsx_bytes_with_lang};
 use crate::spatial::{
-    Aabb, Affine2d, Point, VisitedLeaf, intersect_aabb, view_in, walk_all_leaves,
+    Aabb, Affine2d, Point, VisitedLeaf, index_drawing, intersect_aabb, view_in, walk_all_leaves,
     walk_layout_leaves, walk_layout_viewport, walk_viewport,
 };
 use crate::tables::{TableReport, extract_tables, tables_xlsx_bytes};
@@ -75,8 +80,7 @@ pub fn resolve_plot_style(
 
 impl Visibility {
     pub fn layer_set(&self) -> Option<HashSet<String>> {
-        let layers = self.layers.as_ref()?;
-        Some(layers.split(',').map(str::to_string).collect())
+        layer_set(self.layers.as_deref())
     }
 }
 
@@ -119,6 +123,8 @@ pub enum ExportKind {
     SheetsXlsx,
     TablesXlsx,
     DiffDocx,
+    /// The drawing with its edits, as a DXF file.
+    ModifiedDxf,
 }
 
 impl ExportKind {
@@ -141,6 +147,7 @@ impl ExportKind {
                 "docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ),
+            Self::ModifiedDxf => ("dxf", "application/dxf"),
         }
     }
 }
@@ -169,6 +176,8 @@ pub struct TabCore {
     pub tables: TableReport,
     /// The answer to `/api/info`.
     pub info: Value,
+    /// The document behind `drawing` with its undo history, once the tab has been edited.
+    pub edit: Option<EditSession>,
 }
 
 impl TabCore {
@@ -247,6 +256,54 @@ pub fn build_tab_core(drawing: Drawing, old: Option<Drawing>, uploaded: bool) ->
         sheets,
         tables,
         info,
+        edit: None,
+    }
+}
+
+/// The tab of a drawing after an edit, an undo, a redo, or a change of unit: the document of
+/// `edit` read again as the drawing at `source_path`, with the XREFs and raster images that
+/// `resolve` finds, and every report of the tab made anew. `/api/info` is the caller's to give
+/// back what it added, as `tab_id` is.
+pub fn edited_tab_core(
+    edit: EditSession,
+    source_path: PathBuf,
+    unit: Option<Unit>,
+    uploaded: bool,
+    resolve: &mut ResolveFile<'_>,
+) -> TabCore {
+    let mut drawing = translate_document(edit.doc(), source_path, unit, resolve);
+    index_drawing(&mut drawing);
+    let mut core = build_tab_core(drawing, None, uploaded);
+    core.edit = Some(edit);
+    core
+}
+
+/// The session an edit of `tab` goes on from, and whose document has the grips of its entities:
+/// the one its edits left, or one over the file `bytes` gives, which is parsed once into
+/// `parsed` for a tab that has no edit yet.
+pub fn edit_session<B: AsRef<[u8]>>(
+    tab: &TabCore,
+    parsed: &OnceLock<EditSession>,
+    bytes: impl FnOnce() -> Result<B>,
+) -> Result<EditSession> {
+    if let Some(edit) = tab.edit.as_ref().or_else(|| parsed.get()) {
+        return Ok(edit.clone());
+    }
+    let edit = EditSession::from_bytes(&tab.file_name, bytes()?.as_ref())?;
+    Ok(parsed.get_or_init(|| edit).clone())
+}
+
+/// Editing and selecting are for the Model Space of one drawing: a Diff tab and a Paper Space
+/// `layout` are refused.
+pub fn check_editable(tab: &TabCore, layout: Option<&str>) -> std::result::Result<(), String> {
+    if tab.diff.is_some() {
+        return Err("a tab that compares two drawings cannot be edited".to_owned());
+    }
+    match layout {
+        None | Some("") | Some("Model") => Ok(()),
+        Some(layout) => Err(format!(
+            "only Model Space can be edited, not the layout {layout}"
+        )),
     }
 }
 
@@ -466,6 +523,8 @@ struct Hit<'a> {
     layer: SmolStr,
     bbox: Aabb,
     status: Option<DiffStatus>,
+    /// What [`edit_pick_handle`] makes of a leaf of the drawing itself.
+    edit_handle: Option<u64>,
 }
 
 impl<'a> Hit<'a> {
@@ -488,6 +547,7 @@ impl<'a> Hit<'a> {
         Self {
             distance,
             handle: leaf.entity.handle,
+            edit_handle: Some(edit_pick_handle(&leaf)),
             kind: &leaf.entity.kind,
             xform: leaf.xform,
             layer: leaf.style.layer,
@@ -503,6 +563,7 @@ impl<'a> Hit<'a> {
 ///
 /// In a Paper Space `layout`, `at` and `tol` are on the paper: Model Space is picked through the
 /// viewports `at` is inside, with its Model Space length and area, below the layout's own entities.
+/// A hit in Model Space has `edit_handle` too, the top-level entity an edit of it goes to.
 pub fn pick_entity(
     tab: &TabCore,
     at: Point,
@@ -554,6 +615,7 @@ pub fn pick_entity(
                         layer: leaf.style.layer.clone(),
                         bbox: leaf.world_bbox,
                         status: Some(item.status),
+                        edit_handle: None,
                     });
                 }
             }
@@ -584,6 +646,10 @@ pub fn pick_entity(
     if let Some(status) = hit.status {
         json["diff_status"] = json!(status);
     }
+    // In Model Space, where the hit can be edited: a hit inside a block names its INSERT.
+    if let Some(handle) = hit.edit_handle.filter(|_| layout.is_none()) {
+        json["edit_handle"] = json!(format!("{handle:X}"));
+    }
     // In drawing units; a hatch has no length and an open curve no area.
     let length = geom::entity_length(hit.kind, hit.xform);
     if length > 0.0 {
@@ -594,6 +660,193 @@ pub fn pick_entity(
         json["area"] = json!(area);
     }
     Some(json)
+}
+
+/// The sides of a query box, which the spatial index needs finite.
+fn finite(view: Aabb) -> std::result::Result<Aabb, String> {
+    let sides = [view.min_x, view.min_y, view.max_x, view.max_y];
+    match sides.iter().all(|v| v.is_finite()) {
+        true => Ok(view),
+        false => Err("coordinates must be finite".to_owned()),
+    }
+}
+
+fn layer_set(layers: Option<&str>) -> Option<HashSet<String>> {
+    Some(layers?.split(',').map(str::to_string).collect())
+}
+
+/// `GET /api/snap`: a cursor at `(x, y)` with `tol` of reach, in Model Space.
+#[derive(Debug, Deserialize)]
+pub struct SnapParams {
+    pub x: f64,
+    pub y: f64,
+    pub tol: f64,
+    /// Comma-separated [`SnapMode::name`]s; every mode when left out.
+    pub modes: Option<String>,
+    /// The point a `perp` snap is dropped from, when both are given.
+    pub last_x: Option<f64>,
+    pub last_y: Option<f64>,
+    /// As [`Visibility::layers`].
+    pub layers: Option<String>,
+}
+
+/// The object snap of `params` on `drawing` as `{ x, y, kind }`, or `null` when nothing is in
+/// reach.
+pub fn snap_json(drawing: &Drawing, params: &SnapParams) -> std::result::Result<Value, String> {
+    let at = Point::new(params.x, params.y);
+    finite(Aabb::from_point(at).expand(params.tol))?;
+    let modes = match &params.modes {
+        None => SnapModes::ALL,
+        Some(names) => {
+            let names = names.split(',').filter(|name| !name.is_empty());
+            let modes = names.map(|name| {
+                SnapMode::from_name(name).ok_or_else(|| format!("unknown snap mode: {name}"))
+            });
+            modes.collect::<std::result::Result<_, _>>()?
+        }
+    };
+    let last = params.last_x.zip(params.last_y);
+    let last = last.map(|(x, y)| Point::new(x, y));
+    let layers = layer_set(params.layers.as_deref());
+    let hit = snap_point(drawing, at, params.tol, last, modes, layers.as_ref());
+    Ok(json!(hit))
+}
+
+/// `GET /api/select-box`: a selection box in Model Space, a crossing one when `crossing` is 1.
+#[derive(Debug, Deserialize)]
+pub struct BoxParams {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    #[serde(default)]
+    pub crossing: u8,
+    /// As [`Visibility::layers`].
+    pub layers: Option<String>,
+}
+
+/// What the box `params` selects of `drawing` as `{ handles, grips }`: the top-level entities
+/// by handle, and under each handle the grips it has in the document of `edit`.
+pub fn select_box_json(
+    drawing: &Drawing,
+    edit: &EditSession,
+    params: &BoxParams,
+) -> std::result::Result<Value, String> {
+    let area = Aabb::new(params.min_x, params.min_y, params.max_x, params.max_y);
+    let layers = layer_set(params.layers.as_deref());
+    let selected = select_box(
+        drawing,
+        finite(area)?,
+        params.crossing != 0,
+        layers.as_ref(),
+    );
+    let handles: Vec<String> = selected.iter().map(|h| format!("{h:X}")).collect();
+    let grips: serde_json::Map<String, Value> = handles
+        .iter()
+        .map(|handle| {
+            let grips = grips_for_entity(edit.doc(), handle).unwrap_or_default();
+            (handle.clone(), json!(grips))
+        })
+        .collect();
+    Ok(json!({ "handles": handles, "grips": grips }))
+}
+
+/// `GET /api/grips`: `{ handle, grips }` of the Model Space entity `handle` names in hex.
+pub fn grips_json(edit: &EditSession, handle: &str) -> std::result::Result<Value, String> {
+    let grips = grips_for_entity(edit.doc(), handle).map_err(|e| format!("{e:#}"))?;
+    Ok(json!({ "handle": handle, "grips": grips }))
+}
+
+/// Which leaves of Model Space [`query_entities`] lists, as `GET /api/query` and `cad_query`
+/// name them.
+#[derive(Debug, Default, Deserialize)]
+pub struct EntityQuery {
+    /// A layer name, in any letter case.
+    pub layer: Option<String>,
+    /// An [`EntityKind::type_name`], in any letter case.
+    pub kind: Option<String>,
+    /// Text that a TEXT or MTEXT contains, in any letter case.
+    pub text: Option<String>,
+    /// In a query string, `min_x,min_y,max_x,max_y`.
+    #[serde(default, deserialize_with = "bbox_param")]
+    pub bbox: Option<Aabb>,
+    /// 100 when left out.
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// The box that `min_x,min_y,max_x,max_y` names.
+pub fn parse_bbox(sides: &str) -> std::result::Result<Aabb, String> {
+    let sides = sides.split(',').map(|side| side.trim().parse().ok());
+    match sides.collect::<Option<Vec<f64>>>().as_deref() {
+        Some(&[min_x, min_y, max_x, max_y]) => finite(Aabb::new(min_x, min_y, max_x, max_y)),
+        _ => Err("bbox must be min_x,min_y,max_x,max_y".to_owned()),
+    }
+}
+
+fn bbox_param<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<Aabb>, D::Error> {
+    let sides = Option::<String>::deserialize(value)?;
+    let bbox = sides.map(|sides| parse_bbox(&sides));
+    bbox.transpose().map_err(serde::de::Error::custom)
+}
+
+/// The leaves of Model Space that `filter` keeps, blocks included, a page of them at a time:
+/// `{ unit, total_matched, returned, offset, has_more, entities }`. Each entity has its own
+/// `handle` and the `edit_handle` an edit of it takes, which for a leaf inside a block is the
+/// top-level INSERT.
+pub fn query_entities(drawing: &Drawing, filter: &EntityQuery) -> Value {
+    // A filter sent empty, as a form sends a field left blank, is no filter.
+    let given = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
+    let (layer, type_name) = (given(&filter.layer), given(&filter.kind));
+    let needle = given(&filter.text).map(|text| text.to_lowercase());
+    let (limit, offset) = (filter.limit.unwrap_or(100), filter.offset.unwrap_or(0));
+    let mut total = 0;
+    let mut entities = Vec::new();
+    let mut visit = |leaf: VisitedLeaf| {
+        let kind = &leaf.entity.kind;
+        let text = match kind {
+            EntityKind::Text { content, .. } => Some(content),
+            _ => None,
+        };
+        let on_layer = |layer: &String| leaf.style.layer.eq_ignore_ascii_case(layer);
+        let is_kind = |name: &String| kind.type_name().eq_ignore_ascii_case(name);
+        let has_text = |needle: &String| text.is_some_and(|t| t.to_lowercase().contains(needle));
+        let is_match = layer.as_ref().is_none_or(on_layer)
+            && type_name.as_ref().is_none_or(is_kind)
+            && needle.as_ref().is_none_or(has_text);
+        if !is_match {
+            return;
+        }
+        if total >= offset && entities.len() < limit {
+            let b = leaf.world_bbox;
+            let mut row = json!({
+                "handle": format!("{:X}", leaf.entity.handle),
+                "edit_handle": format!("{:X}", edit_pick_handle(&leaf)),
+                "type": kind.type_name(),
+                "layer": leaf.style.layer,
+                "bbox": [b.min_x, b.min_y, b.max_x, b.max_y],
+            });
+            if let Some(text) = text {
+                row["text"] = json!(text);
+            }
+            entities.push(row);
+        }
+        total += 1;
+    };
+    match filter.bbox {
+        Some(view) => walk_viewport(drawing, view, 0.0, &mut visit),
+        None => walk_all_leaves(drawing, &mut visit),
+    }
+    json!({
+        "unit": drawing.unit.short_name(),
+        "total_matched": total,
+        "returned": entities.len(),
+        "offset": offset,
+        "has_more": offset.saturating_add(limit) < total,
+        "entities": entities,
+    })
 }
 
 /// The bytes of the export `kind` of `tab`, labelled in `report_opts.lang`; the drawing PDF, and
@@ -681,6 +934,13 @@ where
             let delta_m = delta.in_unit(Unit::Meters);
             diff_docx_bytes(diff, &delta_m, report_opts)
         }
+        ExportKind::ModifiedDxf => match &tab.edit {
+            Some(edit) => edit.export_dxf_bytes(),
+            None => {
+                let no_edits = "this drawing has no edits to export";
+                return Err(ExportError::BadRequest(no_edits.to_string()));
+            }
+        },
     };
     bytes.map_err(internal)
 }
@@ -766,20 +1026,17 @@ pub fn resolve_folder_asset<'a>(
         .or_else(|| names.iter().copied().find(is_leaf))
 }
 
-/// Read the drawing at `path` with the XREFs and raster images it names: each is looked for by
-/// its path from the drawing's directory, then by its file name in that directory, and read only
-/// from inside `scope`. One that is elsewhere is reported as unresolved.
+/// Finds the XREFs and raster images that the drawing at `path` names: each is looked for by its
+/// path from the drawing's directory, then by its file name in that directory, and read only
+/// from inside `scope`. One that is elsewhere is not found.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_drawing_in_scope(
-    path: &Path,
-    input_unit: Option<Unit>,
-    scope: &bitefoundry_runtime::PathScope,
-) -> Result<Drawing> {
-    let read = |path: &Path| std::fs::read(path);
-    let bytes = read(path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+pub fn scope_resolver<'a>(
+    path: &'a Path,
+    scope: &'a bitefoundry_runtime::PathScope,
+) -> impl FnMut(&str) -> Option<(String, std::sync::Arc<[u8]>)> + 'a {
     let host = std::fs::canonicalize(path).ok();
-    let dir = host.as_deref().and_then(Path::parent);
-    let mut resolve = |req: &str| {
+    move |req: &str| {
+        let dir = host.as_deref().and_then(Path::parent);
         let req = req.replace('\\', "/");
         let leaf = req.rsplit('/').next().unwrap_or_default();
         // A path with a drive is from another machine: only its file name is looked for.
@@ -797,7 +1054,7 @@ pub fn load_drawing_in_scope(
                 }
             }
             let found = scope.resolve(&candidate, false).ok()?;
-            let bytes = read(&found).ok()?;
+            let bytes = std::fs::read(&found).ok()?;
             // The drawing itself keeps the name it was opened by, which is how a cycle is told.
             let name = if host.as_ref() == Some(&found) {
                 path
@@ -806,8 +1063,20 @@ pub fn load_drawing_in_scope(
             };
             Some((name.display().to_string(), bytes.into()))
         })
-    };
+    }
+}
+
+/// Read the drawing at `path` with the XREFs and raster images that [`scope_resolver`] finds
+/// for it inside `scope`. One that is elsewhere is reported as unresolved.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_drawing_in_scope(
+    path: &Path,
+    input_unit: Option<Unit>,
+    scope: &bitefoundry_runtime::PathScope,
+) -> Result<Drawing> {
     let name = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("cannot read {name}: {e}"))?;
+    let mut resolve = scope_resolver(path, scope);
     crate::load::load_drawing_bytes_with_resolver(&name, &bytes, input_unit, &mut resolve)
 }
 

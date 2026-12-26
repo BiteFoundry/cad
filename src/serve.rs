@@ -13,7 +13,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -40,6 +42,7 @@ use crate::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
 use crate::batch::{FileError, collect_cad_files_in_scope, map_named_cad_files};
+use crate::edit::{EditOp, EditSession, EditSummary};
 use crate::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use crate::load::{load_drawing, load_drawing_bytes_with_resolver};
 use crate::markup::{
@@ -53,11 +56,12 @@ use crate::report::{ReportLang, ReportOptions};
 use crate::shx;
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
-    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, add_sidecar_lists,
-    build_tab_core, dedup_folder_name, export_tab_bytes, file_name, folder_sidecar_name,
-    folder_upload_name, is_cad_name, load_drawing_in_scope, pick_entity, read_dir_sidecars,
+    BoxParams, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore,
+    Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
+    edited_tab_core, export_tab_bytes, file_name, folder_sidecar_name, folder_upload_name,
+    grips_json, is_cad_name, load_drawing_in_scope, pick_entity, query_entities, read_dir_sidecars,
     register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name,
-    table_page_json, viewport_cadv,
+    scope_resolver, select_box_json, snap_json, table_page_json, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -103,8 +107,8 @@ pub struct ServeArgs {
     pub port: u16,
     pub open: bool,
     pub root: PathBuf,
-    /// Offer `cad_markup_add`, `cad_export`, and `cad_sanitize` on `/mcp`, which is read-only
-    /// without it.
+    /// Offer `cad_markup_add`, `cad_export`, `cad_sanitize`, and `cad_edit` on `/mcp`, which
+    /// is read-only without it.
     pub mcp_allow_write: bool,
 }
 
@@ -304,6 +308,13 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/table", get(get_table))
         .route("/api/viewport", get(get_viewport))
         .route("/api/pick", get(get_pick))
+        .route("/api/edit", post(post_edit))
+        .route("/api/edit/undo", post(post_edit_undo))
+        .route("/api/edit/redo", post(post_edit_redo))
+        .route("/api/snap", get(get_snap))
+        .route("/api/select-box", get(get_select_box))
+        .route("/api/grips", get(get_grips))
+        .route("/api/query", get(get_query))
         .route("/api/attrs", get(get_attrs))
         .route("/api/grep", get(get_grep))
         .route("/api/markup", get(get_markup).put(put_markup))
@@ -371,6 +382,49 @@ struct TabEntry {
     /// The `.ctb` tables beside a drawing on disk.
     plot_styles: Vec<(String, PlotStyleSpec)>,
     core: TabCore,
+    /// The document of the drawing as it was read, which a tab without an edit takes its grips
+    /// from and its first edit starts on.
+    parsed: OnceLock<EditSession>,
+}
+
+impl TabEntry {
+    /// The edit session of this tab: see [`edit_session`].
+    fn session(&self) -> Result<EditSession> {
+        let read =
+            || fs::read(&self.path).with_context(|| format!("cannot read {}", self.core.file_name));
+        edit_session(&self.core, &self.parsed, read)
+    }
+
+    /// This tab showing the document of `edit` in `unit`, under the same id. What the drawing
+    /// names outside itself is found where it was when the tab was opened: in the uploaded
+    /// folder, or for a drawing on disk beside it, inside `scope`.
+    fn edited(&self, edit: EditSession, unit: Option<Unit>, scope: &PathScope) -> Self {
+        let source = self.core.drawing.source_path.clone();
+        let uploaded = self.core.uploaded;
+        let mut core = match &self.folder {
+            Some(folder) => {
+                let mut resolve = folder.resolver_for(folder.name_of(&self.path));
+                edited_tab_core(edit, source, unit, uploaded, &mut resolve)
+            }
+            None if uploaded => edited_tab_core(edit, source, unit, uploaded, &mut |_| None),
+            None => {
+                let mut resolve = scope_resolver(&self.path, scope);
+                edited_tab_core(edit, source, unit, uploaded, &mut resolve)
+            }
+        };
+        core.info["tab_id"] = json!(self.id);
+        Self {
+            id: self.id.clone(),
+            path: self.path.clone(),
+            canonical_path: self.canonical_path.clone(),
+            old_path: None,
+            unit,
+            folder: self.folder.clone(),
+            plot_styles: self.plot_styles.clone(),
+            core,
+            parsed: OnceLock::new(),
+        }
+    }
 }
 
 struct FolderEntry {
@@ -395,13 +449,34 @@ struct FolderState {
 }
 
 impl FolderState {
-    /// Read the drawing this uploaded folder keeps at `path`, with the XREFs and raster images
-    /// it names among the files of the folder.
-    fn load(&self, path: &Path, input_unit: Option<Unit>) -> Result<Drawing> {
+    /// A folder of `files` that [`load_folder`] has yet to read.
+    fn unread(label: String, uploaded: bool, files: Vec<FolderEntry>) -> Self {
+        Self {
+            label,
+            uploaded,
+            files,
+            attrs: group_attr_rows(0, Vec::new(), Vec::new()),
+            texts: Vec::new(),
+            errors: Vec::new(),
+            sidecars: HashMap::new(),
+            plot_styles: Vec::new(),
+        }
+    }
+
+    /// The name of the drawing this folder keeps at `path`, or `""` for one that is not its own.
+    fn name_of(&self, path: &Path) -> &str {
         let host = self.files.iter().find(|file| file.path == path);
-        let base_dir = host.and_then(|file| file.name.rsplit_once('/'));
-        let base_dir = base_dir.map_or("", |(dir, _)| dir);
-        let mut resolve = |req: &str| {
+        host.map_or("", |file| &file.name)
+    }
+
+    /// Finds what the drawing `name` of this uploaded folder names as an XREF or a raster image
+    /// among the files of the folder.
+    fn resolver_for<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl FnMut(&str) -> Option<(String, Arc<[u8]>)> + 'a {
+        let base_dir = name.rsplit_once('/').map_or("", |(dir, _)| dir);
+        move |req: &str| {
             let drawings = self.files.iter().map(|file| file.name.as_str());
             let sidecars = self.sidecars.keys().map(String::as_str);
             let found = resolve_folder_asset(drawings, sidecars, base_dir, req)?;
@@ -412,10 +487,16 @@ impl FolderState {
             let file = self.files.iter().find(|file| file.name == found)?;
             let bytes = fs::read(&file.path).ok()?;
             Some((file.path.display().to_string(), bytes.into()))
-        };
-        let name = path.display().to_string();
-        let bytes = fs::read(path).map_err(|e| anyhow!("cannot read {name}: {e}"))?;
-        load_drawing_bytes_with_resolver(&name, &bytes, input_unit, &mut resolve)
+        }
+    }
+
+    /// Read the drawing `name` that this uploaded folder keeps at `path`, with the XREFs and
+    /// raster images it names among the files of the folder.
+    fn load(&self, path: &Path, name: &str, input_unit: Option<Unit>) -> Result<Drawing> {
+        let shown = path.display().to_string();
+        let bytes = fs::read(path).map_err(|e| anyhow!("cannot read {shown}: {e}"))?;
+        let mut resolve = self.resolver_for(name);
+        load_drawing_bytes_with_resolver(&shown, &bytes, input_unit, &mut resolve)
     }
 }
 
@@ -472,7 +553,7 @@ impl Workspace {
                     "--diff compares two drawings, but {} is a folder",
                     dir.display()
                 );
-                state.open_folder(local_folder(dir, args.input_unit)?);
+                state.open_folder(local_folder(dir, args.input_unit, &scope)?);
             }
             Some(file) => {
                 let old = args.diff_old.as_deref();
@@ -602,9 +683,20 @@ impl Workspace {
             return Err(ApiError::bad_request("no .dwg or .dxf drawing was sent"));
         }
         let label = label.unwrap_or_else(|| format!("열린 도면 ({}개)", entries.len()));
-        let mut folder = load_folder(label, true, entries, self.input_unit);
+        let mut folder = FolderState::unread(label, true, entries);
         (folder.sidecars, folder.plot_styles) = (sidecars, plot_styles);
-        Ok(folder)
+        let unit = self.input_unit;
+        Ok(load_folder(folder, |folder, path, name| {
+            folder.load(path, name, unit)
+        }))
+    }
+
+    /// The tab an edit or a selection is for: one drawing, in Model Space.
+    fn editable(&self, target: &EditTarget) -> Api<Arc<TabEntry>> {
+        let tab = self.tab(target.tab.as_deref())?;
+        let checked = check_editable(&tab.core, target.layout.as_deref());
+        checked.map_err(ApiError::bad_request)?;
+        Ok(tab)
     }
 }
 
@@ -861,7 +953,7 @@ fn load_tab(
 ) -> Result<TabEntry> {
     let load = |path: &Path| {
         let loaded = match (&folder, uploaded) {
-            (Some(folder), _) => folder.load(path, input_unit),
+            (Some(folder), _) => folder.load(path, folder.name_of(path), input_unit),
             (None, false) => load_drawing_in_scope(path, input_unit, scope),
             (None, true) => load_drawing(path, input_unit),
         };
@@ -886,11 +978,18 @@ fn load_tab(
         },
         folder,
         core: build_tab_core(drawing, old, uploaded),
+        parsed: OnceLock::new(),
     })
 }
 
-/// The drawings below `dir`. Links that lead out of it are not followed.
-fn local_folder(dir: &Path, input_unit: Option<Unit>) -> Result<FolderState> {
+/// The drawings below `dir`. Links that lead out of it are not followed. What a drawing names
+/// outside itself is read from anywhere inside `root_scope`, as it is when the drawing opens as
+/// a tab.
+fn local_folder(
+    dir: &Path,
+    input_unit: Option<Unit>,
+    root_scope: &PathScope,
+) -> Result<FolderState> {
     let scope = PathScope::new(dir, true)?;
     let root = scope.root().unwrap_or(dir);
     let files = collect_cad_files_in_scope(root, &scope)?;
@@ -905,41 +1004,40 @@ fn local_folder(dir: &Path, input_unit: Option<Unit>) -> Result<FolderState> {
         name if name.is_empty() => dir.display().to_string(),
         name => name,
     };
-    let entries = files.iter().map(entry).collect();
-    let mut folder = load_folder(label, false, entries, input_unit);
+    let mut folder = FolderState::unread(label, false, files.iter().map(entry).collect());
     folder.plot_styles = read_dir_sidecars(root);
-    Ok(folder)
+    Ok(load_folder(folder, |_, path, _| {
+        load_drawing_in_scope(path, input_unit, root_scope)
+    }))
 }
 
-/// Read every drawing once, on all cores, for its attributes and its texts.
+/// Read every drawing of `folder` once with `load`, on all cores, for its attributes and its
+/// texts. `load` gets the folder, and the path and the name of the drawing.
 fn load_folder(
-    label: String,
-    uploaded: bool,
-    files: Vec<FolderEntry>,
-    input_unit: Option<Unit>,
+    mut folder: FolderState,
+    load: impl Fn(&FolderState, &Path, &str) -> Result<Drawing> + Sync,
 ) -> FolderState {
-    let named: Vec<(PathBuf, String)> = files
+    let named: Vec<(PathBuf, String)> = folder
+        .files
         .iter()
         .map(|file| (file.path.clone(), file.name.clone()))
         .collect();
-    let (read, errors) = map_named_cad_files(&named, input_unit, |name, drawing| {
-        (
-            drawing_attr_rows(name, drawing),
-            collect_drawing_texts(name, drawing),
-        )
-    });
+    let (read, errors) = map_named_cad_files(
+        &named,
+        |path, name| load(&folder, path, name),
+        |name, drawing| {
+            (
+                drawing_attr_rows(name, drawing),
+                collect_drawing_texts(name, drawing),
+            )
+        },
+    );
     let (rows, texts): (Vec<_>, Vec<_>) = read.into_iter().unzip();
     let rows = rows.into_iter().flatten().collect();
-    FolderState {
-        label,
-        uploaded,
-        attrs: group_attr_rows(files.len(), rows, errors.clone()),
-        texts: texts.into_iter().flatten().collect(),
-        errors,
-        files,
-        sidecars: HashMap::new(),
-        plot_styles: Vec::new(),
-    }
+    folder.attrs = group_attr_rows(folder.files.len(), rows, errors.clone());
+    folder.texts = texts.into_iter().flatten().collect();
+    folder.errors = errors;
+    folder
 }
 
 fn workspace_json(state: &WorkspaceState) -> Value {
@@ -1138,7 +1236,8 @@ async fn post_swap(
 }
 
 /// Read the drawings of a tab again as drawn in the `unit` of the JSON body (`mm`, `cm`, `m`,
-/// `in`, or `ft`), and answer its new `/api/info`. The tab keeps its id, and with it its markup.
+/// `in`, or `ft`), and answer its new `/api/info`. The tab keeps its id, and with it its markup,
+/// and it keeps its edits.
 async fn post_unit(
     State(ws): State<Arc<Workspace>>,
     UrlPath(id): UrlPath<String>,
@@ -1151,6 +1250,10 @@ async fn post_unit(
     let loader = ws.clone();
     let mut tab = blocking(move || {
         let (tab, old) = (&original, original.old_path.as_deref());
+        // An edited drawing is no longer the one its file holds.
+        if let Some(edit) = &tab.core.edit {
+            return Ok(tab.edited(edit.clone(), Some(unit), &loader.scope));
+        }
         let (uploaded, folder) = (tab.core.uploaded, tab.folder.clone());
         load_tab(&tab.path, old, uploaded, Some(unit), &loader.scope, folder).map_err(bad_request)
     })
@@ -1388,6 +1491,122 @@ async fn get_pick(
     };
     let hit = blocking(pick).await?;
     Ok(Json(json!({ "hit": hit })))
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+/// The tab an edit or a selection is for, and the layout the page shows of it.
+#[derive(Debug, Deserialize)]
+struct EditTarget {
+    tab: Option<String>,
+    layout: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EditBody {
+    ops: Vec<EditOp>,
+}
+
+/// Run `step` on the edit session of a tab and show its document in the tab from then on. The
+/// tab keeps its id, its unit, and what it names in its folder or beside it.
+async fn edit_tab(
+    ws: Arc<Workspace>,
+    target: EditTarget,
+    step: impl FnOnce(&mut EditSession) -> Result<EditSummary> + Send + 'static,
+) -> Api<Json<EditSummary>> {
+    let original = ws.editable(&target)?;
+    let (id, loader) = (original.id.clone(), ws.clone());
+    let (tab, summary) = blocking(move || {
+        let mut edit = original.session().map_err(bad_request)?;
+        let summary = step(&mut edit).map_err(bad_request)?;
+        Ok((original.edited(edit, original.unit, &loader.scope), summary))
+    })
+    .await?;
+    let mut state = ws.write();
+    // The tab may have been closed while its drawing was read again.
+    let Some(at) = state.tabs.iter().position(|tab| tab.id == id) else {
+        return Err(ApiError::not_found(format!("no tab {id}")));
+    };
+    state.tabs[at] = Arc::new(tab);
+    Ok(Json(summary))
+}
+
+/// Apply the `ops` of the JSON body to the Model Space of a tab as one undo step, or none of them.
+async fn post_edit(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+    Json(EditBody { ops }): Json<EditBody>,
+) -> Api<Json<EditSummary>> {
+    edit_tab(ws, target, move |edit| edit.apply_batch(&ops)).await
+}
+
+async fn post_edit_undo(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+) -> Api<Json<EditSummary>> {
+    edit_tab(ws, target, EditSession::undo).await
+}
+
+async fn post_edit_redo(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+) -> Api<Json<EditSummary>> {
+    edit_tab(ws, target, EditSession::redo).await
+}
+
+/// The object snap of a cursor in Model Space, or `null`.
+async fn get_snap(
+    State(ws): State<Arc<Workspace>>,
+    Query(TabParam { tab }): Query<TabParam>,
+    Query(params): Query<SnapParams>,
+) -> Api<Json<Value>> {
+    let tab = ws.tab(tab.as_deref())?;
+    let snap = move || snap_json(&tab.core.drawing, &params).map_err(ApiError::bad_request);
+    Ok(Json(blocking(snap).await?))
+}
+
+/// The top-level entities a selection box takes, with their grips. A tab need not be edited yet.
+async fn get_select_box(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+    Query(params): Query<BoxParams>,
+) -> Api<Json<Value>> {
+    let tab = ws.editable(&target)?;
+    let select = move || {
+        let edit = tab.session().map_err(bad_request)?;
+        select_box_json(&tab.core.drawing, &edit, &params).map_err(ApiError::bad_request)
+    };
+    Ok(Json(blocking(select).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct HandleParam {
+    handle: String,
+}
+
+/// The grips of one top-level entity. A tab need not be edited yet.
+async fn get_grips(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+    Query(HandleParam { handle }): Query<HandleParam>,
+) -> Api<Json<Value>> {
+    let tab = ws.editable(&target)?;
+    let grips = move || {
+        let edit = tab.session().map_err(bad_request)?;
+        grips_json(&edit, &handle).map_err(ApiError::bad_request)
+    };
+    Ok(Json(blocking(grips).await?))
+}
+
+/// The entities of Model Space that the query keeps, a page at a time.
+async fn get_query(
+    State(ws): State<Arc<Workspace>>,
+    Query(TabParam { tab }): Query<TabParam>,
+    Query(filter): Query<EntityQuery>,
+) -> Api<Json<Value>> {
+    let tab = ws.tab(tab.as_deref())?;
+    let query = move || Ok(query_entities(&tab.core.drawing, &filter));
+    Ok(Json(blocking(query).await?))
 }
 
 #[derive(Debug, Deserialize)]

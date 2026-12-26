@@ -66,16 +66,16 @@ where
         .iter()
         .map(|path| (path.clone(), path.display().to_string()))
         .collect();
-    map_named_cad_files(&named, input_unit, |_, drawing| {
-        f(&drawing.source_path, drawing)
-    })
+    let load = |path: &Path, _: &str| load_drawing(path, input_unit);
+    map_named_cad_files(&named, load, |_, drawing| f(&drawing.source_path, drawing))
 }
 
-/// [`map_cad_files`] over `(path, name)` pairs. `f` and the errors get the name, and an error
+/// [`map_cad_files`] over `(path, name)` pairs, each read by `load`, which is where the XREFs
+/// and images a drawing names are looked for. `f` and the errors get the name, and an error
 /// message says the name wherever it would say the path.
 pub fn map_named_cad_files<T, F>(
     entries: &[(PathBuf, String)],
-    input_unit: Option<Unit>,
+    load: impl Fn(&Path, &str) -> Result<Drawing> + Sync,
     f: F,
 ) -> (Vec<T>, Vec<FileError>)
 where
@@ -93,7 +93,7 @@ where
             let Some((path, name)) = entries.get(i) else {
                 return done;
             };
-            let result = load_drawing(path, input_unit).map(|drawing| f(name, &drawing));
+            let result = load(path, name).map(|drawing| f(name, &drawing));
             done.push((i, result));
         }
     };

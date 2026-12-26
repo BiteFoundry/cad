@@ -515,6 +515,11 @@ type Part<'a> = (&'a str, Option<&'a str>, &'a [u8]);
 impl Server {
     /// Serve `file` with its directory as `--root`.
     fn start(file: &Path) -> Self {
+        Self::start_in(file, file.parent().unwrap())
+    }
+
+    /// Serve `file`, a drawing or a folder of them, with `root` as `--root`.
+    fn start_in(file: &Path, root: &Path) -> Self {
         let runtime = Runtime::new().unwrap();
         let args = ServeArgs {
             file: Some(file.to_path_buf()),
@@ -522,7 +527,7 @@ impl Server {
             input_unit: None,
             port: 0,
             open: false,
-            root: file.parent().unwrap().to_path_buf(),
+            root: root.to_path_buf(),
             mcp_allow_write: false,
         };
         let (addr, token, _task) = runtime.block_on(start_test_server(args)).unwrap();
@@ -694,16 +699,32 @@ fn an_image_beside_its_drawing_is_drawn_printed_and_served() {
 
 /// A drawing that names `refsA.dxf` below its directory and `..outside.dxf` above it.
 fn host_dxf() -> Vec<u8> {
-    dxf("0 SECTION\n2 BLOCKS
-        0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 refs\\A.dxf
+    host_naming("refs\\A.dxf", "..\\outside.dxf")
+}
+
+/// A drawing that shows the drawings at the paths `a` and `out` as the XREFs A and OUT.
+fn host_naming(a: &str, out: &str) -> Vec<u8> {
+    dxf(&format!(
+        "0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 {a}
         0 ENDBLK\n8 0
-        0 BLOCK\n8 0\n2 OUT\n70 4\n10 0\n20 0\n1 ..\\outside.dxf
+        0 BLOCK\n8 0\n2 OUT\n70 4\n10 0\n20 0\n1 {out}
         0 ENDBLK\n8 0
         0 ENDSEC
         0 SECTION\n2 ENTITIES
         0 INSERT\n5 10\n8 0\n2 A\n10 50\n20 0
         0 INSERT\n5 12\n8 0\n2 OUT\n10 0\n20 0
-        0 ENDSEC\n0 EOF")
+        0 ENDSEC\n0 EOF"
+    ))
+}
+
+/// A drawing of the one text `note`.
+fn note_dxf(note: &str) -> Vec<u8> {
+    dxf(&format!(
+        "0 SECTION\n2 ENTITIES
+        0 TEXT\n5 25\n8 0\n10 5\n20 5\n40 2.5\n1 {note}
+        0 ENDSEC\n0 EOF"
+    ))
 }
 
 /// A line of the color index 1 on `layer`, from (0, 10) to (0, 90).
@@ -830,6 +851,49 @@ fn serve_reads_xrefs_inside_its_root_and_takes_plot_styles_and_fonts() {
     );
     let junk = server.send("POST", "/api/fonts/shx?name=junk.shx", &[], b"junk");
     assert_eq!(junk.status, 400);
+}
+
+#[test]
+fn a_served_folder_is_searched_through_the_xrefs_of_its_drawings() {
+    // On disk: the folder that is served is below the root, the drawing its host shows is beside
+    // it inside the root, and one more is above the root.
+    let outer = scratch("folder_xref");
+    let (root, site) = (outer.join("root"), outer.join("root").join("site"));
+    fs::create_dir_all(&site).unwrap();
+    fs::create_dir_all(root.join("shared")).unwrap();
+    let host = host_naming("..\\shared\\A.dxf", "..\\..\\outside.dxf");
+    fs::write(site.join("host.dxf"), host).unwrap();
+    fs::write(root.join("shared").join("A.dxf"), note_dxf("WALL TYPE 3")).unwrap();
+    fs::write(outer.join("outside.dxf"), note_dxf("SECRET NOTE")).unwrap();
+    let server = Server::start_in(&site, &root);
+    let found = |query: &str| {
+        let found = server.get(&format!("/api/grep?scope=folder&q={query}"));
+        assert_eq!(found.status, 200, "{:?}", found.json());
+        let found = found.json();
+        assert_eq!(found["errors"], json!([]));
+        let matches = found["matches"].as_array().unwrap().iter();
+        let files: Vec<Value> = matches.map(|m| m["file"].clone()).collect();
+        files
+    };
+    // The text of the XREF is found in the drawing that shows it.
+    assert_eq!(found("wall%20type"), ["host.dxf"]);
+    assert_eq!(found("secret"), [] as [&str; 0]);
+
+    // Sent by the browser: the XREF is among the files of the folder, and has the text too.
+    let (host, wall) = (host_dxf(), note_dxf("WALL TYPE 3"));
+    let opened = server.multipart(
+        "/api/open",
+        &[
+            ("mode", None, b"folder"),
+            ("paths", None, b"site/host.dxf"),
+            ("files", Some("host.dxf"), &host),
+            ("paths", None, b"site/refs/A.dxf"),
+            ("files", Some("A.dxf"), &wall),
+        ],
+    );
+    assert_eq!(opened.status, 200, "{:?}", opened.json());
+    assert_eq!(found("wall%20type"), ["site/host.dxf", "site/refs/A.dxf"]);
+    assert_eq!(found("secret"), [] as [&str; 0]);
 }
 
 // ── SHX text ────────────────────────────────────────────────────────────────

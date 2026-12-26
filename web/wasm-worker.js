@@ -110,6 +110,25 @@ async function answer({ method, path, headers, body, parts }) {
     const [mode, layers] = [query.get("mode"), query.get("layers")];
     return json(engine.pick_json(tab, number("x"), number("y"), number("tol"), mode, layers, query.get("layout")));
   }
+  const optional = (name) => (query.get(name) != null ? number(name) : undefined);
+  if (at === "POST /api/edit") return json(engine.edit_json(tab, query.get("layout"), body ?? ""));
+  if (at === "POST /api/edit/undo") return json(engine.edit_undo(tab, query.get("layout")));
+  if (at === "POST /api/edit/redo") return json(engine.edit_redo(tab, query.get("layout")));
+  if (at === "GET /api/snap") {
+    const [modes, layers] = [query.get("modes"), query.get("layers")];
+    const last = [optional("last_x"), optional("last_y")];
+    return json(engine.snap_json(tab, number("x"), number("y"), number("tol"), modes, ...last, layers));
+  }
+  if (at === "GET /api/select-box") {
+    const view = new Float64Array(["min_x", "min_y", "max_x", "max_y"].map(number));
+    const crossing = query.get("crossing") === "1";
+    return json(engine.select_box_json(tab, view, crossing, query.get("layers"), query.get("layout")));
+  }
+  if (at === "GET /api/grips") return json(engine.grips_json(tab, query.get("handle") ?? "", query.get("layout")));
+  if (at === "GET /api/query") {
+    const [layer, kind, text] = ["layer", "kind", "text"].map((name) => query.get(name));
+    return json(engine.query_json(tab, layer, kind, text, query.get("bbox"), optional("limit"), optional("offset")));
+  }
   if (at === "GET /api/plot-style") {
     return json(JSON.stringify({ plot_styles: JSON.parse(engine.workspace_json()).plot_styles ?? [] }));
   }
@@ -122,7 +141,6 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "GET /api/attrs") return json(engine.attrs_json(query.get("scope"), tab));
   if (at === "GET /api/grep") return json(engine.grep_json(query.get("q") ?? "", query.get("scope"), tab));
   if (at === "GET /api/table") {
-    const optional = (name) => (query.get(name) != null ? number(name) : undefined);
     return json(engine.table_json(tab, number("table"), optional("offset"), optional("limit")));
   }
   if (at === "GET /api/markup") return json(engine.get_markup(tab));

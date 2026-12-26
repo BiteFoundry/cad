@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bitefoundry_mcp::{
@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::batch::collect_cad_files_in_scope;
 use crate::diff::{DiffOptions, LayerDelta, diff_drawings};
+use crate::edit::{EditOp, EditSession};
 use crate::geom;
 use crate::grep::grep_files;
 use crate::lint::{LintOptions, lint_drawing, load_lint_rules, write_lint_xlsx};
@@ -34,7 +35,7 @@ use crate::load::load_drawing;
 use crate::markup::{
     Defect, DefectGeometry, append_defect, load_markup, lock_path_for, sidecar_path_for,
 };
-use crate::model::{Drawing, EntityKind, Unit};
+use crate::model::{Drawing, Unit};
 use crate::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
 use crate::render::{
     PngOptions, RenderTheme, render_diff_png, render_drawing_png, write_drawing_svg,
@@ -47,13 +48,31 @@ use crate::tables::{ExtractedTable, extract_tables, write_tables_xlsx};
 use crate::takeoff::{
     TakeoffOptions, compute_takeoff, diff_takeoff, write_diff_xlsx, write_takeoff_xlsx,
 };
-use crate::workspace::table_page_json;
+use crate::workspace::{EntityQuery, query_entities, table_page_json};
 
 const DEFAULT_LIMIT: usize = 50;
 /// Rows per detail list of `cad_diff`, largest changes first, so the lists fit one response together.
 const DIFF_ROWS: usize = 20;
 const LEAF_TYPES: [&str; 9] = [
     "LINE", "POLYLINE", "CIRCLE", "ARC", "ELLIPSE", "SPLINE", "HATCH", "TEXT", "MTEXT",
+];
+/// The `op` of each [`EditOp`].
+const EDIT_OPS: [&str; 15] = [
+    "add_line",
+    "add_polyline",
+    "add_rect",
+    "add_circle",
+    "add_arc",
+    "add_text",
+    "move",
+    "copy",
+    "rotate",
+    "scale",
+    "mirror",
+    "erase",
+    "set_layer",
+    "edit_text",
+    "move_grip",
 ];
 
 /// What a tool call that succeeded looked at, for the people watching the `cad serve` viewer.
@@ -290,7 +309,8 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         McpToolDef::read_only(
             "cad_query",
             "List drawing entities, including those inside blocks, filtered by layer, type, text, \
-             or bounding box. Page with limit and offset.",
+             or bounding box. Each has its own handle and the edit_handle that cad_edit takes. \
+             Page with limit and offset.",
             schema(
                 &["file"],
                 json!({
@@ -490,6 +510,38 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::write(
+            "cad_edit",
+            "Draw in and modify the Model Space of a drawing, and write the result as a new DXF \
+             file. The drawing itself is never changed. The operations are applied in order, all \
+             or none. A modify operation names entities by the edit_handle of cad_query.",
+            schema(
+                &["file", "output", "operations"],
+                json!({
+                    "file": file(),
+                    "output": text("New .dxf path inside the server root; a file that exists is \
+                                    refused"),
+                    "operations": {
+                        "type": "array", "minItems": 1,
+                        "description": "Coordinates in drawing units, angles in degrees, layer \
+                            optional (default 0, created when new): \
+                            add_line{layer,x1,y1,x2,y2} add_polyline{layer,points:[[x,y]],closed} \
+                            add_rect{layer,x,y,w,h} add_circle{layer,cx,cy,r} \
+                            add_arc{layer,cx,cy,r,start_deg,end_deg} \
+                            add_text{layer,x,y,height,rotation_deg,text} move{handles,dx,dy} \
+                            copy{handles,dx,dy} rotate{handles,cx,cy,angle_deg} \
+                            scale{handles,cx,cy,factor} mirror{handles,x1,y1,x2,y2,keep_source} \
+                            erase{handles} set_layer{handles,layer} edit_text{handle,text,height} \
+                            move_grip{handle,grip_index,x,y}",
+                        "items": {
+                            "type": "object", "required": ["op"],
+                            "properties": { "op": { "type": "string", "enum": EDIT_OPS } },
+                        },
+                    },
+                    "input_unit": unit(),
+                }),
+            ),
+        ),
     ];
     if live {
         tools.push(McpToolDef::read_only(
@@ -577,6 +629,7 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_markup_add" => markup_add(call)?,
         "cad_export" => export(call)?,
         "cad_sanitize" => sanitize(call)?,
+        "cad_edit" => edit(call)?,
         "cad_focus" => focus(call)?,
         _ => return Err(McpError::unknown_tool(name)),
     };
@@ -717,56 +770,25 @@ fn info(call: &Call) -> McpResult<Value> {
 }
 
 fn query(call: &Call) -> McpResult<Value> {
-    let layer = call.args.optional_str("layer")?;
     let entity_type = call.parsed("entity_type", |raw| {
         LEAF_TYPES.into_iter().find(|t| t.eq_ignore_ascii_case(raw))
     })?;
-    let needle = call.args.optional_str("text_contains")?;
-    let needle = needle.map(|s| s.to_lowercase());
     let (limit, offset) = call.page()?;
+    let filter = EntityQuery {
+        layer: call.args.optional_str("layer")?,
+        kind: entity_type.map(str::to_owned),
+        text: call.args.optional_str("text_contains")?,
+        bbox: call.bbox()?,
+        limit: Some(limit),
+        offset: Some(offset),
+    };
     let file = call.path("file")?;
-    let d = call.load(&file)?;
-
-    let mut total = 0;
-    let mut entities = Vec::new();
-    let mut first = None;
-    walk_filtered(&d, layer.as_deref(), call.bbox()?, &mut |leaf| {
-        let kind = &leaf.entity.kind;
-        let text = match kind {
-            EntityKind::Text { content, .. } => Some(content),
-            _ => None,
-        };
-        let is_match = entity_type.is_none_or(|t| t == kind.type_name())
-            && needle
-                .as_ref()
-                .is_none_or(|n| text.is_some_and(|t| t.to_lowercase().contains(n)));
-        if !is_match {
-            return;
-        }
-        if total >= offset && entities.len() < limit {
-            first.get_or_insert(leaf.world_bbox);
-            let mut row = json!({
-                "handle": format!("{:X}", leaf.entity.handle),
-                "type": kind.type_name(),
-                "layer": leaf.style.layer,
-                "bbox": corners(leaf.world_bbox),
-            });
-            if let Some(text) = text {
-                row["text"] = json!(text);
-            }
-            entities.push(row);
-        }
-        total += 1;
-    });
-    call.saw(Some(&file), "", first, format!("{total} entities matched"));
-    Ok(json!({
-        "unit": d.unit.short_name(),
-        "total_matched": total,
-        "returned": entities.len(),
-        "offset": offset,
-        "has_more": has_more(offset, limit, total),
-        "entities": entities,
-    }))
+    let output = query_entities(&call.load(&file)?, &filter);
+    let first: Option<[f64; 4]> = Deserialize::deserialize(&output["entities"][0]["bbox"]).ok();
+    let first = first.map(|[x0, y0, x1, y1]| Aabb::new(x0, y0, x1, y1));
+    let seen = format!("{} entities matched", output["total_matched"]);
+    call.saw(Some(&file), "", first, seen);
+    Ok(output)
 }
 
 fn measure(call: &Call) -> McpResult<Value> {
@@ -1282,6 +1304,43 @@ fn sanitize(call: &Call) -> McpResult<Value> {
     let name = output.file_name().unwrap_or_default().to_string_lossy();
     call.saw(Some(&file), "", None, format!("sanitized copy {name}"));
     Ok(json!(report))
+}
+
+fn edit(call: &Call) -> McpResult<Value> {
+    let ops: Vec<EditOp> = call.required("operations")?;
+    call.unit("input_unit")?;
+    let file = call.path("file")?;
+    let output = call.path("output")?;
+    // No file is ever replaced: not the drawing, and not another one.
+    let is_dxf = output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
+    if !is_dxf || output.exists() {
+        let shown = output.display();
+        return Err(McpError::invalid_params(format!(
+            "'output': {shown} must be a new .dxf file"
+        )));
+    }
+    let bytes = std::fs::read(&file);
+    let bytes = bytes.map_err(|e| failed(anyhow!("cannot read {}: {e}", file.display())))?;
+    let mut session = EditSession::from_bytes(&file.to_string_lossy(), &bytes).map_err(failed)?;
+    let summary = session.apply_batch(&ops).map_err(failed)?;
+    let dxf = session.export_dxf_bytes().map_err(failed)?;
+    write_atomic_no_follow(&output, &dxf).map_err(|e| failed(e.into()))?;
+    let name = output.file_name().unwrap_or_default().to_string_lossy();
+    call.saw(
+        Some(&file),
+        "Model",
+        summary.bbox,
+        format!("edited copy {name}"),
+    );
+    Ok(json!({
+        "output": output,
+        "created_handles": summary.created_handles,
+        "modified_handles": summary.modified_handles,
+        "removed_handles": summary.removed_handles,
+        "bbox": summary.bbox,
+    }))
 }
 
 // ── Viewer tool ─────────────────────────────────────────────────────────────

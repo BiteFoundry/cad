@@ -1,12 +1,14 @@
 //! The in-memory workspace answers as the HTTP API of `cad serve` does: tabs, same-named
 //! revisions, a folder sent file by file, viewport and pick, attributes and search, markup ETags,
-//! field photos, a registered font, the twelve exports, and the rows of a table.
+//! field photos, a registered font, the twelve exports, the rows of a table, and the edits of a
+//! drawing with its snaps, selections, and grips.
 
 use std::fmt::Debug;
 use std::fs;
 use std::io::Cursor;
 
 use cad::spatial::Aabb;
+use cad::workspace::{BoxParams, EntityQuery, SnapParams};
 use cad_wasm::{MemError, MemWorkspace, WasmEngine, export_file_type};
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
 use serde_json::json;
@@ -1241,4 +1243,351 @@ fn diff_info_exposes_per_layer_counts_and_takeoff_deltas() {
             .iter()
             .any(|row| row.get("delta_length").is_some() && row.get("delta_area").is_some())
     );
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+/// In millimeters: the block TAG of one line placed at (10, 10), a long line B5 that B6 crosses
+/// at (30, 0), a circle, a quarter arc, and a text on NOTES.
+const EDIT_PLAN: &str = "0 SECTION\n2 HEADER\n9 $ACADVER\n1 AC1015\n9 $INSUNITS\n70 4\n0 ENDSEC
+    0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 1
+    0 LAYER\n2 NOTES\n70 0\n62 3\n6 CONTINUOUS
+    0 ENDTAB\n0 ENDSEC
+    0 SECTION\n2 BLOCKS
+    0 BLOCK\n8 0\n2 TAG\n70 0\n10 0\n20 0
+    0 LINE\n5 A1\n8 0\n10 0\n20 0\n11 4\n21 0
+    0 ENDBLK\n8 0
+    0 ENDSEC
+    0 SECTION\n2 ENTITIES
+    0 INSERT\n5 B1\n8 0\n2 TAG\n10 10\n20 10
+    0 LINE\n5 B5\n8 0\n10 0\n20 0\n11 100\n21 0
+    0 LINE\n5 B6\n8 0\n10 30\n20 -10\n11 30\n21 30
+    0 CIRCLE\n5 C1\n8 0\n10 200\n20 0\n40 10
+    0 ARC\n5 C2\n8 0\n10 300\n20 0\n40 10\n50 0\n51 90
+    0 TEXT\n5 D1\n8 NOTES\n10 0\n20 100\n40 2.5\n1 NOTE-1
+    0 ENDSEC\n0 EOF";
+
+fn layer_names(ws: &MemWorkspace, tab: &str) -> Vec<String> {
+    let info = ws.info_json(Some(tab)).unwrap();
+    let layers = info["layers"].as_array().unwrap().iter();
+    layers
+        .map(|layer| layer["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn draw_on_new(ws: &mut MemWorkspace, tab: &str) -> serde_json::Value {
+    let ops = json!({ "ops": [
+        { "op": "add_line", "layer": "NEW", "x1": 0, "y1": 50, "x2": 10, "y2": 50 },
+    ]});
+    ws.edit(Some(tab), None, &ops.to_string()).unwrap()
+}
+
+#[test]
+fn a_tab_is_snapped_selected_and_edited_as_cad_serve_does() {
+    let plan = dxf(EDIT_PLAN);
+    let mut ws = MemWorkspace::default();
+    let id = open(&mut ws, "plan.dxf", &plan);
+    let tab = Some(id.as_str());
+    let content_key = ws.info_json(tab).unwrap()["content_key"].clone();
+    let etag = create_markup(&mut ws, &id, &markup("plan.dxf", "before the edit", None));
+
+    // Object snap, one mode at a time, and every mode when none is named.
+    let snap = |x: f64, y: f64, modes: Option<&str>, last: Option<(f64, f64)>| SnapParams {
+        x,
+        y,
+        tol: 1.0,
+        modes: modes.map(str::to_owned),
+        last_x: last.map(|last| last.0),
+        last_y: last.map(|last| last.1),
+        layers: None,
+    };
+    let hit = |x: f64, y: f64, kind: &str| json!({ "x": x, "y": y, "kind": kind });
+    for (params, expected) in [
+        (snap(99.6, 0.3, Some("end"), None), hit(100.0, 0.0, "end")),
+        (snap(50.3, 0.2, Some("mid"), None), hit(50.0, 0.0, "mid")),
+        (
+            snap(200.3, 0.2, Some("center"), None),
+            hit(200.0, 0.0, "center"),
+        ),
+        (snap(30.2, 0.3, Some("int"), None), hit(30.0, 0.0, "int")),
+        (
+            snap(80.3, 0.2, Some("perp"), Some((80.0, 50.0))),
+            hit(80.0, 0.0, "perp"),
+        ),
+        (
+            snap(200.2, 10.3, Some("quad"), None),
+            hit(200.0, 10.0, "quad"),
+        ),
+        (
+            snap(0.3, 100.2, Some("node"), None),
+            hit(0.0, 100.0, "node"),
+        ),
+        (
+            snap(70.0, 0.4, Some("nearest"), None),
+            hit(70.0, 0.0, "nearest"),
+        ),
+        (snap(99.6, 0.3, None, None), hit(100.0, 0.0, "end")),
+        (snap(70.0, 40.0, None, None), json!(null)),
+    ] {
+        assert_eq!(ws.snap_json(tab, &params).unwrap(), expected, "{params:?}");
+    }
+    assert_eq!(
+        status(ws.snap_json(tab, &snap(0.0, 0.0, Some("tangent"), None))),
+        400
+    );
+    assert_eq!(
+        status(ws.snap_json(tab, &snap(f64::NAN, 0.0, None, None))),
+        400
+    );
+
+    // Before any edit: a window, a crossing box, a block by its INSERT, and the grips of a line.
+    let area = |[min_x, min_y, max_x, max_y]: [f64; 4], crossing: u8| BoxParams {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        crossing,
+        layers: None,
+    };
+    let along = [-1.0, -1.0, 101.0, 1.0];
+    let line = json!([
+        { "index": 0, "kind": "endpoint", "x": 0.0, "y": 0.0 },
+        { "index": 1, "kind": "endpoint", "x": 100.0, "y": 0.0 },
+        { "index": 2, "kind": "midpoint", "x": 50.0, "y": 0.0 },
+    ]);
+    let window = ws.select_box_json(tab, None, &area(along, 0)).unwrap();
+    assert_eq!(
+        window,
+        json!({ "handles": ["B5"], "grips": { "B5": line } })
+    );
+    let crossing = ws.select_box_json(tab, None, &area(along, 1)).unwrap();
+    assert_eq!(crossing["handles"], json!(["B5", "B6"]));
+    let block = area([9.0, 9.0, 15.0, 11.0], 0);
+    let block = ws.select_box_json(tab, Some("Model"), &block).unwrap();
+    let placed = json!({ "B1": [{ "index": 0, "kind": "insert", "x": 10.0, "y": 10.0 }] });
+    assert_eq!(block, json!({ "handles": ["B1"], "grips": placed }));
+    let grips = ws.grips_json(tab, None, "B5").unwrap();
+    assert_eq!(grips, json!({ "handle": "B5", "grips": line }));
+    assert_eq!(status(ws.grips_json(tab, None, "A1")), 400);
+    let picked = ws
+        .pick_json(tab, 12.0, 10.2, 1.0, None, None, None)
+        .unwrap();
+    let picked = (&picked["hit"]["handle"], &picked["hit"]["edit_handle"]);
+    assert_eq!(picked, (&json!("A1"), &json!("B1")));
+    let lines = EntityQuery {
+        kind: Some("line".to_owned()),
+        limit: Some(1),
+        ..EntityQuery::default()
+    };
+    let lines = ws.query_json(tab, None, lines).unwrap();
+    let row = json!({
+        "handle": "A1", "edit_handle": "B1", "type": "LINE", "layer": "0",
+        "bbox": [10.0, 10.0, 14.0, 10.0],
+    });
+    let page = json!({
+        "unit": "mm", "total_matched": 3, "returned": 1, "offset": 0, "has_more": true,
+        "entities": [row],
+    });
+    assert_eq!(lines, page);
+    let boxed = ws.query_json(tab, Some("190,-10,210,10"), EntityQuery::default());
+    assert_eq!(boxed.unwrap()["entities"][0]["handle"], "C1");
+    assert_eq!(
+        status(ws.query_json(tab, Some("1,2,x,4"), EntityQuery::default())),
+        400
+    );
+    let export =
+        |ws: &MemWorkspace| ws.export_bytes("modified_dxf", None, tab, NOW, None, None, None);
+    assert_eq!(status(export(&ws)), 400);
+    assert_eq!(status(ws.edit_undo(tab, None)), 400);
+
+    // An edit shows at once, in a tab that keeps its id, its content key, and its markup.
+    let summary = draw_on_new(&mut ws, &id);
+    let drawn = summary["created_handles"][0].as_str().unwrap().to_owned();
+    let state = |summary: &serde_json::Value| {
+        ["dirty", "can_undo", "can_redo"].map(|key| summary[key].as_bool().unwrap())
+    };
+    assert_eq!(state(&summary), [true, true, false]);
+    let bounds = json!({ "min_x": 0.0, "min_y": 50.0, "max_x": 10.0, "max_y": 50.0 });
+    assert_eq!(summary["bbox"], bounds);
+    assert_eq!(layer_names(&ws, &id), ["0", "NEW", "NOTES"]);
+    let kept = |ws: &MemWorkspace| {
+        let info = ws.info_json(tab).unwrap();
+        (info["tab_id"].clone(), info["content_key"].clone())
+    };
+    assert_eq!(kept(&ws), (json!(id), content_key.clone()));
+    assert_eq!(ws.get_markup(tab).unwrap()["etag"], etag);
+    assert_eq!(
+        ws.grips_json(tab, None, &drawn).unwrap()["grips"][1]["x"],
+        10.0
+    );
+    assert_eq!(
+        state(&ws.edit_undo(tab, None).unwrap()),
+        [true, false, true]
+    );
+    assert_eq!(layer_names(&ws, &id), ["0", "NOTES"]);
+    assert_eq!(status(ws.grips_json(tab, None, &drawn)), 400);
+    assert_eq!(
+        state(&ws.edit_redo(tab, None).unwrap()),
+        [true, true, false]
+    );
+    assert_eq!(status(ws.edit_redo(tab, None)), 400);
+    assert_eq!(layer_names(&ws, &id), ["0", "NEW", "NOTES"]);
+    // A batch with an operation that fails, and a body that is no batch, change nothing.
+    let failing = json!({ "ops": [
+        { "op": "add_circle", "cx": 0, "cy": 0, "r": 1 },
+        { "op": "erase", "handles": ["FFFF"] },
+    ]});
+    let failed = ws.edit(tab, None, &failing.to_string()).unwrap_err();
+    assert_eq!(failed.status, 400);
+    assert!(failed.message.contains("FFFF"), "{failed:?}");
+    assert_eq!(status(ws.edit(tab, None, "{}")), 400);
+    assert_eq!(layer_names(&ws, &id), ["0", "NEW", "NOTES"]);
+
+    // Another unit reads the edited drawing again, and the edits stay.
+    assert_eq!(ws.set_tab_unit(&id, "m").unwrap()["unit"], "m");
+    assert_eq!(layer_names(&ws, &id), ["0", "NEW", "NOTES"]);
+    assert_eq!(kept(&ws), (json!(id), content_key));
+    assert_eq!(ws.info_json(tab).unwrap()["unit"], "m");
+
+    // The edited drawing is exported as a DXF file that reads back with the edit in it.
+    let file_type = json!({ "extension": "dxf", "content_type": "application/dxf" });
+    assert_eq!(export_file_type("modified_dxf").unwrap(), file_type);
+    let exported = export(&ws).unwrap();
+    let reread = cad::load::load_drawing_bytes("out.dxf", &exported, None).unwrap();
+    assert!(reread.layers.contains_key("NEW"));
+    assert_eq!(reread.entities.len(), 7);
+
+    // Only one drawing, in Model Space, is edited or selected.
+    let diff = ws
+        .open_diff("plan.dxf", &plan, "plan.dxf", &exported)
+        .unwrap();
+    let diff = diff["opened_tab"].as_str().unwrap().to_owned();
+    for (tab, layout) in [(diff.as_str(), None), (id.as_str(), Some("Sheet"))] {
+        let tab = Some(tab);
+        assert_eq!(status(ws.edit(tab, layout, &failing.to_string())), 400);
+        assert_eq!(status(ws.edit_undo(tab, layout)), 400);
+        assert_eq!(status(ws.edit_redo(tab, layout)), 400);
+        assert_eq!(
+            status(ws.select_box_json(tab, layout, &area(along, 0))),
+            400
+        );
+        assert_eq!(status(ws.grips_json(tab, layout, "B5")), 400);
+    }
+    assert_eq!(status(ws.edit_undo(Some("t9"), None)), 404);
+
+    // The engine of the page gives the same answers as text.
+    let mut engine = WasmEngine::new();
+    engine.open_file("plan.dxf", &plan).unwrap();
+    let t1 = || Some("t1".to_owned());
+    let text = engine.grips_json(t1(), "B5", None).unwrap();
+    assert_eq!(text, grips.to_string());
+    let text = engine.select_box_json(t1(), &along, false, None, None);
+    assert_eq!(text.unwrap(), window.to_string());
+    let text = engine.snap_json(t1(), 80.3, 0.2, 1.0, None, Some(80.0), Some(50.0), None);
+    assert_eq!(text.unwrap(), hit(80.0, 0.0, "perp").to_string());
+    let line = Some("line".to_owned());
+    let text = engine.query_json(t1(), None, line, None, None, Some(1), None);
+    assert_eq!(text.unwrap(), page.to_string());
+    let ops = json!({ "ops": [{ "op": "erase", "handles": ["B5"] }] }).to_string();
+    let text = engine.edit_json(t1(), None, &ops).unwrap();
+    assert!(text.contains(r#""removed_handles":["B5"]"#), "{text}");
+    assert!(
+        engine
+            .edit_undo(t1(), None)
+            .unwrap()
+            .contains(r#""can_redo":true"#)
+    );
+    assert!(
+        engine
+            .edit_redo(t1(), None)
+            .unwrap()
+            .contains(r#""can_redo":false"#)
+    );
+}
+
+#[test]
+fn an_edited_folder_drawing_keeps_what_it_names_in_the_folder() {
+    // The host shows a drawing of the folder and one above it; the plan shows an image.
+    let host = dxf("0 SECTION\n2 BLOCKS
+        0 BLOCK\n8 0\n2 A\n70 4\n10 0\n20 0\n1 refs\\A.dxf
+        0 ENDBLK\n8 0
+        0 BLOCK\n8 0\n2 OUT\n70 4\n10 0\n20 0\n1 ..\\..\\outside.dxf
+        0 ENDBLK\n8 0
+        0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 INSERT\n5 10\n8 0\n2 A\n10 50\n20 0
+        0 INSERT\n5 12\n8 0\n2 OUT\n10 0\n20 0
+        0 ENDSEC\n0 EOF");
+    let wall = dxf("0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n70 1
+        0 LAYER\n2 WALL\n70 0\n62 1\n6 CONTINUOUS
+        0 ENDTAB\n0 ENDSEC
+        0 SECTION\n2 ENTITIES
+        0 LINE\n5 24\n8 WALL\n10 0\n20 10\n11 0\n21 90
+        0 ENDSEC\n0 EOF");
+    let pictured = dxf("0 SECTION\n2 ENTITIES
+        0 IMAGE\n5 32\n100 AcDbEntity\n8 0\n100 AcDbRasterImage\n90 0
+        10 10\n20 10\n30 0\n11 20\n21 0\n31 0\n12 0\n22 20\n32 0\n13 2\n23 2
+        340 500\n70 5\n280 0\n281 50\n282 50\n283 0
+        0 ENDSEC
+        0 SECTION\n2 OBJECTS
+        0 IMAGEDEF\n5 500\n100 AcDbRasterImageDef\n90 0\n1 photo.png\n10 2\n20 2\n11 1\n21 1
+        280 1\n281 0
+        0 ENDSEC\n0 EOF");
+    let png = photo(2, 2, ImageFormat::Png);
+    let mut ws = MemWorkspace::default();
+    ws.begin_folder(None);
+    for (path, bytes) in [
+        ("site/host.dxf", &host),
+        ("site/refs/A.dxf", &wall),
+        ("site/plan.dxf", &pictured),
+        ("site/photo.png", &png),
+    ] {
+        ws.push_folder_file(path, bytes.clone());
+    }
+    ws.finish_folder().unwrap();
+
+    for file in ["site/host.dxf", "site/plan.dxf"] {
+        let opened = ws.open_folder_file(file).unwrap();
+        let id = opened["tab_id"].as_str().unwrap().to_owned();
+        let tab = Some(id.as_str());
+        let before = ws.info_json(tab).unwrap();
+        let layers = layer_names(&ws, &id);
+        let mut with_new = layers.clone();
+        with_new.push("NEW".to_owned());
+        let check = |ws: &MemWorkspace, step: &str, expected: &[String], unit: &str| {
+            let info = ws.info_json(tab).unwrap();
+            for key in [
+                "tab_id",
+                "content_key",
+                "file",
+                "images",
+                "unresolved_xrefs",
+                "unresolved_images",
+            ] {
+                assert_eq!(info[key], before[key], "{key} of {file} after {step}");
+            }
+            assert_eq!(layer_names(ws, &id), expected, "{file} after {step}");
+            assert_eq!(info["unit"], unit, "{file} after {step}");
+        };
+        draw_on_new(&mut ws, &id);
+        check(&ws, "edit", &with_new, "mm");
+        ws.edit_undo(tab, None).unwrap();
+        check(&ws, "undo", &layers, "mm");
+        ws.edit_redo(tab, None).unwrap();
+        check(&ws, "redo", &with_new, "mm");
+        ws.set_tab_unit(&id, "m").unwrap();
+        check(&ws, "unit", &with_new, "m");
+        ws.edit_undo(tab, None).unwrap();
+        check(&ws, "undo in meters", &layers, "m");
+    }
+    assert_eq!(layer_names(&ws, "t1"), ["0", "A|WALL"]);
+    let escaped = json!([{ "block": "OUT", "path": "..\\..\\outside.dxf" }]);
+    assert_eq!(
+        ws.info_json(Some("t1")).unwrap()["unresolved_xrefs"],
+        escaped
+    );
+    let info = ws.info_json(Some("t2")).unwrap();
+    assert_eq!(info["images"].as_array().unwrap().len(), 1, "{info}");
+    assert_eq!(info["unresolved_images"], json!([]));
+    assert_eq!(ws.image(Some("t2"), 0).unwrap().0, "image/png");
 }

@@ -1,4 +1,4 @@
-//! M5 regressions: MCP tool catalog, read-only policy, all fourteen tools, and path confinement.
+//! M5 regressions: MCP tool catalog, read-only policy, all fifteen tools, and path confinement.
 
 use std::fs;
 use std::io::Write;
@@ -33,7 +33,7 @@ const READ_TOOLS: [&str; 11] = [
     "cad_sheets",
     "cad_tables",
 ];
-const WRITE_TOOLS: [&str; 3] = ["cad_markup_add", "cad_export", "cad_sanitize"];
+const WRITE_TOOLS: [&str; 4] = ["cad_markup_add", "cad_export", "cad_sanitize", "cad_edit"];
 
 struct Server {
     handler: CadMcpHandler,
@@ -139,10 +139,13 @@ async fn read_only_mode_hides_and_refuses_the_write_tools() {
     assert_eq!(server.tool_names().await, READ_TOOLS);
     let export = json!({ "kind": "svg", "file": "pier.dxf", "output": "out.svg" });
     let sanitize = json!({ "file": "pier.dxf", "output": "clean.dxf" });
+    let draw = json!([{ "op": "add_circle", "cx": 0, "cy": 0, "r": 1 }]);
+    let edit = json!({ "file": "pier.dxf", "output": "edited.dxf", "operations": draw });
     for (tool, args) in [
         ("cad_markup_add", crack()),
         ("cad_export", export),
         ("cad_sanitize", sanitize),
+        ("cad_edit", edit),
     ] {
         let error = server.err(tool, args).await;
         assert!(error.contains("read-only"), "{error}");
@@ -740,6 +743,71 @@ async fn sanitize_writes_a_new_copy_and_replaces_no_file() {
     assert_eq!(fs::read(root.join("sample.dwg")).unwrap(), original);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
     assert!(!root.with_file_name("clean.dwg").exists());
+}
+
+#[tokio::test]
+async fn edit_writes_a_new_dxf_and_replaces_no_file() {
+    let root = root_with_pier("edit");
+    fs::copy(Path::new("fixtures").join(SAMPLE), root.join("sample.dwg")).unwrap();
+    let original = fs::read(root.join("pier.dxf")).unwrap();
+    let server = Server::new(&root, false);
+
+    // A line is named by the edit_handle that cad_query gives it.
+    let line = json!({ "file": "pier.dxf", "entity_type": "line", "limit": 1 });
+    let line = server.ok("cad_query", line).await["entities"][0].clone();
+    let ops = json!([
+        { "op": "add_circle", "layer": "EDIT", "cx": 1, "cy": 2, "r": 3 },
+        { "op": "move", "handles": [line["edit_handle"]], "dx": 10, "dy": 0 },
+    ]);
+    let args = |output: &str, ops: &Value| json!({ "file": "pier.dxf", "output": output, "operations": ops });
+    let edited = server.ok("cad_edit", args("edited.dxf", &ops)).await;
+    assert_eq!(
+        Path::new(edited["output"].as_str().unwrap()),
+        root.join("edited.dxf").canonicalize().unwrap()
+    );
+    assert_eq!(edited["created_handles"].as_array().unwrap().len(), 1);
+    assert_eq!(edited["modified_handles"], json!([line["edit_handle"]]));
+    assert_eq!(edited["removed_handles"], json!([]));
+    assert!(edited["bbox"]["max_x"].is_f64(), "{edited}");
+    // The copy holds both edits, and the drawing itself is as it was.
+    let drawn = json!({ "file": "edited.dxf", "layer": "EDIT" });
+    let drawn = server.ok("cad_query", drawn).await;
+    assert_eq!(drawn["total_matched"], 1);
+    assert_eq!(drawn["entities"][0]["type"], "CIRCLE");
+    assert_eq!(drawn["entities"][0]["bbox"], json!([-2.0, -1.0, 4.0, 5.0]));
+    let moved = json!({ "file": "edited.dxf", "entity_type": "line", "limit": 1 });
+    let moved = server.ok("cad_query", moved).await["entities"][0].clone();
+    assert_eq!(moved["handle"], line["handle"]);
+    assert_near(&moved["bbox"][0], line["bbox"][0].as_f64().unwrap() + 10.0);
+    assert_eq!(fs::read(root.join("pier.dxf")).unwrap(), original);
+    // A DWG is edited into a DXF file too.
+    let from_dwg = json!({ "file": "sample.dwg", "output": "sample.dxf", "operations": [ops[0]] });
+    server.ok("cad_edit", from_dwg).await;
+    let info = server.ok("cad_info", json!({ "file": "sample.dxf" })).await;
+    assert!(
+        info["entity_counts"]["CIRCLE"].as_u64().unwrap() > 0,
+        "{info}"
+    );
+
+    // Neither the copy made before, nor the drawing itself, nor any other file is written over,
+    // and a batch that fails writes nothing.
+    for (output, refusal) in [
+        ("edited.dxf", "must be a new .dxf file"),
+        ("pier.dxf", "must be a new .dxf file"),
+        ("edited.dwg", "must be a new .dxf file"),
+        ("../edited.dxf", "outside --root"),
+    ] {
+        let error = server.err("cad_edit", args(output, &ops)).await;
+        assert!(error.contains(refusal), "{output}: {error}");
+    }
+    let failing = json!([ops[0], { "op": "erase", "handles": ["FFFFFF"] }]);
+    let error = server.err("cad_edit", args("failed.dxf", &failing)).await;
+    assert!(error.contains("FFFFFF"), "{error}");
+    let unknown = json!([{ "op": "explode", "handles": [] }]);
+    let error = server.err("cad_edit", args("failed.dxf", &unknown)).await;
+    assert!(error.contains("operations"), "{error}");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+    assert!(!root.with_file_name("edited.dxf").exists());
 }
 
 // ── Path confinement ────────────────────────────────────────────────────────

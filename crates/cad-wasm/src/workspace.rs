@@ -4,12 +4,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::anyhow;
 use cad::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
+use cad::edit::{EditOp, EditSession, EditSummary};
 use cad::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use cad::load::{ResolveFile, load_drawing_bytes_with_resolver};
 use cad::markup::{
@@ -21,10 +22,12 @@ use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
-    ExportError, ExportKind, Scope, TABLE_PAGE_ROWS, TabCore, Visibility, add_sidecar_lists,
-    build_tab_core, dedup_folder_name, export_tab_bytes, folder_sidecar_name, folder_upload_name,
-    is_cad_name, pick_entity, register_sidecar, resolve_folder_asset, resolve_layout,
-    resolve_plot_style, sanitize_name, table_page_json, viewport_cadv,
+    BoxParams, EntityQuery, ExportError, ExportKind, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore,
+    Visibility, add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
+    edited_tab_core, export_tab_bytes, folder_sidecar_name, folder_upload_name, grips_json,
+    is_cad_name, parse_bbox, pick_entity, query_entities, register_sidecar, resolve_folder_asset,
+    resolve_layout, resolve_plot_style, sanitize_name, select_box_json, snap_json, table_page_json,
+    viewport_cadv,
 };
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
@@ -138,6 +141,17 @@ struct MemTab {
     /// The unit the drawings were read in, when the page chose one.
     unit: Option<Unit>,
     core: TabCore,
+    /// The document of the drawing as it was sent, which a tab without an edit takes its grips
+    /// from and its first edit starts on.
+    parsed: OnceLock<EditSession>,
+}
+
+impl MemTab {
+    /// The edit session of this tab: see [`edit_session`].
+    fn session(&self) -> MemResult<EditSession> {
+        let bytes = || Ok(self.source_bytes.clone());
+        edit_session(&self.core, &self.parsed, bytes).map_err(|e| bad_request(format!("{e:#}")))
+    }
 }
 
 struct MemFolderEntry {
@@ -226,6 +240,7 @@ fn load_tab(
         old_source_bytes: old.map(|old| old.1),
         unit,
         core,
+        parsed: OnceLock::new(),
     })
 }
 
@@ -302,16 +317,48 @@ impl MemWorkspace {
         id
     }
 
-    /// The tab `id`, or the first tab without an id.
-    fn tab(&self, id: Option<&str>) -> MemResult<&MemTab> {
-        let tab = match id {
-            Some(id) => self.tabs.iter().find(|tab| tab.id == id),
-            None => self.tabs.first(),
+    /// Where the tab `id` is among the tabs, or the first tab without an id.
+    fn tab_at(&self, id: Option<&str>) -> MemResult<usize> {
+        let at = match id {
+            Some(id) => self.tabs.iter().position(|tab| tab.id == id),
+            None => (!self.tabs.is_empty()).then_some(0),
         };
-        tab.ok_or_else(|| match id {
+        at.ok_or_else(|| match id {
             Some(id) => not_found(format!("no tab {id}")),
             None => not_found("no drawing is open"),
         })
+    }
+
+    fn tab(&self, id: Option<&str>) -> MemResult<&MemTab> {
+        Ok(&self.tabs[self.tab_at(id)?])
+    }
+
+    /// The open folder and the entry of it that `tab` shows, for a drawing opened from it.
+    fn folder_entry(&self, tab: &MemTab) -> Option<(&MemFolder, &MemFolderEntry)> {
+        let folder = self.folder.as_ref()?;
+        let mut files = folder.files.iter();
+        Some((
+            folder,
+            files.find(|file| file.storage_key == tab.storage_key)?,
+        ))
+    }
+
+    /// What `tab` shows of the document of `edit` in `unit`: a drawing of the open folder still
+    /// finds what it names there, and the page still finds the markup it saved under
+    /// `content_key`, which stays that of the drawing as it was sent.
+    fn edited_core(&self, tab: &MemTab, edit: EditSession, unit: Option<Unit>) -> TabCore {
+        let source = tab.core.drawing.source_path.clone();
+        let mut core = match self.folder_entry(tab) {
+            Some((folder, entry)) => {
+                let mut resolve = folder_resolver(&folder.files, &folder.sidecars, &entry.name);
+                edited_tab_core(edit, source, unit, true, &mut resolve)
+            }
+            None => edited_tab_core(edit, source, unit, true, &mut |_| None),
+        };
+        for kept in ["tab_id", "content_key"] {
+            core.info[kept] = tab.core.info[kept].clone();
+        }
+        core
     }
 
     fn opened(&mut self, tab: MemTab) -> Value {
@@ -450,7 +497,7 @@ impl MemWorkspace {
 
     /// `POST /api/tabs/{id}/unit`: read the drawings of a tab again as drawn in `unit` (`mm`,
     /// `cm`, `m`, `in`, or `ft`), and answer its new `/api/info`. The tab keeps its id and its
-    /// `storage_key`, and with them its markup and photos.
+    /// `storage_key`, and with them its markup and photos, and it keeps its edits.
     pub fn set_tab_unit(&mut self, id: &str, unit: &str) -> MemResult<Value> {
         let Some(unit) = Unit::from_cli_str(unit) else {
             return Err(bad_request("unit must be mm, cm, m, in, or ft"));
@@ -459,6 +506,13 @@ impl MemWorkspace {
             return Err(not_found(format!("no tab {id}")));
         };
         let tab = &self.tabs[at];
+        // An edited drawing is no longer the one that was sent.
+        if let Some(edit) = &tab.core.edit {
+            let core = self.edited_core(tab, edit.clone(), Some(unit));
+            let tab = &mut self.tabs[at];
+            (tab.core, tab.unit) = (core, Some(unit));
+            return Ok(tab.core.info.clone());
+        }
         let new = (tab.core.file_name.as_str(), tab.source_bytes.clone());
         let old = tab
             .core
@@ -466,15 +520,8 @@ impl MemWorkspace {
             .as_deref()
             .zip(tab.old_source_bytes.clone());
         // A drawing of the open folder is read again with what it names there.
-        let entry = self.folder.as_ref().and_then(|folder| {
-            let mut files = folder.files.iter();
-            Some((
-                folder,
-                files.find(|file| file.storage_key == tab.storage_key)?,
-            ))
-        });
         let key = Some(tab.storage_key.clone());
-        let mut reloaded = match entry {
+        let mut reloaded = match self.folder_entry(tab) {
             Some((folder, entry)) => {
                 let mut resolve = folder_resolver(&folder.files, &folder.sidecars, &entry.name);
                 let new = (entry.name.as_str(), new.1);
@@ -575,6 +622,96 @@ impl MemWorkspace {
         let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
         let hit = pick_entity(&tab.core, at, tol, near, &shown, layout);
         Ok(json!({ "hit": hit }))
+    }
+
+    /// Run `step` on the edit session of a tab, which is one drawing shown in Model Space, and
+    /// show its document in the tab from then on.
+    fn edit_tab(
+        &mut self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        step: impl FnOnce(&mut EditSession) -> anyhow::Result<EditSummary>,
+    ) -> MemResult<Value> {
+        let at = self.tab_at(tab)?;
+        let tab = &self.tabs[at];
+        check_editable(&tab.core, layout).map_err(bad_request)?;
+        let mut edit = tab.session()?;
+        let summary = step(&mut edit).map_err(|e| bad_request(format!("{e:#}")))?;
+        let core = self.edited_core(tab, edit, tab.unit);
+        self.tabs[at].core = core;
+        Ok(json!(summary))
+    }
+
+    /// `POST /api/edit`: apply the `ops` of the JSON `body` to the Model Space of a tab as one
+    /// undo step, or none of them.
+    pub fn edit(
+        &mut self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        body: &str,
+    ) -> MemResult<Value> {
+        #[derive(Deserialize)]
+        struct Body {
+            ops: Vec<EditOp>,
+        }
+        let Body { ops } = serde_json::from_str(body).map_err(bad_request)?;
+        self.edit_tab(tab, layout, |edit| edit.apply_batch(&ops))
+    }
+
+    /// `POST /api/edit/undo`.
+    pub fn edit_undo(&mut self, tab: Option<&str>, layout: Option<&str>) -> MemResult<Value> {
+        self.edit_tab(tab, layout, EditSession::undo)
+    }
+
+    /// `POST /api/edit/redo`.
+    pub fn edit_redo(&mut self, tab: Option<&str>, layout: Option<&str>) -> MemResult<Value> {
+        self.edit_tab(tab, layout, EditSession::redo)
+    }
+
+    /// `GET /api/snap`: the object snap of a cursor in Model Space, or `null`.
+    pub fn snap_json(&self, tab: Option<&str>, params: &SnapParams) -> MemResult<Value> {
+        snap_json(&self.tab(tab)?.core.drawing, params).map_err(bad_request)
+    }
+
+    /// The tab a selection is for: one drawing, in Model Space.
+    fn editable(&self, tab: Option<&str>, layout: Option<&str>) -> MemResult<&MemTab> {
+        let tab = self.tab(tab)?;
+        check_editable(&tab.core, layout).map_err(bad_request)?;
+        Ok(tab)
+    }
+
+    /// `GET /api/select-box`: the top-level entities a selection box takes, with their grips.
+    pub fn select_box_json(
+        &self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        params: &BoxParams,
+    ) -> MemResult<Value> {
+        let tab = self.editable(tab, layout)?;
+        select_box_json(&tab.core.drawing, &tab.session()?, params).map_err(bad_request)
+    }
+
+    /// `GET /api/grips`: the grips of one top-level entity.
+    pub fn grips_json(
+        &self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        handle: &str,
+    ) -> MemResult<Value> {
+        let tab = self.editable(tab, layout)?;
+        grips_json(&tab.session()?, handle).map_err(bad_request)
+    }
+
+    /// `GET /api/query`: the entities of Model Space that `filter` keeps inside `bbox`, which
+    /// is `min_x,min_y,max_x,max_y`, a page at a time.
+    pub fn query_json(
+        &self,
+        tab: Option<&str>,
+        bbox: Option<&str>,
+        mut filter: EntityQuery,
+    ) -> MemResult<Value> {
+        filter.bbox = bbox.map(parse_bbox).transpose().map_err(bad_request)?;
+        Ok(query_entities(&self.tab(tab)?.core.drawing, &filter))
     }
 
     /// Block attributes of one tab, or the ones read with the open folder, which needs no tab.
