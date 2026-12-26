@@ -71,10 +71,14 @@ const tabsMap = new Map();
 let activeTabId = null;
 /** True while the AutoCAD-style Start tab is displayed in the canvas area. */
 let showingStart = true;
-const cur = () => tabsMap.get(activeTabId) ?? null;
+const activeDrawing = () => tabsMap.get(activeTabId) ?? null;
+// Only the visible stage gets commands, shortcuts and pointer events.
+const cur = () => activeDrawing()?.viewMode === "3d" ? null : activeDrawing();
 /** The 3D models open in the page, by tab id. The server never hears of them: see open3dFiles. */
 const tabs3d = new Map();
-const cur3d = () => tabs3d.get(activeTabId) ?? null;
+const modelFor = (id) => tabs3d.get(id) ?? tabsMap.get(id)?.model3d ?? null;
+const visibleModel = (id) => tabsMap.get(id)?.viewMode === "2d" ? null : modelFor(id);
+const cur3d = () => visibleModel(activeTabId);
 const activeDoc = () => cur() ?? cur3d();
 const allTabs = () => [
   ...workspace.tabs.map((tab) => ({ ...tab, kind: "2d" })),
@@ -1154,6 +1158,9 @@ function renderTools() {
   const inDefect = DEFECT_TOOLS.includes(tool);
   stage.dataset.tool = tool;
   $("tools").hidden = !tab && !model;
+  const toggle = $("view-dim-toggle");
+  toggle.hidden = !(activeDrawing()?.info.mesh3d?.triangle_count > 0);
+  for (const button of toggle.children) button.setAttribute("aria-pressed", button.dataset.dim === activeDrawing()?.viewMode);
   $("compass").hidden = !tab;
   $("osnap-pill").hidden = !tab;
   $("dock-2d").hidden = Boolean(model);
@@ -1336,6 +1343,8 @@ const arcPoints = ([cx, cy], r, from, to) => Array.from({ length: 49 }, (_, i) =
   return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
 });
 
+const cloudRectangle = (a, b) => [a, [b[0], a[1]], b, [a[0], b[1]]];
+
 /**
  * The drafting commands by their AutoCAD alias: the name shown in the prompt, the steps asked for in turn (the last
  * one repeats), and `op`, the EditOp of /api/edit once the points given and the value typed are enough for it.
@@ -1365,6 +1374,11 @@ const CAD = {
     op: ([a, b]) => b && { op: "add_line", x1: a[0], y1: a[1], x2: b[0], y2: b[1] },
   },
   PL: { name: "PLINE", steps: ["First", "Next"], enter: ({ pts }) => pts.length > 1 && { op: "add_polyline", points: pts } },
+  REVCLOUD: {
+    name: "REVCLOUD", steps: ({ shape }) => shape === "P" ? ["First", "Polygon"] : ["Cloud", "Other"],
+    op: ([a, b], _, { shape }) => b && shape !== "P" && { op: "add_revcloud", points: cloudRectangle(a, b) },
+    enter: ({ pts }) => pts.length >= 3 && { op: "add_revcloud", points: pts },
+  },
   REC: {
     name: "RECTANG", steps: ["Corner", "Other"],
     op: ([a, b]) => b && { op: "add_rect", x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) },
@@ -1589,13 +1603,20 @@ function cadMove(tab, at) {
   if (osnapOn && canCadEdit(tab)) run(() => askSnap(tab, at));
 }
 
+function replaceDrawingInfo(tab, info) {
+  disposeDrawingModel(tab);
+  tab.info = info;
+  tab.profileLint = null;
+  if (tab.lintProfile !== "default") run(() => updateLint(tab, tab.lintProfile));
+}
+
 /**
  * Read again what the page keeps of the drawing of `tab`, which the server has changed: its info, its layers as they
  * now are, and no image of an entity that may be gone. The defects of the tab, saved or not, are not touched.
  */
 async function rereadTab(tab, info) {
   const before = tab.info.layers;
-  tab.info = info ?? await apiJson(`/api/info?${tabQuery(tab)}`);
+  replaceDrawingInfo(tab, info ?? await apiJson(`/api/info?${tabQuery(tab)}`));
   // A layer the change deleted leaves the page. The others take what the drawing now says of them, and one that the user turned on or off here stays as they left it.
   tab.layers = tab.layers.filter((l) => !before.some((b) => b.name === l.name) || tab.info.layers.some((n) => n.name === l.name));
   for (const layer of tab.info.layers) {
@@ -1659,7 +1680,7 @@ async function cadStep(tab, pt, value) {
     await selectBox(tab, pts, 1, true);
     if (cadCmd !== cmd) return;
   }
-  const given = { handles: [...tab.sel.keys()], height: Number((14 / tab.cam.scale).toPrecision(2)), vals };
+  const given = { handles: [...tab.sel.keys()], height: Number((14 / tab.cam.scale).toPrecision(2)), vals, shape: cmd.shape };
   if (pt && (alias === "B" || alias === "I" || (alias === "MVIEW" && cmd.shape !== "P" && pts.length === 2))) {
     cadCmd = null;
     renderTools();
@@ -1707,6 +1728,7 @@ function cadEnter(tab) {
     return;
   }
   if (cadCmd.alias === "MVIEW" && cadCmd.shape === "P" && cadCmd.pts.length >= 3) mview(tab, cadCmd);
+  if (cadCmd.alias === "REVCLOUD" && cadCmd.shape === "P" && cadCmd.pts.length < 3) return toast(t("cloudMin"));
   const op = CAD[cadCmd.alias].enter?.(cadCmd);
   cadCmd = null;
   renderTools();
@@ -1734,8 +1756,8 @@ function cadTyped(tab, typed) {
     return true;
   }
   const ask = cadAsk();
-  if (ask === "Viewport" && /^[pc]$/i.test(typed)) {
-    cadCmd.shape = typed.toUpperCase();
+  if ((ask === "Viewport" && /^[pc]$/i.test(typed)) || (ask === "Cloud" && /^(p|polygon)$/i.test(typed))) {
+    cadCmd.shape = typed[0].toUpperCase();
     renderTools();
     return true;
   }
@@ -1877,7 +1899,10 @@ function cadLayer(tab) {
   const { alias } = hot ? {} : cadCmd;
   const shape = alias === "MVIEW" && cadCmd.shape;
   const boxed = alias === "REC" || (alias === "MVIEW" && !shape) || (CAD[alias]?.box && cadCmd.pts.length === 1);
-  line(hot ? [base, p]
+  if (alias === "REVCLOUD" && c) {
+    const points = cadCmd.shape === "P" ? [...cadCmd.pts, p] : cloudRectangle(c, p);
+    nodes.push(svg("path", { d: cloudPath(points.map(toScreen)), class: "cad-rubber" }));
+  } else line(hot ? [base, p]
     : boxed && c ? [c, [p[0], c[1]], p, [c[0], p[1]], c]
     : (alias === "C" || shape === "C") && c ? arcPoints(c, dist(c, p), 0, 360)
     : alias === "A" && s ? arcPoints(c, dist(c, s), degOf(c, s), degOf(c, p))
@@ -1905,6 +1930,7 @@ async function newBlank() {
   tab.fitScale = tab.cam.scale;
   cameraChanged();
   setTool("cad");
+  return tab;
 }
 
 // ── Defects ─────────────────────────────────────────────────────────────────
@@ -1920,7 +1946,7 @@ const canDrawMarkup = (tab) => canEditMarkup(tab) && tab.layout === "Model";
 function syncMarkupLock(tab, clearDraft = false) {
   if (clearDraft && DEFECT_TOOLS.includes(tab.tool) && !canEditMarkup(tab)) tab.tool = "select";
   renderTabs();
-  if (tab.id !== activeTabId) return;
+  if (cur() !== tab) return;
   if (clearDraft && !canEditMarkup(tab)) draft = [];
   renderTools();
   updateSaveButton(tab);
@@ -1999,7 +2025,7 @@ function renderSave(tab) {
 }
 
 function updateSaveButton(tab) {
-  if (tab.id === activeTabId && !showingStart) renderSave(tab);
+  if (cur() === tab && !showingStart) renderSave(tab);
   $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab) || tab.dirty);
 }
 
@@ -2103,7 +2129,7 @@ async function loadMarkup(tab) {
   } finally {
     if (seq === tab.markupSeq) tab.markupLoading = false;
     updateSaveButton(tab);
-    if (tab.id === activeTabId) {
+    if (cur() === tab) {
       $("conflict").hidden = !tab.conflict;
       renderTools();
       renderInspector();
@@ -2425,11 +2451,13 @@ function drawingDialog(title, fields, submit, apply, id = "cad-dlg") {
   if (!dialog.open) dialog.showModal();
 }
 
-function scaleControl() {
+function scaleControl(pdfImport = false) {
   const custom = el("input", { placeholder: "1:75", pattern: "1:[0-9]+([.][0-9]+)?", hidden: true, ariaLabel: t("customScale") });
-  const presets = [10, 20, 50, 100, 200, 500].map((n) => "1:" + n);
-  const scale = choice([["fit", t("plotFit")], ...optionsOf(presets), ["custom", t("customScale")]], "fit", (v) => {
-    custom.hidden = v !== "custom";
+  const presets = (pdfImport ? [1, 50, 100, 200] : [10, 20, 50, 100, 200, 500]).map((n) => "1:" + n);
+  const choices = optionsOf(presets);
+  if (!pdfImport) choices.unshift(["fit", t("plotFit")]);
+  const scale = choice([...choices, ["custom", t("customScale")]], choices[0][0], (v) => {
+    custom.disabled = custom.hidden = v !== "custom";
     custom.required = !custom.hidden;
   });
   const value = () => {
@@ -2438,6 +2466,77 @@ function scaleControl() {
     return custom.value;
   };
   return { node: el("div", {}, field("plotScale", scale), custom), value };
+}
+
+async function openEditedDrawing({ workspace, tab_id, info, edit, summary }) {
+  applyWorkspace(workspace);
+  await openTab(tab_id, info);
+  const tab = tabsMap.get(tab_id);
+  if (edit && summary?.entity_count !== 0) await acceptEdit(tab, edit, info);
+  if (cur() === tab) {
+    showSide("layers");
+    setTool("cad");
+    fitView();
+  }
+}
+
+function pdfDialog(file) {
+  const tab = cur();
+  const targets = [["new", t("pdfNewTab")]];
+  if (canCadEdit(tab)) targets.push(["current", t("currentDrawing")]);
+  const target = choice(targets, "new");
+  const pages = el("input", { value: "1", placeholder: "1, 2, 3", required: true });
+  const scale = scaleControl(true);
+  const text = el("input", { type: "checkbox", checked: true });
+  const fills = el("input", { type: "checkbox", checked: true });
+  drawingDialog("pdfTitle", [
+    el("p", { className: "hint", textContent: file.name }),
+    pair(field("pdfPages", pages), scale.node), field("pdfTarget", target),
+    check(t("pdfText"), text), check(t("pdfFills"), fills),
+  ], "pdfImport", async () => {
+    const numbers = pages.value.trim().split(/[,\s]+/).map(Number);
+    if (!numbers.every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error(t("pdfPageError"));
+    const body = new FormData();
+    body.append("file", file);
+    body.append("options", JSON.stringify({
+      pages: numbers, scale: Number(scale.value().slice(2)), import_text: text.checked, import_fills: fills.checked,
+    }));
+    const current = target.value === "current";
+    const send = async () => {
+      const result = await apiJson("/api/import-pdf" + (current ? "?" + tabQuery(tab) : ""), { method: "POST", body });
+      await openEditedDrawing(result);
+      toast(t("pdfDone", { n: result.summary.entity_count }));
+    };
+    if (current) await (tab.editQueue = tab.editQueue.then(send, send));
+    else await send();
+  });
+}
+
+function runScript(tab, script) {
+  const send = async () => {
+    if (!canCadEdit(tab)) throw new Error(t("modelOnly"));
+    const { info, report, edit } = await apiJson(`/api/script?${tabQuery(tab)}`, postJson({ script }));
+    if (edit && report.ops_applied) await acceptEdit(tab, edit, info);
+    return { report, edit };
+  };
+  return (tab.editQueue = tab.editQueue.then(send, send));
+}
+
+function scriptDialog(value = "") {
+  let tab = canCadEdit(cur()) ? cur() : null;
+  const input = el("textarea", { value, required: true, rows: 10, spellcheck: false });
+  drawingDialog("scriptTitle", [
+    el("p", { className: "hint", textContent: tab?.info.file ?? t("pdfNewTab") }),
+    field("scriptCommands", input),
+  ], "scriptRun", async () => {
+    tab ??= await newBlank();
+    const { report } = await runScript(tab, input.value);
+    if (cur() === tab && report.ops_applied) {
+      setTool("cad");
+      fitView();
+    }
+    toast(t("scriptDone", { n: report.commands_run }));
+  });
 }
 
 function publishDialog() {
@@ -2580,11 +2679,11 @@ async function auditDialog(tab, fix = false) {
 const EXPORTS = {
   diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
   drawing_pdf: ".pdf", report_docx: "-report.docx", report_pdf: "-report.pdf",
-  lint_xlsx: "-lint.xlsx", sheets_pdf: "-sheets.pdf", sheets_xlsx: "-sheets.xlsx",
+  lint_xlsx: "-lint.xlsx", mesh_stl: ".stl", sheets_pdf: "-sheets.pdf", sheets_xlsx: "-sheets.xlsx",
   tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx", modified_dxf: "-modified.dxf", modified_dwg: "-modified.dwg",
 };
 
-async function exportFile(kind, tab = cur()) {
+async function exportFile(kind, tab = activeDrawing()) {
   const scope = kind === "attrs_xlsx" ? scopeOf(wantedScope) : "tab";
   if (kind.startsWith("report_")) {
     if (tab.pendingPhotos > 0) {
@@ -2600,7 +2699,8 @@ async function exportFile(kind, tab = cur()) {
   const layout = kind === "drawing_pdf" && tab.layout !== "Model" ? tab.layout : null;
   const plot = plotStyle ? `&plot_style=${encodeURIComponent(plotStyle)}` : "";
   const query = `kind=${kind}&${scopeQuery(scope, tab)}&lang=${getLang()}${layout ? `&layout=${encodeURIComponent(layout)}` : ""}${plot}`;
-  const res = await api(`/api/export?${query}`, { method: "POST" });
+  const profile = kind === "lint_xlsx" ? `&profile=${tab.lintProfile}` : "";
+  const res = await api(`/api/export?${query}${profile}`, { method: "POST" });
   const stem = scope === "folder" ? workspace.folder.label : stemOf(tab);
   download(await res.blob(), layout ? `${stem}-${layout.replace(/[<>:"/\\|?*]+/g, "_")}.pdf` : `${stem}${EXPORTS[kind]}`);
   showDwgDiagnostics(res);
@@ -3274,9 +3374,29 @@ function renderCompare(tab) {
 /** The counts of `lint.summary` of /api/info, each with the severity of the findings it counts and how it is named. */
 const LINT_COUNTS = [["errors", "error", "lintErrors"], ["warnings", "warning", "lintWarnings"], ["infos", "info", "lintInfos"]];
 
+const fetchLint = (tab, profile) => apiJson(`/api/lint?${tabQuery(tab)}&profile=${encodeURIComponent(profile)}`);
+
+async function updateLint(tab, profile) {
+  const { info } = tab;
+  tab.lintProfile = profile;
+  try {
+    const report = await fetchLint(tab, profile);
+    if (tab.info === info && tab.lintProfile === profile) tab.profileLint = report;
+  } catch (e) {
+    if (tab.info !== info || tab.lintProfile !== profile) return;
+    tab.lintProfile = "default";
+    tab.profileLint = null;
+    throw e;
+  } finally {
+    if (cur() === tab) renderLint(tab);
+  }
+}
+
 /** The lint findings of the drawing in front, each going to what it is about. */
 function renderLint(tab) {
-  const { summary = { total: 0 }, findings = [] } = tab?.info.lint ?? {};
+  $("lint-profile").disabled = !tab;
+  $("lint-profile").value = tab?.lintProfile ?? "default";
+  const { summary = { total: 0 }, findings = [] } = tab?.profileLint ?? tab?.info.lint ?? {};
   const badge = $("wf-lint-badge");
   badge.textContent = num(summary.total, 0);
   badge.hidden = summary.total === 0;
@@ -3333,6 +3453,7 @@ function renderTables(tab) {
 }
 
 function renderDiffBar(tab) {
+  $("diff-revcloud-btn").hidden = !(tab?.mode === "diff" && tab.info.clusters?.length > 0);
   const diff = tab?.info.diff_mode ?? false;
   $("diff-group").hidden = !diff;
   const wfDiff = $("wf-diff-count");
@@ -3406,6 +3527,7 @@ function createTabState(id, info) {
   const cam = fitCam(spaceBbox({ info, layout }));
   return {
     id, info, layers, cam, layout,
+    viewMode: "2d", model3d: null, lintProfile: "default",
     fitScale: cam.scale,
     /** The camera and fit scale of each space that was left, by its name. */
     cams: new Map(),
@@ -3459,9 +3581,59 @@ function createTabState(id, info) {
 
 const closingTabs = new Set();
 
+async function readMesh(path) {
+  const body = new Uint8Array(await (await api(path)).arrayBuffer());
+  const metaLen = new DataView(body.buffer).getUint32(0, true);
+  const meta = metaLen ? JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + metaLen))) : null;
+  return { meta, stl: body.subarray(4 + metaLen) };
+}
+
+async function drawingModel(tab) {
+  if (tab.model3d) return tab.model3d;
+  const { info } = tab;
+  const { meta, stl } = await readMesh(`/api/mesh3d?${tabQuery(tab)}`);
+  if (tabsMap.get(tab.id) !== tab || tab.info !== info) return null;
+  return tab.model3d ??= {
+    id: tab.id, kind: "3d", file: tab.info.file, ...parseStl(stl, tab.info.file, meta),
+    tool: "orbit", edges: true, measurePts: [], selectedPartId: null,
+  };
+}
+
+function disposeDrawingModel(tab) {
+  viewer3d.disposeTab(tab.id);
+  if (agentOrbit?.model === tab.model3d) {
+    stopAgentOrbit();
+    agentOrbit = null;
+    viewer3d.setAgentView(null);
+  }
+  tab.model3d = null;
+  tab.viewMode = "2d";
+}
+
+function switchView(tab, mode) {
+  if (tab.viewMode === mode) return;
+  tab.viewMode = mode;
+  tab.tool = "select";
+  if (tab.id === activeTabId) activateTab(tab.id);
+}
+
+/** Load a workspace drawing without changing focus, including for a background camera capture. */
+async function loadDrawingTab(id, initialInfo) {
+  const info = initialInfo ?? await apiJson(`/api/info?tab=${encodeURIComponent(id)}`);
+  if (closingTabs.has(id) || !workspace.tabs.some((tab) => tab.id === id)) return;
+  // A second click on the tab may have made it meanwhile.
+  if (tabsMap.has(id)) return;
+  const tab = createTabState(id, info);
+  tabsMap.set(id, tab);
+  tab.markupPromise = loadMarkup(tab).catch((e) => toast(e.message));
+  if (recoverable(tab)) tab.draftWrites = findDraft(tab);
+  return tab;
+}
+
 /** Bring a tab of the workspace to the front, reading its drawing the first time. */
-async function openTab(id) {
-  if (tabs3d.has(id)) {
+async function openTab(id, initialInfo) {
+  if (closingTabs.has(id)) return;
+  if (visibleModel(id)) {
     if (id !== activeTabId) activateTab(id);
     else if (showingStart) {
       showingStart = false;
@@ -3470,23 +3642,9 @@ async function openTab(id) {
     }
     return;
   }
-  if (closingTabs.has(id)) return;
-  let fresh = false;
-  if (!tabsMap.has(id)) {
-    const info = await apiJson(`/api/info?tab=${encodeURIComponent(id)}`);
-    if (closingTabs.has(id) || !workspace.tabs.some((tab) => tab.id === id)) return;
-    // A second click on the tab may have made it meanwhile.
-    if (!tabsMap.has(id)) {
-      const tab = createTabState(id, info);
-      tabsMap.set(id, tab);
-      fresh = true;
-      // Kept for what has to follow the first read of the defects.
-      tab.markupPromise = loadMarkup(tab).catch((e) => toast(e.message));
-      if (recoverable(tab)) tab.draftWrites = findDraft(tab);
-    }
-  }
+  const fresh = !tabsMap.has(id) && await loadDrawingTab(id, initialInfo);
   if (closingTabs.has(id) || !tabsMap.has(id)) return;
-  if (id !== activeTabId) activateTab(id, fresh);
+  if (id !== activeTabId) activateTab(id, Boolean(fresh));
   else if (showingStart) {
     showingStart = false;
     renderActiveTab();
@@ -3496,6 +3654,7 @@ async function openTab(id) {
 
 /** Put the tab `id`, or no tab, in front. What the last one left on the stage goes first. */
 function activateTab(id, fitInitial = false) {
+  if (visibleModel(id) && cur()?.tool === "cad") cur().tool = "select";
   stopReplay2d();
   viewer3d.unmount();
   request?.abort();
@@ -3508,6 +3667,7 @@ function activateTab(id, fitInitial = false) {
   drag = null;
   lastPointer = null;
   cadCmd = null;
+  cadSnap = snapNext = null;
   draft = [];
   ruler = newRuler();
   hover = null;
@@ -3523,8 +3683,6 @@ function activateTab(id, fitInitial = false) {
   activeTabId = id;
   showingStart = !id;
   const model = cur3d();
-  document.body.classList.toggle("is-3d", Boolean(model));
-  $("stage3d").hidden = !model;
   if (scopeOf(wantedScope) === "tab") {
     attrsSeq += 1;
     grepSeq += 1;
@@ -3542,8 +3700,10 @@ function activateTab(id, fitInitial = false) {
   }
   renderActiveTab();
   if (model) {
-    // Without WebGL2 the model cannot be shown, as onContextError has said, so its tab goes.
-    if (!viewer3d.mount(model)) run(() => closeTab(model.id));
+    if (!viewer3d.mount(model)) {
+      if (activeDrawing()) switchView(activeDrawing(), "2d");
+      else run(() => closeTab(model.id));
+    }
     return;
   }
   const tab = cur();
@@ -3776,7 +3936,7 @@ async function setTabUnit(tab, nextUnit, { syncMarkup = true } = {}) {
   });
   if (!tabsMap.has(tab.id)) return;
   const prevUnit = tab.info.unit;
-  tab.info = info;
+  replaceDrawingInfo(tab, info);
   // Of the drawing as it was read before.
   tab.cluster = -1;
   tab.picked = null;
@@ -3799,6 +3959,8 @@ async function setTabUnit(tab, nextUnit, { syncMarkup = true } = {}) {
 function renderActiveTab() {
   const tab = cur();
   const model = cur3d();
+  document.body.classList.toggle("is-3d", Boolean(model));
+  $("stage3d").hidden = !model;
   const info = tab?.info;
   const blank = !tab && !model && !workspace.folder;
   const onStart = showingStart || (!tab && !model);
@@ -3850,8 +4012,11 @@ function renderTabs() {
 /** Take what the server has open now, dropping the state of tabs it no longer has. */
 function applyWorkspace(next) {
   workspace = next;
-  for (const id of tabsMap.keys()) {
-    if (!next.tabs.some((tab) => tab.id === id)) tabsMap.delete(id);
+  for (const [id, state] of tabsMap) {
+    if (!next.tabs.some((tab) => tab.id === id)) {
+      disposeDrawingModel(state);
+      tabsMap.delete(id);
+    }
   }
   const onStart = showingStart || (!cur() && !cur3d());
   document.body.classList.toggle("is-blank", !activeDoc() && !workspace.folder);
@@ -4080,15 +4245,20 @@ async function open3dFiles(items, sampleId = null) {
 async function openAny(items) {
   const drawings = items.filter(({ file }) => CAD_FILE.test(file.name));
   const models = items.filter(({ file }) => MODEL_FILE.test(file.name));
-  // With neither, openFiles says that there is nothing to open.
-  if (drawings.length || !models.length) await openFiles(items);
+  const imports = items.filter(({ file }) => /\.(pdf|scr)$/i.test(file.name));
+  if (drawings.length || !(models.length || imports.length)) await openFiles(items);
+  for (const { file } of imports) {
+    if (/\.pdf$/i.test(file.name)) pdfDialog(file);
+    else scriptDialog(await file.text());
+    await new Promise((resolve) => $("cad-dlg").addEventListener("close", resolve, { once: true }));
+  }
   await open3dFiles(models);
 }
 
 let pickKind = "file";
 function pickFiles(kind) {
   pickKind = kind;
-  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs,.ctb,.stb,.shx,.png,.jpg,.jpeg";
+  $("pick-file").accept = kind === "compare" ? ".dwg,.dxf" : kind === "pdf" ? ".pdf" : ".dwg,.dxf,.stl,.step,.stp,.iges,.igs,.ctb,.stb,.shx,.png,.jpg,.jpeg,.pdf,.scr";
   $(kind === "folder" ? "pick-folder" : "pick-file").click();
 }
 
@@ -4208,9 +4378,12 @@ function refreshSide() {
   if (sideTab === "search") run(search);
 }
 
+const canExport = () => Boolean(activeDrawing() || cur3d()?.generatedBlob || (!cur3d() && workspace.folder));
+
 function renderScopes() {
   const { folder } = workspace;
-  $("export").disabled = (Boolean(cur3d()) && !cur3d().generatedBlob) || (!cur3d() && !cur() && !folder);
+  $("export").disabled = !canExport();
+  $("export-menu").querySelector('[data-kind="mesh_stl"]').hidden = !activeDrawing()?.info.mesh3d;
   $("folder-badge").hidden = !folder;
   $("folder-badge").textContent = folder ? t("folderBadge", { n: num(folder.files.length, 0) }) : "";
   $("folder-badge").title = folder?.label ?? "";
@@ -4548,6 +4721,9 @@ const COMMANDS = [
   { alias: "ATTRS", labelKey: "cmdATTRS", mode: "not3d", run: () => { document.body.classList.remove("sidebar-hidden"); $("toggle-sidebar").setAttribute("aria-pressed", true); showSide("attrs"); } },
   { alias: "COMPARE", labelKey: "cmdCOMPARE", mode: "any", run: () => pickFiles("compare") },
   { alias: "OPEN", labelKey: "cmdOPEN", mode: "any", run: () => pickFiles("file") },
+  { alias: "PDFIMPORT", labelKey: "pdfTitle", mode: "not3d", run: () => pickFiles("pdf") },
+  { alias: "SCRIPT", labelKey: "scriptTitle", mode: "not3d", run: () => scriptDialog() },
+  { alias: "SCR", labelKey: "scriptTitle", mode: "not3d", run: () => scriptDialog() },
   { alias: "FOLDER", labelKey: "cmdFOLDER", mode: "any", run: () => pickFiles("folder") },
   { alias: "INSPECTOR", labelKey: "cmdINSPECTOR", mode: "doc", run: toggleInspector },
   { alias: "THEME", labelKey: "cmdTHEME", mode: "any", run: toggleTheme },
@@ -4556,6 +4732,7 @@ const COMMANDS = [
   { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
   // The drafting commands of CAD mode. R stays the turn of the view: entities turn with RO.
   ...Object.keys(CAD).map((alias) => ({ alias, labelKey: `cad${alias}`, mode: alias === "MVIEW" ? "paper" : "cad", run: () => startCad(alias) })),
+  { alias: "REVC", labelKey: "cadREVCLOUD", mode: "cad", run: () => startCad("REVCLOUD") },
   { alias: "PUBLISH", labelKey: "cadPUBLISH", mode: "publish", run: publishDialog },
   { alias: "VPLAYER", labelKey: "cadVPLAYER", mode: "paper", run: () => showCadProps(false) },
   { alias: "QSELECT", labelKey: "cadQSELECT", mode: "cad", run: () => queryDialog(cur()) },
@@ -4573,7 +4750,7 @@ const COMMAND_READY = {
   cad: () => canCadEdit(cur()),
   drawing: () => editableDrawing(cur()),
   paper: () => editableDrawing(cur()) && cur().layout !== "Model",
-  publish: () => Boolean(cur() || workspace.folder),
+  publish: () => !cur3d() && Boolean(cur() || workspace.folder),
 };
 let chosen = 0;
 
@@ -4589,7 +4766,7 @@ function renderPalette() {
   // The commands of a 3D model are listed only with one in front.
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
   const matches = visible.filter((c) => `${c.alias} ${CAD[c.alias]?.name ?? (c.alias === "PU" ? "PURGE" : "")} ${t(c.labelKey)}`.toLowerCase().includes(typed));
-  const ready = matches.filter((c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder))));
+  const ready = matches.filter((c) => COMMAND_READY[c.mode]() && (!c.anyData || canExport()));
   chosen = Math.max(0, Math.min(chosen, ready.length - 1));
   $("cmd-list").replaceChildren(...matches.map((c) => el("li", {}, el("button", {
     className: c === ready[chosen] ? "is-chosen" : "", disabled: !ready.includes(c), onclick: () => runCommand(c),
@@ -4635,7 +4812,7 @@ function renderAgentBtn() {
 
 const AGENT_GLIDE_MS = 280;
 const AGENT_QUEUE_MAX = 8;
-const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize", "cad_edit", "cad_create_2d", "cad_create_3d"]);
+const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize", "cad_edit", "cad_script", "cad_create_2d", "cad_create_3d"]);
 const isMutationEvent = (event) => Boolean(event?.mutated || event?.reload_markup || AGENT_MUTATE_TOOLS.has(event?.tool));
 /** What a step of the agent means, as its colour: a look, a change, findings, or a clean audit. A step that names none is a look or a change. */
 const AGENT_TONES = ["inspect", "edit", "warn", "pass"];
@@ -4708,18 +4885,23 @@ function setTabAgentFocus(tab, box, layout, event, pipQuad = null) {
  * The 3D tab an agent event speaks of: the one of the file it names, and without a name the one in front, else the last opened.
  * A model an agent made is known by its whole path under the root alone. One the user opened has only its file name.
  */
-function agentTab3d(event) {
+async function agentTab3d(event) {
   const models = [...tabs3d.values()];
-  const name = event.model_file;
+  const name = event.model_file ?? event.file;
+  const made = name && models.find((model) => model.modelKey === name);
+  if (made) return made;
+  const target = workspace.tabs.find((tab) => tab.id === event.tab_id)
+    ?? (name ? workspace.tabs.find((tab) => tab.file === name || tabsMap.get(tab.id)?.info.file === name) : activeDrawing());
+  if (target && !tabsMap.has(target.id)) await loadDrawingTab(target.id);
+  const drawing = tabsMap.get(target?.id);
+  if (drawing?.info.mesh3d?.triangle_count > 0) return drawingModel(drawing);
   if (!name) return cur3d() ?? models.at(-1) ?? null;
-  const made = models.find((model) => model.modelKey === name);
-  if (made || name.includes("/")) return made ?? null;
+  if (name.includes("/")) return null;
   return models.find((model) => !model.generated && model.modelKey == null && model.file === name) ?? null;
 }
 
 /** Draw the frame a 3D agent event asks for on `captureCanvas`. False when this window has no model for it. */
-function snapAgent(event) {
-  const model = agentTab3d(event);
+function snapAgent(event, model) {
   return Boolean(model) && viewer3d.renderSnapshot(model, resolveCamera3d(model, event.camera_3d, captureCanvas.width / captureCanvas.height), captureCanvas);
 }
 
@@ -4766,7 +4948,7 @@ function orbitAgent(model, from, to, event, show) {
     };
     const cancel = animateCamera3d(from, to, duration, (cam) => {
       // Its tab may have been closed on the way.
-      if (!tabs3d.has(model.id)) {
+      if (modelFor(model.id) !== model) {
         done();
         return;
       }
@@ -4789,8 +4971,10 @@ function orbitAgent(model, from, to, event, show) {
 /** Go to where an agent event points: its drawing or model, opened when it is not, then its space and its box, or its camera, there. */
 async function showAgentEvent(event) {
   if (event.camera_3d) {
-    const model = agentTab3d(event);
+    const model = await agentTab3d(event);
     if (!model) return;
+    const drawing = tabsMap.get(model.id);
+    if (drawing) switchView(drawing, "3d");
     await openTab(model.id);
     if (cur3d() !== model) return;
     const { clientWidth, clientHeight } = $("stage3d");
@@ -4802,6 +4986,8 @@ async function showAgentEvent(event) {
   }
   if (!event.file) return;
   const id = await agentTabId(event);
+  const drawing = tabsMap.get(id);
+  if (drawing) switchView(drawing, "2d");
   await openTab(id);
   const tab = cur();
   if (tab?.id !== id) return;
@@ -4918,7 +5104,7 @@ async function capture2dPng(tab, { layout, bbox, rotation }) {
 
 /** The agent's own view of a model on the PiP, turning to its camera from where it last was. */
 async function pipAgent3d(event) {
-  const model = agentTab3d(event);
+  const model = await agentTab3d(event);
   if (!model) return;
   const pipBox = $("agent-pip");
   pipBox.hidden = false;
@@ -4991,11 +5177,11 @@ function setAgentViewMode(mode) {
 /** What is open in this page, as cad_viewer_state tells an agent: see POST /api/agent-state. */
 function viewerState() {
   const tabs = allTabs().map(({ id, file, kind }) => {
-    const model = tabs3d.get(id);
     const tab = tabsMap.get(id);
+    const model = visibleModel(id);
     if (model) {
       const parts = model.parts.map((part) => ({ id: part.id, name: part.name, visible: part.visible !== false, bbox: part.bbox }));
-      return { id, file: model.modelKey ?? model.file, kind, format: model.format, unit: model.unit, bbox: model.bbox, parts };
+      return { id, file: model.modelKey ?? model.file, kind: "3d", format: model.format, unit: model.unit, bbox: model.bbox, parts };
     }
     return tab ? { id, file, kind, unit: tab.info.unit, layout: tab.layout, bbox: spaceBbox(tab) ?? undefined } : { id, file, kind };
   });
@@ -5052,10 +5238,7 @@ async function reloadAgentDrawing(event) {
  */
 async function syncAgentModel(event) {
   const key = event.model_file;
-  const body = new Uint8Array(await (await api(`/api/agent-model?file=${encodeURIComponent(key)}`)).arrayBuffer());
-  const metaLen = new DataView(body.buffer).getUint32(0, true);
-  const meta = metaLen ? JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + metaLen))) : null;
-  let stl = body.subarray(4 + metaLen);
+  let { meta, stl } = await readMesh(`/api/agent-model?file=${encodeURIComponent(key)}`);
   const wanted = event.model_triangles;
   // Only with the parts the server knows of: a file that someone else put there is shown whole.
   if (meta && wanted > 0 && stl.length >= 84 && wanted < new DataView(stl.buffer, stl.byteOffset).getUint32(80, true)) {
@@ -5112,11 +5295,12 @@ async function heardAgent(events) {
     try {
       if (event.reload_file && event.file) await reloadAgentDrawing(event);
       if (event.model_update && event.model_file) await syncAgentModel(event);
+      if (!event.capture || !snapAgent(event, await agentTab3d(event))) continue;
     } catch (e) {
       toast(e.message);
+      continue;
     }
     // A frame is drawn and sent in its turn, after the model made before it, whatever this page shows and however the agent is watched. A window without the model leaves it to one that has it.
-    if (!event.capture || !snapAgent(event)) continue;
     // Another window may have answered first, or the agent has stopped waiting.
     const send = (png) => api(`/api/agent-capture/${event.seq}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: png }).catch(() => {});
     captureCanvas.toBlob(send, "image/png");
@@ -5272,6 +5456,7 @@ function safeFormatStart(name, args) {
     cad_lint: ["stepStartLint", args?.file],
     cad_markup_add: ["stepStartMarkup", args?.kind],
     cad_edit: ["stepStartEdit", args?.file],
+    cad_script: ["stepStartEdit", args?.file],
     cad_focus: ["stepStartView", focusText(args)],
   };
   const [key, detail] = Object.hasOwn(steps, name) ? steps[name] : ["stepStartInspect", [name, args?.file || args?.query].filter(Boolean).join(" · ")];
@@ -5296,6 +5481,9 @@ function safeFormatDone(name, args, res) {
   }
   if (name === "cad_markup_add") {
     return { tone: "edit", badge: t("stepBadgeEdit"), text: [json?.code ?? args?.kind, args?.note].filter(Boolean).join(" · ") };
+  }
+  if (name === "cad_script") {
+    return { tone: "edit", badge: t("stepBadgeEdit"), text: t("scriptDone", { n: json?.report?.commands_run }) };
   }
   if (name === "cad_edit") {
     const count = (key) => json?.[key]?.length ?? 0;
@@ -5404,7 +5592,7 @@ async function openByok() {
 
 /** The state of the open drawing `file`, or of the one in front. */
 async function drawingNamed(file) {
-  const id = file ? workspace.tabs.find((tab) => tab.file === file)?.id : cur()?.id;
+  const id = file ? workspace.tabs.find((tab) => tab.file === file)?.id : activeDrawing()?.id;
   if (!id) throw new Error(file ? `no open drawing named ${file}` : "no drawing is in front: name one with file");
   return drawingState(id);
 }
@@ -5434,10 +5622,10 @@ async function focusByok({ file, layout, bbox, rotation, camera_3d, capture, not
       throw new Error("camera_3d cannot be combined with layout, bbox, or rotation");
     }
     event = { tool: "cad_focus", model_file: file, camera_3d, summary: note };
-    const model = agentTab3d(event);
+    const model = await agentTab3d(event);
     if (!model) throw new Error(file ? `no open 3D model named ${file}` : "no 3D model is open");
     event.model_file = model.modelKey ?? model.file;
-    if (capture && snapAgent(event)) png = captureCanvas.toDataURL("image/png").split(",")[1];
+    if (capture && snapAgent(event, model)) png = captureCanvas.toDataURL("image/png").split(",")[1];
   } else {
     const box = normalizeByokBbox(bbox);
     const tab = await drawingNamed(file);
@@ -5596,6 +5784,7 @@ async function create3dByok(args) {
 
 /** What a tool of agent-byok.js answers here, from the drawings and models open in this page: see BYOK_TOOLS. */
 async function byokTool(name, args) {
+  if (cur3d() && ["cad_edit", "cad_script", "cad_markup_add"].includes(name)) throw new Error(t("editIn2d"));
   if (name === "cad_viewer_state") return { json: viewerState() };
   if (name === "cad_focus") return focusByok(args);
   if (name === "cad_markup_add") return addMarkupByok(args);
@@ -5604,7 +5793,7 @@ async function byokTool(name, args) {
   const tab = await drawingNamed(args.file);
   // Each of these has a tool of its own, so cad_info leaves them out.
   const {
-    takeoff, lint = {}, clusters = [], text_changes = [], diff_layers = [], diff_by_layer = [], takeoff_delta = null,
+    takeoff, lint: defaultLint, clusters = [], text_changes = [], diff_layers = [], diff_by_layer = [], takeoff_delta = null,
     diff_summary = null, tables = [], ...info
   } = tab.info;
   const syncRead = (bbox, summary = "", tone) => heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: tab.layout, bbox, summary, tone }]);
@@ -5617,6 +5806,7 @@ async function byokTool(name, args) {
     return { json: takeoff };
   }
   if (name === "cad_lint") {
+    const lint = await fetchLint(tab, args.profile ?? tab.lintProfile);
     const firstBox = lint?.findings?.find((f) => f.bbox)?.bbox;
     // The list holds at most 100 findings of a rule: the summary counts them all.
     const total = lint?.summary?.total ?? lint?.findings?.length ?? 0;
@@ -5643,6 +5833,11 @@ async function byokTool(name, args) {
     const [min_x, min_y, max_x, max_y] = res.entities[0]?.bbox ?? [];
     await syncRead(res.entities.length ? { min_x, min_y, max_x, max_y } : undefined, `${res.total_matched} entities`);
     return { json: res };
+  }
+  if (name === "cad_script") {
+    const result = await runScript(tab, args.script);
+    await syncRead(result.edit?.bbox, t("scriptDone", { n: result.report.commands_run }));
+    return { json: result };
   }
   if (name === "cad_edit") {
     // The same edit as one made by hand: it waits for those before it, and Ctrl+Z takes it back.
@@ -5773,6 +5968,13 @@ renderPlotStyles();
 // A narrow page starts with all of its height for the drawing: the navigation panel opens from its button.
 if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar();
 $("kind").addEventListener("change", (e) => (cur().defectKind = e.target.value));
+$("view-dim-toggle").addEventListener("click", (e) => run(async () => {
+  const mode = e.target.dataset.dim;
+  const tab = activeDrawing();
+  if (!mode || mode === tab.viewMode) return;
+  if (mode === "3d" && !await drawingModel(tab)) return;
+  if (activeDrawing() === tab && !showingStart) switchView(tab, mode);
+}));
 $("tools").addEventListener("click", (e) => {
   const tool = e.target.closest("[data-tool]")?.dataset.tool;
   if (tool) setTool(tool);
@@ -5784,6 +5986,7 @@ $("defect-toggle").addEventListener("click", () => {
 });
 $("draft-toggle").addEventListener("click", () => setTool(cur().tool === "cad" ? "select" : "cad"));
 $("cad-bar").addEventListener("click", (e) => {
+  if (cur3d()) return;
   const { cad: alias, cadToggle: key } = e.target.closest("button")?.dataset ?? {};
   if (key) cadToggle(key);
   else if (alias === "U" || alias === "REDO") run(() => cadHistory(cur(), alias === "U" ? "undo" : "redo"));
@@ -5792,7 +5995,7 @@ $("cad-bar").addEventListener("click", (e) => {
   else if (alias) startCad(alias);
 });
 $("cad-bar").addEventListener("change", (e) => {
-  if (!e.target.value) return;
+  if (cur3d() || !e.target.value) return;
   cadCmd = null;
   COMMANDS.find((cmd) => cmd.alias === e.target.value).run();
   e.target.value = "";
@@ -5867,7 +6070,11 @@ $("compass").addEventListener("keydown", (e) => {
 $("restore-draft").addEventListener("click", () => run(() => restoreDraft(cur())));
 $("discard-draft").addEventListener("click", () => run(() => discardDraft(cur())));
 $("save").addEventListener("click", () => run(() => save(cur())));
-$("reload").addEventListener("click", () => run(() => loadMarkup(cur())));
+$("reload").addEventListener("click", () => run(() => {
+  const tab = cur();
+  disposeDrawingModel(tab);
+  return loadMarkup(tab);
+}));
 $("layers-on").addEventListener("click", () => setAllLayers(true));
 $("layers-off").addEventListener("click", () => setAllLayers(false));
 $("layer-filter").addEventListener("input", () => renderLayers(cur()));
@@ -5888,6 +6095,10 @@ $("diff-toggle").addEventListener("click", () => {
 $("cluster-prev").addEventListener("click", () => stepCluster(-1));
 $("cluster-next").addEventListener("click", () => stepCluster(1));
 $("swap").addEventListener("click", () => run(() => swapTab(cur())));
+$("diff-revcloud-btn").addEventListener("click", () => run(async () => {
+  const result = await apiJson(`/api/diff-revclouds?${tabQuery(cur())}`, postJson({}));
+  await openEditedDrawing(result);
+}));
 
 function openWorkflow(side) {
   if (showingStart && (cur() || cur3d())) {
@@ -5911,7 +6122,7 @@ function submitCmdBar(raw) {
   if (!typed) return;
   const upper = typed.toUpperCase();
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
-  const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder)));
+  const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || canExport());
   const exact = visible.find((c) => (c.alias === upper || CAD[c.alias]?.name === upper || (upper === "PURGE" && c.alias === "PU")) && isReady(c));
   // Mid-command the bar keeps the keys: only another command takes its place, never the palette.
   if (live && !exact) {
@@ -5990,6 +6201,7 @@ $("attr-block").addEventListener("change", () => {
 });
 $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
 $("lint-export").addEventListener("click", () => run(() => exportFile("lint_xlsx")));
+$("lint-profile").addEventListener("change", (e) => run(() => updateLint(cur(), e.target.value)));
 $("sheets-pdf").addEventListener("click", () => run(() => exportFile("sheets_pdf")));
 $("sheets-xlsx").addEventListener("click", () => run(() => exportFile("sheets_xlsx")));
 $("tables-export").addEventListener("click", () => run(() => exportFile("tables_xlsx")));
@@ -6006,7 +6218,7 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   const sheetCount = tab?.info.sheets?.length ?? 0;
   for (const item of e.target.querySelectorAll("[data-kind]")) {
     const { kind } = item.dataset;
-    item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode
+    item.disabled = !(kind === "mesh_stl" ? activeDrawing()?.info.mesh3d : kind.startsWith("diff_") ? tab?.info.diff_mode
       : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount
       : kind === "tables_xlsx" ? tab?.info.tables?.length : kind.startsWith("modified_") ? tab?.dirty : tab);
     if (kind === "sheets_pdf") item.textContent = t("expSheetsPdf") + (sheetCount ? ` (${num(sheetCount, 0)})` : "");
@@ -6014,7 +6226,7 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
   const editable = canEditMarkup(tab);
   for (const item of e.target.querySelectorAll("[data-action]")) {
     const { action } = item.dataset;
-    item.disabled = action === "publish" ? !(tab || workspace.folder)
+    item.disabled = action === "publish" ? !COMMAND_READY.publish()
       : action.startsWith("upload_") ? transport.crashed
       : action === "download_generated" ? !activeDoc()?.generatedBlob
       : action === "export_markup_json" ? !(tab && (editable || transport.crashed || Boolean(tab.restoreFailed && tab.markup?.file)))

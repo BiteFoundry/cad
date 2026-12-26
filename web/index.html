@@ -71,6 +71,10 @@
 <div class="workspace-shell">
   <div id="tools" class="toolstrip" role="toolbar" aria-label="Tools" data-i18n-aria="toolsAria" hidden>
     <div class="tool-left">
+      <div id="view-dim-toggle" class="tool-grp" role="group" aria-label="Drawing view" data-i18n-aria="drawingView" hidden>
+        <button class="tool-btn" data-dim="2d" aria-pressed="true">2D</button>
+        <button class="tool-btn" data-dim="3d" aria-pressed="false">3D</button>
+      </div>
       <div id="dock-2d" class="tool-grp">
         <button class="tool-btn" data-tool="select" aria-pressed="true" aria-label="Select and pan" title="Select and pan" data-i18n-aria="toolSelect" data-i18n-title="toolSelect">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5 6.8 13l1.9-3.6L12.5 8z"/></svg>
@@ -134,7 +138,7 @@
         <button data-cad="MI" title="Mirror" data-i18n-title="cadMI">MI</button>
         <button data-cad="E" title="Erase" data-i18n-title="cadE">E</button>
         <select id="cad-modify" data-cad-menu="O TR EX F CHA S X AR J BR MA AL QSELECT" data-label="cadMenuModify" aria-label="Modify" data-i18n-aria="cadMenuModify"></select>
-        <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI DAN" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
+        <select id="cad-annotate" data-cad-menu="H DLI DAL DRA DDI DAN REVCLOUD" data-label="cadMenuAnnotate" aria-label="Annotate" data-i18n-aria="cadMenuAnnotate"></select>
         <select data-cad-menu="B I ATTEDIT WBLOCK PU AUDIT" data-label="cadBlocks" aria-label="Blocks" data-i18n-aria="cadBlocks"></select>
         <button data-cad="PR" title="Properties (Ctrl+1)" data-i18n-title="cadPR">PR</button>
         <button data-cad="LA" title="Layer Properties Manager" data-i18n-title="layerMgr">LA</button>
@@ -204,6 +208,7 @@
   <main>
     <aside class="panel" id="sidebar" aria-label="Drawing navigation" data-i18n-aria="sidebarAria">
       <div id="side-compare" class="side-pane" hidden>
+        <button id="diff-revcloud-btn" class="subtle-btn pane-cta" hidden data-i18n="diffAddRevclouds">Create Revcloud Drawing</button>
         <div id="compare-empty" class="pane-body">
           <p class="hint" data-i18n="compareEmpty">Open two drawings together to inspect geometric, text, and dimension changes here.</p>
           <button class="subtle-btn" data-open="compare" data-i18n="compareTwo">Compare 2 drawings</button>
@@ -241,6 +246,13 @@
       <div id="side-lint" class="side-pane" hidden>
         <div class="pane-head">
           <h2 data-i18n="paneLint">Drawing Lint</h2>
+          <select id="lint-profile" aria-label="Lint profile" data-i18n-aria="lintProfile">
+            <option value="default" data-i18n="lintDefault">Default</option>
+            <option value="aia">AIA</option>
+            <option value="iso13567">ISO 13567</option>
+            <option value="ks">KS</option>
+            <option value="compliance" data-i18n="lintCompliance">Compliance</option>
+          </select>
           <span class="count" id="lint-count"></span>
         </div>
         <div class="pane-body">
@@ -346,7 +358,7 @@
             <div class="start-actions">
               <button class="start-action is-primary" data-open="file">
                 <span class="sa-title" data-i18n="emptyOpen">Open drawing or 3D file</span>
-                <span class="sa-desc" data-i18n="startOpenDesc">DWG, DXF, STL, STEP, IGES — drop anywhere</span>
+                <span class="sa-desc" data-i18n="startOpenDesc">DWG, DXF, STL, STEP, IGES, PDF, SCR — drop anywhere</span>
               </button>
               <button class="start-action" data-open="compare">
                 <span class="sa-title" data-i18n="emptyCompare">Compare two drawings</span>
@@ -440,6 +452,7 @@
   <button role="menuitem" data-kind="modified_dxf" data-i18n="expModifiedDxf">Modified DXF</button>
   <button role="menuitem" data-kind="modified_dwg" data-i18n="expModifiedDwg">Modified DWG</button>
   <button role="menuitem" data-kind="lint_xlsx" data-i18n="expLintXlsx">Lint Report Excel</button>
+  <button role="menuitem" data-kind="mesh_stl" data-i18n="expMeshStl" hidden>3D Mesh STL</button>
   <button role="menuitem" data-kind="sheets_pdf" data-i18n="expSheetsPdf">Split Sheets PDF</button>
   <button role="menuitem" data-kind="sheets_xlsx" data-i18n="expSheetsXlsx">Sheet Register Excel</button>
   <hr>
@@ -555,7 +568,7 @@
   </form>
 </dialog>
 <div id="drop-overlay" hidden data-i18n="dropOverlay">Drop to open</div>
-<input id="pick-file" type="file" accept=".dwg,.dxf,.stl,.step,.stp,.iges,.igs" multiple hidden>
+<input id="pick-file" type="file" accept=".dwg,.dxf,.stl,.step,.stp,.iges,.igs,.pdf,.scr" multiple hidden>
 <input id="pick-folder" type="file" webkitdirectory hidden>
 <input id="pick-markup" type="file" accept=".json,application/json" hidden>
 <input id="pick-ctb" type="file" accept=".ctb,.stb" hidden>

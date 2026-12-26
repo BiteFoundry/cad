@@ -503,6 +503,8 @@ input[type="checkbox"] { accent-color: var(--accent-signal); width: 13px; height
   scrollbar-width: none;
 }
 .toolstrip::-webkit-scrollbar { display: none; }
+#view-dim-toggle { gap: 0; padding: 2px; border-radius: 7px; background: var(--tint); }
+#view-dim-toggle button { height: 24px; padding: 0 7px; font-weight: 600; }
 .tool-left, .tool-right, .tool-grp, .defect-inline, .diff-ctx {
   display: inline-flex;
   align-items: center;
@@ -673,6 +675,9 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 }
 .pane-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text); }
 .pane-head .actions { display: flex; gap: 2px; }
+#side-lint .pane-head { gap: 6px; flex-wrap: wrap; }
+#lint-profile { font-size: 12px; padding: 3px 5px; }
+#diff-revcloud-btn { margin: 10px 12px; width: auto; flex: none; }
 .pane-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
 .pane-cta { width: 100%; justify-content: center; margin-top: 4px; }
 .pane-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 2px 12px 12px; }
@@ -1434,6 +1439,7 @@ body.is-wasm .http-only { display: none !important; }
 .layout-tabs:hover { scrollbar-width: thin; }
 .paper-bounds { fill: none; stroke: var(--secondary); stroke-width: 1.5; pointer-events: none; }
 .cad-dialog { max-height: 80dvh; overflow: auto; }
+.cad-dialog textarea { font: 13px/1.5 var(--mono); resize: vertical; white-space: pre; }
 .cad-dialog .pair, #cad-props .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .cad-dialog .field, #cad-props .field { min-width: 0; overflow-wrap: anywhere; }
 .cad-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
