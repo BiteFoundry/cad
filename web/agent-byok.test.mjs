@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
   BYOK_PROVIDERS,
   BYOK_TOOLS,
+  REVIEW_PRESETS,
   detectByokProvider,
   formatDiffResult,
+  formatSelectionContext,
   listByokModels,
   loadByokKey,
   parseInlineMarkdown,
   parseMarkdownBlocks,
   runByokAgent,
   saveByokKey,
+  serializeRequestBody,
 } from "./agent-byok.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==";
@@ -134,7 +138,7 @@ const EDIT_FIELDS_V17 = {
 const claude = (stop_reason, ...content) => ({ body: { role: "assistant", stop_reason, content } });
 const gemini = (...parts) => ({ body: { candidates: [{ finishReason: "STOP", content: { role: "model", parts } }] } });
 
-test("the providers and the fourteen tool schemas are the frozen contract", () => {
+test("the providers and the sixteen tool schemas are the frozen contract", () => {
   assert.deepEqual(BYOK_PROVIDERS, {
     openai: { label: "OpenAI", defaultModel: "gpt-5.2" },
     anthropic: { label: "Anthropic", defaultModel: "claude-sonnet-5-6" },
@@ -144,6 +148,7 @@ test("the providers and the fourteen tool schemas are the frozen contract", () =
   const file = { type: "string" };
   const fileOnly = { type: "object", properties: { file } };
   const number = { type: "number" };
+  const layers = { type: "array", items: { type: "string" } };
   const unit = { type: "string", enum: ["mm", "cm", "m", "in", "ft"] };
   const tuple = (n, items = number) => ({ type: "array", minItems: n, maxItems: n, items });
   assert.deepEqual(
@@ -370,6 +375,25 @@ test("the providers and the fourteen tool schemas are the frozen contract", () =
           },
         },
       ],
+      ["cad_extrude_3d", {
+        type: "object",
+        properties: {
+          file, wall_height_mm: number, wall_thickness_mm: number, door_height_mm: number,
+          window_sill_mm: number, window_head_mm: number, include_slab: { type: "boolean" },
+          slab_thickness_mm: number, wall_layers: layers, column_layers: layers, door_layers: layers, window_layers: layers,
+        },
+      }],
+      ["cad_clash", {
+        type: "object",
+        properties: {
+          file, overlay_file: file, cluster_radius_mm: number, damper_search_mm: number,
+          elec_wet_clearance_mm: number, fire_closure_tol_mm: number, insul_gap_tol_mm: number,
+          overlay_discipline: { type: "string", enum: ["arch", "struct", "mech", "elec", "fire", "insul", "other"] },
+          rules: { type: "array", items: {
+            type: "string", enum: ["mep-struct-clash", "fire-zone-unclosed", "mep-fire-penetration", "elec-wet-clash", "insul-gap"],
+          } },
+        },
+      }],
     ],
   );
   for (const tool of BYOK_TOOLS) {
@@ -377,6 +401,104 @@ test("the providers and the fourteen tool schemas are the frozen contract", () =
     assert.ok(tool.description.length > 20, tool.name);
   }
 });
+
+test("selection context preserves all handles, optional properties and the selected 3D part", () => {
+  const file = "floor.dwg";
+  const items = Array.from({ length: 31 }, (_, i) => ({ handle: (256 + i).toString(16) }));
+  items[0] = { handle: "100", type: "line", layer: "A-WALL", bbox: [0, 0, 8.25, 3] };
+  items[30] = { handle: "11e", type: "text", text: '방화문 "A"\n900' };
+  const selection = { file, layout: "Model", items };
+  assert.equal(formatSelectionContext(selection), "CAD selection " + JSON.stringify(selection));
+  assert.equal(formatSelectionContext({ file, items: [] }), "");
+  assert.equal(formatSelectionContext({ file }), "");
+  const part3d = { part_id: "p1", name: "Wall", bbox: [-1, 0, 0, 5, 2, 8] };
+  assert.equal(formatSelectionContext({ file, items: [], part3d }), "CAD selection " + JSON.stringify({ file, part3d }));
+});
+
+test("review presets clarify sketches first, review details and clashes, and inspect both 3D views", async () => {
+  const { sketch, detail, clash, extrude } = REVIEW_PRESETS;
+  for (const lang of ["en", "ko"]) {
+    assert.match(sketch[lang], /(?:numbered|번호).+?(?:immediate|즉시).+?cad_markup_add.+?OPENING \?.+?cad_create_2d.+?cad_extrude_3d/s);
+    assert.match(detail[lang], /1:5.*1:10.*cad_lint\(profile: "compliance"\).*cad_query.*cad_focus\(capture: true\)/);
+    assert.match(clash[lang], /cad_clash.*cad_lint\(profile: "compliance"\).*cad_focus.*cad_markup_add\(kind: "RFI"\)/);
+    for (const prompt of [detail[lang], clash[lang]]) {
+      assert.equal(prompt.match(/licensed engineer|건축사·기술사/g)?.length, 1);
+    }
+    assert.match(extrude[lang], /cad_extrude_3d.*cad_focus.*camera_3d.*azimuth: 35.*elevation: 24.*capture: true.*azimuth: 145/);
+  }
+  const { calls } = await run("openai", [openaiText("ok")]);
+  assert.match(calls[0].body.instructions, /numbered questions.*confirmation.*immediate draft.*cad_create_2d.*cad_extrude_3d/);
+});
+
+test("demo serializes once and checks the complete UTF-8 payload at exactly 6 MiB", () => {
+  const limit = 6_291_456;
+  const text = "도면" + "x".repeat(limit - Buffer.byteLength(JSON.stringify({ text: "도면" })));
+  let count = 0;
+  const payload = serializeRequestBody("demo", { toJSON() { count++; return { text }; } });
+  assert.equal(count, 1);
+  assert.equal(Buffer.byteLength(payload), limit);
+  const over = { text: text + "x" };
+  assert.throws(() => serializeRequestBody("demo", over), /6 MiB.*Remove images/);
+  assert.equal(Buffer.byteLength(serializeRequestBody("openrouter", over)), 6_291_457);
+});
+
+test("demo checks the whole conversation before fetch, including captures on later turns", async () => {
+  // The site adds demo at sync time. Exercise its Chat Completions path in an isolated module.
+  const source = readFileSync(new URL("./agent-byok.js", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  assert.ok(source.includes("export const BYOK_PROVIDERS = {\n  openai:"));
+  assert.ok(source.includes("const ADAPTERS = {\n  openai: {"));
+  const code = source + "\nADAPTERS.demo = ADAPTERS.openrouter;";
+  const agent = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+  const { fetchImpl, calls } = fakeFetch([chatCalls(["a", "cad_focus", { capture: true }])]);
+  const events = [];
+  await assert.rejects(agent.runByokAgent({
+    provider: "demo", model: "test", messages: ASK, fetchImpl,
+    executeTool: () => ({ json: {}, pngBase64: "A".repeat(6_291_456) }),
+    onEvent: (event) => events.push(event),
+  }), /6 MiB/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.model, "test");
+  assert.equal(events.at(-1).type, "error");
+});
+
+const sketches = [
+  { mediaType: "image/png", base64: PNG, name: "plan.png" },
+  { mediaType: "image/jpeg", base64: "/9j/" },
+  { mediaType: "image/webp", base64: "UklGRg==" },
+  { mediaType: "image/png", base64: "YWJj" },
+];
+for (const [provider, reply, image] of [
+  ["openrouter", chatText("ok"), (url) => ({ type: "image_url", image_url: { url } })],
+  ["openai", openaiText("ok"), (url) => ({ type: "input_image", image_url: url })],
+  ["anthropic", claude("end_turn", { type: "text", text: "ok" }),
+    (_, media_type, data) => ({ type: "image", source: { type: "base64", media_type, data } })],
+  ["gemini", gemini({ text: "ok" }), (_, mimeType, data) => ({ inlineData: { mimeType, data } })],
+]) {
+  test(`${provider}: user images preserve order and MIME types alongside text-only history`, async () => {
+    const text = "도면 검토";
+    const messages = [
+      { role: "user", text: "Hi", images: [] },
+      { role: "assistant", text: "Hello" },
+      { role: "user", text, images: sketches },
+    ];
+    const { calls: [{ body }] } = await run(provider, [reply], { messages });
+    const parts = sketches.map(({ mediaType, base64 }) => image(`data:${mediaType};base64,${base64}`, mediaType, base64));
+    if (provider === "gemini") {
+      assert.deepEqual(body.contents, [
+        { role: "user", parts: [{ text: "Hi" }] },
+        { role: "model", parts: [{ text: "Hello" }] },
+        { role: "user", parts: [{ text }, ...parts] },
+      ]);
+    } else {
+      const type = provider === "openai" ? "input_text" : "text";
+      assert.deepEqual(body.input ?? body.messages.slice(provider === "openrouter" ? 1 : 0), [
+        { role: "user", content: "Hi" },
+        { role: "assistant", content: "Hello" },
+        { role: "user", content: [{ type, text }, ...parts] },
+      ]);
+    }
+  });
+}
 
 test("cad_lint profile, script lines and revcloud fields reach the viewer unchanged", async () => {
   const file = "floor.dwg";
@@ -631,7 +753,7 @@ test("Gemini: key header, clean declarations, functionResponse and the capture a
   assert.deepEqual(events.map((event) => event.type), ["text", "tool_start", "tool_end", "text"]);
 });
 
-test("Gemini: every schema node of the fourteen declarations holds only the keywords Gemini takes", async () => {
+test("Gemini: every schema node of the sixteen declarations holds only the keywords Gemini takes", async () => {
   const { calls } = await run("gemini", [gemini({ text: "ok" })]);
   const keywords = new Set(["type", "description", "enum", "properties", "required", "items", "minimum", "maximum", "minItems", "maxItems"]);
   let nodes = 0;
@@ -639,13 +761,14 @@ test("Gemini: every schema node of the fourteen declarations holds only the keyw
   const walk = (schema, path) => {
     nodes += 1;
     assert.equal(typeof schema.type, "string", `${path}.type`);
+    assert.equal(schema.type === "array", "items" in schema, `${path}.items`);
     for (const key of Object.keys(schema)) assert.ok(keywords.has(key), `${path}.${key}`);
     for (const [name, child] of Object.entries(schema.properties ?? {})) walk(child, `${path}.properties.${name}`);
     if (schema.items) walk(schema.items, `${path}.items`);
   };
   const declarations = calls[0].body.tools[0].functionDeclarations;
   assert.deepEqual(declarations.map(({ name }) => name), BYOK_TOOLS.map(({ name }) => name));
-  assert.equal(declarations.length, 14);
+  assert.equal(declarations.length, 16);
   for (const { name, parameters } of declarations) if (parameters) walk(parameters, name);
   // cad_diff pages by a flat schema: its section and offset are declared, and nothing is closed off.
   const diff = declarations.find(({ name }) => name === "cad_diff").parameters;
@@ -662,7 +785,7 @@ test("cad_edit is one flat schema over the fields of the 49 EditOps, with no uni
   const { parameters } = BYOK_TOOLS.find(({ name }) => name === "cad_edit");
   const op = parameters.properties.operations.items;
   assert.deepEqual(op.properties.op.enum, EDIT_OPS);
-  assert.equal(BYOK_TOOLS.length, 14);
+  assert.equal(BYOK_TOOLS.length, 16);
   assert.equal(EDIT_OPS.length, 49);
   // Every field of every EditOp of src/edit.rs, and nothing else: serde reads the batch as it is sent.
   assert.deepEqual(
@@ -688,7 +811,7 @@ test("Gemini: the cad_edit declaration as it is sent lists the 49 ops under the 
   // What goes over the wire: the request body as the JSON text Gemini parses.
   const sent = JSON.parse(JSON.stringify(calls[0].body));
   const declarations = sent.tools[0].functionDeclarations;
-  assert.equal(declarations.length, 14);
+  assert.equal(declarations.length, 16);
   const edit = declarations.filter(({ name }) => name === "cad_edit");
   assert.equal(edit.length, 1);
   const op = edit[0].parameters.properties.operations.items;
