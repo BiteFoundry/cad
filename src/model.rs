@@ -366,6 +366,11 @@ pub enum EntityKind {
         col_spacing: f64,
         row_spacing: f64,
     },
+    /// World-space plan edges of one 3D entity, for display and picking only.
+    SolidWire {
+        kind_name: &'static str,
+        parts: Box<[EntityKind]>,
+    },
     /// One multileader. It is searched and compared as `text`, a `Text`, when it has one, and
     /// drawn as `parts`: its leader lines, arrowheads, landings, block, and that text.
     MultiLeader {
@@ -407,9 +412,10 @@ pub struct InfiniteLine {
 impl EntityKind {
     /// What it is searched, measured, and compared as: itself, but for a multileader, a
     /// multiline, and a tolerance, which stand for one text or one path whatever they draw.
-    /// `None` for a multileader without text.
+    /// `None` for a solid wireframe or a multileader without text.
     pub fn logical(&self) -> Option<&Self> {
         match self {
+            Self::SolidWire { .. } => None,
             Self::MultiLeader { text, .. } => text.as_deref(),
             Self::MLine { path: logical, .. } | Self::Tolerance { text: logical, .. } => {
                 Some(logical)
@@ -418,11 +424,11 @@ impl EntityKind {
         }
     }
 
-    /// What is drawn for it: itself, but for the parts of a multileader, a multiline, and a
-    /// tolerance.
+    /// The drawable parts of a composite entity or the entity itself.
     pub fn drawn(&self) -> &[Self] {
         match self {
-            Self::MultiLeader { parts, .. }
+            Self::SolidWire { parts, .. }
+            | Self::MultiLeader { parts, .. }
             | Self::MLine { parts, .. }
             | Self::Tolerance { parts, .. } => parts,
             _ => std::slice::from_ref(self),
@@ -448,6 +454,7 @@ impl EntityKind {
 
     pub const fn type_name(&self) -> &'static str {
         match self {
+            Self::SolidWire { kind_name, .. } => kind_name,
             Self::Line { .. } => "LINE",
             Self::Polyline { .. } => "POLYLINE",
             Self::Circle { .. } => "CIRCLE",
@@ -667,7 +674,16 @@ pub struct DimRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct NestedSolidWire {
+    pub instance_path: Vec<(u64, u16, u16)>,
+    pub entity: CadEntity,
+    pub bbox: Aabb,
+}
+
+#[derive(Debug, Clone)]
 pub struct Drawing {
+    pub nested_solid_wires: Vec<NestedSolidWire>,
+    pub mesh3d: Option<Arc<crate::mesh3d::Mesh3dBundle>>,
     pub source_path: PathBuf,
     pub version: SmolStr,
     pub code_page: SmolStr,
@@ -744,6 +760,8 @@ impl Drawing {
             point_display_size: 0.0,
             dynamic_props: BTreeMap::new(),
             dimensions: Vec::new(),
+            nested_solid_wires: Vec::new(),
+            mesh3d: None,
         }
     }
 

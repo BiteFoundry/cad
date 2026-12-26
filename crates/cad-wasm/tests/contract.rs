@@ -485,7 +485,16 @@ fn the_demo_sheets_folder_lists_title_blocks_and_finds_text() {
     assert_eq!(rows, 3);
     let found = ws.grep_json("SLAB", Some("folder"), None).unwrap();
     assert!(!found["matches"].as_array().unwrap().is_empty());
-    let xlsx = ws.export_bytes("attrs_xlsx", Some("folder"), None, NOW, None, None, None);
+    let xlsx = ws.export_bytes(
+        "attrs_xlsx",
+        Some("folder"),
+        None,
+        NOW,
+        None,
+        None,
+        None,
+        None,
+    );
     assert!(xlsx.unwrap().starts_with(b"PK\x03\x04"));
 }
 
@@ -583,7 +592,16 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
         hit.map(|hit| hit["hit"].clone())
     };
     let pdf = |ws: &MemWorkspace, tab: &str, layout: Option<&str>| {
-        ws.export_bytes("drawing_pdf", None, Some(tab), NOW, None, layout, None)
+        ws.export_bytes(
+            "drawing_pdf",
+            None,
+            Some(tab),
+            NOW,
+            None,
+            layout,
+            None,
+            None,
+        )
     };
 
     let mut ws = MemWorkspace::default();
@@ -652,6 +670,7 @@ fn a_paper_space_layout_is_shown_picked_and_printed_by_name() {
         NOW,
         None,
         Some("Nope"),
+        None,
         None,
     );
     assert!(takeoff.unwrap().starts_with(b"PK\x03\x04"));
@@ -894,7 +913,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
 
     let export = |ws: &MemWorkspace, kind: &str, tab: &str, now: &str, lang: Option<&str>| {
         let bytes = ws
-            .export_bytes(kind, None, Some(tab), now, lang, None, None)
+            .export_bytes(kind, None, Some(tab), now, lang, None, None, None)
             .unwrap();
         let file_type = export_file_type(kind).unwrap();
         let magic: &[u8] = match file_type["extension"].as_str().unwrap() {
@@ -907,7 +926,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     for kind in ["diff_pdf", "diff_xlsx", "diff_docx"] {
         export(&ws, kind, &diff, NOW, None);
         assert_eq!(
-            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None, None, None)),
+            status(ws.export_bytes(kind, None, Some(&bridge), NOW, None, None, None, None)),
             400
         );
     }
@@ -925,7 +944,16 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     let pdf = export(&ws, "sheets_pdf", &sheets, NOW, Some("ko"));
     let pages = b"/Type/Pages/Count 3";
     assert!(pdf.windows(pages.len()).any(|w| w == pages));
-    let no_sheets = ws.export_bytes("sheets_pdf", None, Some(&bridge), NOW, None, None, None);
+    let no_sheets = ws.export_bytes(
+        "sheets_pdf",
+        None,
+        Some(&bridge),
+        NOW,
+        None,
+        None,
+        None,
+        None,
+    );
     let no_sheets = no_sheets.unwrap_err();
     assert_eq!(no_sheets.status, 400);
     assert!(no_sheets.message.contains("no sheets"), "{no_sheets:?}");
@@ -945,7 +973,16 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     // The schedules of a drawing are a sheet each; a drawing without tables has no workbook.
     let schedules = open(&mut ws, "demo-schedule-table.dxf", &fixture(SCHEDULES));
     export(&ws, "tables_xlsx", &schedules, NOW, None);
-    let no_tables = ws.export_bytes("tables_xlsx", None, Some(&bridge), NOW, None, None, None);
+    let no_tables = ws.export_bytes(
+        "tables_xlsx",
+        None,
+        Some(&bridge),
+        NOW,
+        None,
+        None,
+        None,
+        None,
+    );
     let no_tables = no_tables.unwrap_err();
     assert_eq!(no_tables.status, 400);
     assert!(no_tables.message.contains("no tables"), "{no_tables:?}");
@@ -980,6 +1017,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
             NOW,
             Some("fr"),
             None,
+            None,
             None
         )),
         400
@@ -989,11 +1027,20 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
     assert_eq!(export_file_type("report_pdf").unwrap(), pdf_type);
     assert_eq!(status(export_file_type("report_txt")), 400);
     assert_eq!(
-        status(ws.export_bytes("report_txt", None, Some(&bridge), NOW, None, None, None)),
+        status(ws.export_bytes(
+            "report_txt",
+            None,
+            Some(&bridge),
+            NOW,
+            None,
+            None,
+            None,
+            None
+        )),
         400
     );
     assert_eq!(
-        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None, None, None)),
+        status(ws.export_bytes("drawing_pdf", None, Some("t9"), NOW, None, None, None, None)),
         404
     );
     // Only the attributes of the open folder export without a tab.
@@ -1005,6 +1052,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
             NOW,
             None,
             None,
+            None,
             None
         )),
         404
@@ -1014,6 +1062,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
         Some("folder"),
         Some("t9"),
         NOW,
+        None,
         None,
         None,
         None,
@@ -1031,7 +1080,7 @@ fn a_registered_font_and_the_time_go_into_the_twelve_exports() {
         .unwrap();
     for kind in ["report_pdf", "report_docx"] {
         let failed = ws
-            .export_bytes(kind, None, Some(&bridge), NOW, None, None, None)
+            .export_bytes(kind, None, Some(&bridge), NOW, None, None, None, None)
             .unwrap_err();
         assert_eq!(failed.status, 500);
         assert!(failed.message.contains("C-01"), "{failed:?}");
@@ -1146,6 +1195,7 @@ fn a_folder_brings_the_xrefs_fonts_and_plot_styles_its_drawings_name() {
         None,
         None,
         Some("grayscale"),
+        None,
     );
     assert!(plotted.unwrap().starts_with(b"%PDF-"));
     let unknown = ws.export_bytes(
@@ -1156,6 +1206,7 @@ fn a_folder_brings_the_xrefs_fonts_and_plot_styles_its_drawings_name() {
         None,
         None,
         Some("x.ctb"),
+        None,
     );
     assert_eq!(status(unknown), 400);
 
@@ -1413,7 +1464,7 @@ fn a_tab_is_snapped_selected_and_edited_as_cad_serve_does() {
         400
     );
     let export =
-        |ws: &MemWorkspace| ws.export_bytes("modified_dxf", None, tab, NOW, None, None, None);
+        |ws: &MemWorkspace| ws.export_bytes("modified_dxf", None, tab, NOW, None, None, None, None);
     assert_eq!(status(export(&ws)), 400);
     assert_eq!(status(ws.edit_undo(tab, None)), 400);
 
@@ -1583,8 +1634,9 @@ fn a_tab_is_drafted_and_exported_as_a_dwg_file_as_cad_serve_does() {
 
     // Before an edit there is no DWG to export, and a layer has what the drawing shows of it.
     assert_eq!(status(ws.export_dwg(tab)), 400);
-    let export =
-        |ws: &MemWorkspace, kind: &str| ws.export_bytes(kind, None, tab, NOW, None, None, None);
+    let export = |ws: &MemWorkspace, kind: &str| {
+        ws.export_bytes(kind, None, tab, NOW, None, None, None, None)
+    };
     assert_eq!(status(export(&ws, "modified_dwg")), 400);
     let file_type = json!({ "extension": "dwg", "content_type": "application/acad" });
     assert_eq!(export_file_type("modified_dwg").unwrap(), file_type);
@@ -1888,4 +1940,170 @@ fn v20_publish_restored_dwg_folder_tab_and_mark_exact_export() {
         .wblock(tab, r#"{"handles":["A5"],"format":"dwg"}"#)
         .unwrap();
     assert!(bytes.starts_with(b"AC"));
+}
+
+#[test]
+fn mesh_envelope_stl_and_profile_exports_match_the_tab() {
+    let mut ws = MemWorkspace::default();
+    let bytes = sheet_dxf(
+        "0 3DFACE\n5 61\n8 0\n10 0\n20 0\n30 0\n11 3\n21 0\n31 0\n12 0\n22 4\n32 2\n13 0\n23 4\n33 2",
+    );
+    let id = open(&mut ws, "mesh.dxf", &bytes);
+    let tab = Some(id.as_str());
+    assert_eq!(ws.info_json(tab).unwrap()["mesh3d"]["triangle_count"], 1);
+    let envelope = ws.mesh3d_bundle(tab).unwrap();
+    let n = u32::from_le_bytes(envelope[..4].try_into().unwrap()) as usize;
+    let stl = ws
+        .export_bytes("mesh_stl", None, tab, NOW, None, None, None, None)
+        .unwrap();
+    assert_eq!(stl, envelope[4 + n..]);
+    assert_eq!(
+        export_file_type("mesh_stl").unwrap()["content_type"],
+        "model/stl"
+    );
+    let dim = |h, space| {
+        format!(
+            "0 DIMENSION\n5 {h}\n67 {space}\n8 DIM\n10 0\n20 5\n11 50\n21 5\n70 32\n1 200\n42 100\n100 AcDbAlignedDimension\n13 0\n23 0\n14 100\n24 0\n100 AcDbRotatedDimension"
+        )
+    };
+    let bytes = sheet_dxf(&format!("{}\n{}", dim(81, 0), dim(82, 1)));
+    let id = open(&mut ws, "dimensions.dxf", &bytes);
+    let tab = Some(id.as_str());
+    assert_eq!(status(ws.mesh3d_bundle(tab)), 400);
+    assert_eq!(
+        status(ws.export_bytes("mesh_stl", None, tab, NOW, None, None, None, None)),
+        400
+    );
+    let findings = ws.lint_json(tab, "compliance").unwrap();
+    assert_eq!(findings["by_rule"]["dim-override"], 2, "{findings}");
+    for layout in ["Model", "Sheet"] {
+        assert!(
+            findings["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["layout"] == layout
+                    && f["rule"] == "dim-override"
+                    && f["bbox"].is_object())
+        );
+    }
+    for profile in ["default", "iso13567", "aia", "ks"] {
+        assert!(ws.lint_json(tab, profile).unwrap()["by_rule"]["dim-override"].is_null());
+    }
+    let book = ws
+        .export_bytes(
+            "lint_xlsx",
+            None,
+            tab,
+            NOW,
+            None,
+            None,
+            None,
+            Some("compliance"),
+        )
+        .unwrap();
+    assert!(book.starts_with(b"PK"));
+    assert_eq!(status(ws.lint_json(tab, "bogus")), 400);
+}
+
+#[test]
+fn generated_tabs_keep_separate_content_and_undo() {
+    let mut ws = MemWorkspace::default();
+    ws.open_diff("old.dxf", &lines_dxf(&[]), "plan.dxf", &plan())
+        .unwrap();
+    let original = ws.info_json(Some("t1")).unwrap();
+    assert_eq!(
+        status(ws.run_script(Some("t1"), r#"{"script":"ZOOM E"}"#)),
+        400
+    );
+    let result = ws
+        .diff_revclouds(Some("t1"), r#"{"tag_prefix":"R"}"#)
+        .unwrap();
+    let tab = Some("t2");
+    assert_eq!(result["tab_id"], "t2");
+    assert_eq!(result["info"]["file"], "plan-revcloud.dxf");
+    assert_ne!(result["info"]["content_key"], original["content_key"]);
+    assert_eq!(
+        result["count"],
+        original["clusters"].as_array().unwrap().len()
+    );
+    assert_eq!(result["edit"]["can_undo"], true);
+    assert_eq!(result["edit"]["dirty"], true);
+    assert_eq!(status(ws.diff_revclouds(tab, "{}")), 400);
+    let bytes = ws
+        .export_bytes("modified_dxf", None, tab, NOW, None, None, None, None)
+        .unwrap();
+    let reopened = open(&mut ws, "plan-revcloud.dxf", &bytes);
+    assert_eq!(
+        ws.info_json(Some(&reopened)).unwrap()["content_key"],
+        result["info"]["content_key"]
+    );
+    assert_eq!(ws.edit_undo(tab, None).unwrap()["dirty"], false);
+    assert!(ws.run_script(tab, r#"{"script":"ZOOM E"}"#).unwrap()["edit"].is_null());
+    assert_eq!(ws.edit_redo(tab, None).unwrap()["dirty"], true);
+    let scripted = ws
+        .run_script(tab, r#"{"script":"REVCLOUD 0,0 10,0 5,5 C"}"#)
+        .unwrap();
+    assert_eq!(scripted["report"]["commands_run"], 1);
+    assert_eq!(
+        scripted["edit"]["created_handles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(ws.info_json(Some("t1")).unwrap(), original);
+}
+
+#[test]
+fn pdf_into_new_and_overridden_tabs() {
+    let mut ws = MemWorkspace::default();
+    let id = open(&mut ws, "base.dxf", &plan());
+    ws.set_tab_unit(&id, "in").unwrap();
+    let pdf = br#"%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 17 >>
+stream
+10 10 m 82 10 l S
+endstream
+endobj
+xref
+0 5
+0000000000 65535 f
+0000000009 00000 n
+0000000058 00000 n
+0000000115 00000 n
+0000000219 00000 n
+trailer
+<< /Size 5 /Root 1 0 R >>
+startxref
+286
+%%EOF"#;
+    let fresh = ws.import_pdf(None, "sheet.pdf", pdf, "{}").unwrap();
+    assert_eq!(fresh["info"]["file"], "sheet.dxf");
+    assert_eq!(fresh["info"]["unit"], "mm");
+    assert_eq!(fresh["summary"]["lines"], 1);
+    assert_eq!(fresh["edit"]["can_undo"], true);
+    let prior = ws.info_json(Some(&id)).unwrap();
+    assert_ne!(prior["content_key"], fresh["info"]["content_key"]);
+    let imported = ws
+        .import_pdf(Some(&id), "sheet.pdf", pdf, r#"{"scale":2}"#)
+        .unwrap();
+    assert_eq!(imported["tab_id"], id);
+    assert_eq!(imported["info"]["unit"], "in");
+    assert_eq!(imported["info"]["content_key"], prior["content_key"]);
+    let b = &imported["edit"]["bbox"];
+    assert!((b["max_x"].as_f64().unwrap() - b["min_x"].as_f64().unwrap() - 2.).abs() < 1e-6);
+    assert_eq!(ws.edit_undo(Some(&id), None).unwrap()["dirty"], false);
+    assert_eq!(status(ws.import_pdf(None, "bad.pdf", b"bad", "{}")), 400);
+    assert_eq!(ws.workspace_json()["tabs"].as_array().unwrap().len(), 2);
 }

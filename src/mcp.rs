@@ -61,6 +61,7 @@ const LEAF_TYPES: [&str; 10] = [
 /// The `op` of each [`EditOp`].
 const EDIT_OPS: &[&str] = &[
     "add_line",
+    "add_revcloud",
     "add_polyline",
     "add_rect",
     "add_circle",
@@ -550,7 +551,8 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 &["file"],
                 json!({
                     "file": file(), "input_unit": unit(),
-                    "rules": text("JSON file inside the server root with allowed_layer_prefixes                                    and forbidden_layers"),
+                    "profile": {"type":"string","enum":["default","aia","iso13567","ks","compliance"]},
+                    "rules": {"oneOf":[text("Path to lint rules JSON inside the server root"),{"type":"object","description":"Inline lint rule overrides"}]},
                     "limit": count(1), "offset": count(0),
                 }),
             ),
@@ -612,7 +614,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         ),
         McpToolDef::write(
             "cad_export",
-            "Write a standalone block to a new DXF or DWG, or produce PDF, XLSX, DOCX, PNG, or SVG, replacing an earlier \
+            "Write a standalone block to a new DXF or DWG, or produce PDF, XLSX, DOCX, PNG, STL, or SVG, replacing an earlier \
              export at the same path. The drawing itself is never changed.",
             schema(
                 &["kind", "file", "output"],
@@ -622,7 +624,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                         "enum": [
                             "publish_pdf","wblock_dxf","wblock_dwg",
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
-                            "report_docx", "report_pdf", "png", "svg",
+                            "report_docx", "report_pdf", "png", "svg", "stl",
                             "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx",
                         ],
                     },
@@ -681,6 +683,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                         "description": "Coordinates in drawing units, angles in degrees, layer \
                             optional (default 0, created when new): \
                             add_line{layer,x1,y1,x2,y2} add_polyline{layer,points:[[x,y]],closed} \
+                            add_revcloud{layer,points:[[x,y]],arc_length,bulge,color,tag,text_height} \
                             add_rect{layer,x,y,w,h} add_circle{layer,cx,cy,r} \
                             add_arc{layer,cx,cy,r,start_deg,end_deg} \
                             add_text{layer,x,y,height,rotation_deg,text} move{handles,dx,dy} \
@@ -810,6 +813,28 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::write(
+            "cad_script",
+            "Run AutoCAD commands from script or script_file on a blank drawing or a copy of in_file. Write a new DXF or DWG.",
+            schema(
+                &["out_file"],
+                json!({
+                    "script":text("Command text"),"script_file":text("Path to .scr commands"),
+                    "in_file":file(),"out_file":text("New DXF or DWG path"),"unit":unit(),
+                }),
+            ),
+        ),
+        McpToolDef::write(
+            "cad_import_pdf",
+            "Import vector PDF paths, fills and text into a new DXF or DWG.",
+            schema(
+                &["in_file", "out_file"],
+                json!({
+                    "in_file":text("Vector PDF path"),"out_file":text("New DXF or DWG path"),"unit":unit(),
+                    "options":{"type":"object","description":"One-based pages, scale, layer_prefix, import_text and import_fills"},
+                }),
+            ),
+        ),
     ];
     if live {
         tools.push(McpToolDef::read_only(
@@ -901,6 +926,8 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_export" => export(call)?,
         "cad_sanitize" => sanitize(call)?,
         "cad_edit" => edit(call)?,
+        "cad_script" => script(call)?,
+        "cad_import_pdf" => import_pdf(call)?,
         "cad_create_2d" => create_2d(call)?,
         "cad_create_3d" => create_3d(call)?,
         "cad_focus" => focus(call)?,
@@ -1030,7 +1057,7 @@ fn info(call: &Call) -> McpResult<Value> {
     }
     let seen = format!("{} entities on {} layers", d.entities.len(), d.layers.len());
     call.saw(Some(&file), "", d.world_bbox, seen);
-    Ok(json!({
+    let mut result = json!({
         "file": d.source_path,
         "version": d.version,
         "code_page": d.code_page,
@@ -1042,7 +1069,11 @@ fn info(call: &Call) -> McpResult<Value> {
         "world_bbox": d.world_bbox.map(corners),
         "skipped_types": d.skipped_types,
         "skipped_cycles": d.skipped_cycles,
-    }))
+    });
+    if let Some(mesh) = d.mesh3d {
+        result["mesh3d"] = json!(mesh.summary);
+    }
+    Ok(result)
 }
 
 fn query(call: &Call) -> McpResult<Value> {
@@ -1290,9 +1321,11 @@ fn grep(call: &Call) -> McpResult<Value> {
 
 fn lint(call: &Call) -> McpResult<Value> {
     let (limit, offset) = call.page()?;
-    let rules = call.optional_path("rules")?;
-    let rules = rules.map(|path| load_lint_rules(&path)).transpose();
-    let rules = rules.map_err(failed)?;
+    let rules = match call.args.get("rules") {
+        Some(Value::String(_)) => Some(load_lint_rules(&call.path("rules")?).map_err(failed)?),
+        _ => call.optional("rules")?,
+    };
+    let rules = crate::lint::LintRules::with_profile_override(call.optional("profile")?, rules);
     let file = call.path("file")?;
     let d = call.load(&file)?;
     let report = lint_drawing(&d, &LintOptions { rules });
@@ -1451,6 +1484,7 @@ enum ExportKind {
     ReportPdf,
     Png,
     Svg,
+    Stl,
     LintXlsx,
     SheetsPdf,
     SheetsXlsx,
@@ -1476,6 +1510,7 @@ impl ExportKind {
             Self::ReportDocx | Self::DiffDocx => "docx",
             Self::Png => "png",
             Self::Svg => "svg",
+            Self::Stl => "stl",
         }
     }
 }
@@ -1625,6 +1660,8 @@ fn export(call: &Call) -> McpResult<Value> {
         }
         (ExportKind::Png, old) => draw_png(&d, old.as_ref(), tol, &image)
             .and_then(|png| Ok(write_atomic_no_follow(&output, &png)?)),
+        (ExportKind::Stl, _) => crate::workspace::mesh_bundle(&d)
+            .and_then(|mesh| Ok(write_atomic_no_follow(&output, &mesh.stl_bytes)?)),
         (ExportKind::Svg, _) => {
             let mut svg = Vec::new();
             write_drawing_svg(&d, image.theme, &mut svg)
@@ -1656,6 +1693,53 @@ fn sanitize(call: &Call) -> McpResult<Value> {
     let name = output.file_name().unwrap_or_default().to_string_lossy();
     call.saw(Some(&file), "", None, format!("sanitized copy {name}"));
     Ok(json!(report))
+}
+
+fn save_generated(call: &Call, session: EditSession, mut report: Value) -> McpResult<Value> {
+    let output = call.path("out_file")?;
+    if let Some(count) = session.write_new(&output).map_err(failed)? {
+        report["dwg_diagnostics"] = json!(count);
+    }
+    report["output"] = json!(output);
+    call.saw(
+        Some(&output),
+        "Model",
+        None,
+        format!("created {}", output.display()),
+    );
+    Ok(report)
+}
+
+fn script(call: &Call) -> McpResult<Value> {
+    let text = match (
+        call.args.optional_str("script")?,
+        call.optional_path("script_file")?,
+    ) {
+        (Some(text), None) => text,
+        (None, Some(path)) => std::fs::read_to_string(path).map_err(|e| failed(e.into()))?,
+        _ => {
+            return Err(McpError::invalid_params(
+                "supply exactly one of script or script_file",
+            ));
+        }
+    };
+    let mut session = match call.optional_path("in_file")? {
+        Some(path) => EditSession::open(&path).map_err(failed)?,
+        None => EditSession::new_blank(call.unit("unit")?.unwrap_or(Unit::Millimeters)),
+    };
+    let (report, _) = crate::script::run_script(&mut session, &text).map_err(failed)?;
+    save_generated(call, session, json!(report))
+}
+
+fn import_pdf(call: &Call) -> McpResult<Value> {
+    let bytes = std::fs::read(call.path("in_file")?).map_err(|e| failed(e.into()))?;
+    let opts = call.optional("options")?.unwrap_or_default();
+    let unit = call.unit("unit")?.unwrap_or(Unit::Millimeters);
+    let mut session = EditSession::new_blank(unit);
+    let (summary, _) =
+        crate::pdf_import::import_pdf_into_session(&mut session, unit, &bytes, &opts)
+            .map_err(failed)?;
+    save_generated(call, session, json!(summary))
 }
 
 fn edit(call: &Call) -> McpResult<Value> {

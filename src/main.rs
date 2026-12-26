@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use cad::attrs::{extract_attrs, write_attrs_xlsx};
 use cad::diff::{DiffOptions, DiffReport, diff_drawings};
+use cad::edit::EditSession;
 use cad::grep::{format_match, grep_path};
-use cad::lint::{LintOptions, Severity, lint_drawing, load_lint_rules, write_lint_xlsx};
+use cad::lint::{
+    LintOptions, LintProfile, LintRules, Severity, lint_drawing, load_lint_rules, write_lint_xlsx,
+};
 use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
@@ -38,23 +41,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Print layouts of a drawing or folder to one PDF.
-    Publish {
-        path: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long,default_value="a3",value_parser=parse_page_fit)]
-        fit: PageFit,
-        #[arg(long, default_value = "fit")]
-        scale: String,
-        #[arg(long, value_delimiter = ',')]
-        layouts: Vec<String>,
-        #[arg(long)]
-        ctb: Option<String>,
-        #[arg(long,value_parser=parse_unit)]
-        input_unit: Option<Unit>,
-        #[arg(long)]
-        json: bool,
-    },
+    Publish(PublishArgs),
     /// Remove unused definitions and write a new drawing.
     Purge {
         file: PathBuf,
@@ -73,6 +60,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(flatten)]
+    Generate(Generate),
     /// Summarize a DWG/DXF drawing: version, units, entities, blocks, layers, and extents.
     Info {
         file: PathBuf,
@@ -85,34 +74,7 @@ enum Command {
     },
     /// Compare two revisions geometrically and optionally export a color-overlay vector PDF, a delta
     /// XLSX, and a revision summary DOCX.
-    Diff {
-        old: PathBuf,
-        new: PathBuf,
-        /// Geometric matching tolerance in comparison drawing units (defaults to 1.0 mm).
-        #[arg(long)]
-        tol: Option<f64>,
-        /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
-        #[arg(long, value_parser = parse_unit)]
-        input_unit: Option<Unit>,
-        /// Convert takeoff delta quantities into this output unit (mm|cm|m|in|ft).
-        #[arg(long, value_parser = parse_unit)]
-        out_unit: Option<Unit>,
-        /// Write color-overlay vector Diff PDF to this path.
-        #[arg(long)]
-        pdf: Option<PathBuf>,
-        /// Page size for PDF export (a4|a3|letter[:landscape|:portrait]|WxHmm).
-        #[arg(long, default_value = "a3", value_parser = parse_page_fit)]
-        fit: PageFit,
-        /// Write takeoff & delta workbook (.xlsx) to this path.
-        #[arg(long)]
-        xlsx: Option<PathBuf>,
-        /// Write the A4 revision summary (.docx) to this path, with quantity deltas in --out-unit.
-        #[arg(long)]
-        docx: Option<PathBuf>,
-        /// Print JSON summary instead of text.
-        #[arg(long)]
-        json: bool,
-    },
+    Diff(DiffArgs),
     /// Aggregate block counts, per-layer lengths, and closed areas, optionally exporting .xlsx.
     Takeoff {
         file: PathBuf,
@@ -258,6 +220,9 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
+        /// Drawing standard (default, aia, iso13567, ks, compliance).
+        #[arg(long)]
+        profile: Option<LintProfile>,
         /// Layer standard (.json with `allowed_layer_prefixes` and `forbidden_layers`); it adds
         /// the `layer-name` rule, whose findings are errors.
         #[arg(long)]
@@ -366,6 +331,100 @@ enum Command {
     },
 }
 
+#[derive(clap::Args)]
+struct DiffArgs {
+    old: PathBuf,
+    new: PathBuf,
+    /// Geometric matching tolerance in comparison drawing units (defaults to 1.0 mm).
+    #[arg(long)]
+    tol: Option<f64>,
+    /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
+    #[arg(long, value_parser = parse_unit)]
+    input_unit: Option<Unit>,
+    /// Convert takeoff delta quantities into this output unit (mm|cm|m|in|ft).
+    #[arg(long, value_parser = parse_unit)]
+    out_unit: Option<Unit>,
+    /// Write color-overlay vector Diff PDF to this path.
+    #[arg(long)]
+    pdf: Option<PathBuf>,
+    /// Page size for PDF export (a4|a3|letter[:landscape|:portrait]|WxHmm).
+    #[arg(long, default_value = "a3", value_parser = parse_page_fit)]
+    fit: PageFit,
+    /// Write takeoff & delta workbook (.xlsx) to this path.
+    #[arg(long)]
+    xlsx: Option<PathBuf>,
+    /// Write the A4 revision summary (.docx) to this path, with quantity deltas in --out-unit.
+    #[arg(long)]
+    docx: Option<PathBuf>,
+    /// Write a new DXF or DWG with revision clouds around change clusters.
+    #[arg(long)]
+    revcloud_out: Option<PathBuf>,
+    /// Print JSON summary instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct PublishArgs {
+    path: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long,default_value="a3",value_parser=parse_page_fit)]
+    fit: PageFit,
+    #[arg(long, default_value = "fit")]
+    scale: String,
+    #[arg(long, value_delimiter = ',')]
+    layouts: Vec<String>,
+    #[arg(long)]
+    ctb: Option<String>,
+    #[arg(long,value_parser=parse_unit)]
+    input_unit: Option<Unit>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Generate {
+    /// Run AutoCAD commands on a blank drawing or a copy of --in.
+    Script {
+        file: PathBuf,
+        #[arg(long = "in")]
+        base: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value="mm", value_parser=parse_unit)]
+        unit: Unit,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import vector PDF pages into a new DXF or DWG.
+    ImportPdf {
+        file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        pages: Vec<usize>,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        #[arg(long)]
+        layer_prefix: Option<String>,
+        #[arg(long)]
+        no_text: bool,
+        #[arg(long)]
+        no_fills: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a 3D drawing to a colored binary STL.
+    Mesh3d {
+        file: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn parse_unit(s: &str) -> Result<Unit, String> {
     Unit::from_cli_str(s).ok_or_else(|| "expected mm, cm, m, in, or ft".to_string())
 }
@@ -435,7 +494,7 @@ fn main() -> Result<()> {
         return run_serve(None, None, 0, true, None, None, false, None);
     };
     match cmd {
-        Command::Publish {
+        Command::Publish(PublishArgs {
             path,
             out,
             fit,
@@ -444,7 +503,7 @@ fn main() -> Result<()> {
             ctb,
             input_unit,
             json,
-        } => {
+        }) => {
             use cad::publish::{
                 PlotScale, PublishOptions, PublishPlotStyle, expand_publish_targets,
                 write_publish_pdf,
@@ -514,12 +573,13 @@ fn main() -> Result<()> {
             cad::edit::EditOp::Audit { fix },
             json,
         ),
+        Command::Generate(command) => generate(command),
         Command::Info {
             file,
             input_unit,
             json,
         } => run_info(&file, input_unit, json),
-        Command::Diff {
+        Command::Diff(DiffArgs {
             old,
             new,
             tol,
@@ -529,8 +589,9 @@ fn main() -> Result<()> {
             fit,
             xlsx,
             docx,
+            revcloud_out,
             json,
-        } => run_diff(
+        }) => run_diff(
             &old,
             &new,
             tol,
@@ -540,6 +601,7 @@ fn main() -> Result<()> {
             fit,
             xlsx.as_deref(),
             docx.as_deref(),
+            revcloud_out.as_deref(),
             json,
         ),
         Command::Takeoff {
@@ -627,6 +689,7 @@ fn main() -> Result<()> {
             input_unit,
         } => run_grep(&path, &query, json, input_unit),
         Command::Lint {
+            profile,
             file,
             input_unit,
             rules,
@@ -636,6 +699,7 @@ fn main() -> Result<()> {
         } => run_lint(
             &file,
             input_unit,
+            profile,
             rules.as_deref(),
             xlsx.as_deref(),
             json,
@@ -705,6 +769,91 @@ fn main() -> Result<()> {
         }
         Command::Spike { fixtures } => cad::spike::run_spike(&fixtures),
     }
+}
+
+fn generate(command: Generate) -> Result<()> {
+    match command {
+        Generate::Script {
+            file,
+            base,
+            out,
+            unit,
+            json,
+        } => {
+            let mut session = match base {
+                Some(path) => EditSession::open(&path)?,
+                None => EditSession::new_blank(unit),
+            };
+            let (report, _) =
+                cad::script::run_script(&mut session, &std::fs::read_to_string(file)?)?;
+            write_drawing(&session, &out, serde_json::json!(report), json)
+        }
+        Generate::ImportPdf {
+            file,
+            out,
+            pages,
+            scale,
+            layer_prefix,
+            no_text,
+            no_fills,
+            json,
+        } => {
+            let opts = cad::pdf_import::PdfImportOptions {
+                pages,
+                scale,
+                layer_prefix,
+                import_text: !no_text,
+                import_fills: !no_fills,
+                ..Default::default()
+            };
+            let unit = Unit::Millimeters;
+            let mut session = EditSession::new_blank(unit);
+            let (summary, _) = cad::pdf_import::import_pdf_into_session(
+                &mut session,
+                unit,
+                &std::fs::read(file)?,
+                &opts,
+            )?;
+            write_drawing(&session, &out, serde_json::json!(summary), json)
+        }
+        Generate::Mesh3d { file, out, json } => {
+            use std::io::Write;
+            let d = cad::load::load_drawing(&file, None)?;
+            let mesh = cad::workspace::mesh_bundle(&d)?;
+            File::create_new(&out)
+                .with_context(|| format!("creating {}", out.display()))?
+                .write_all(&mesh.stl_bytes)?;
+            if json {
+                println!("{}", serde_json::to_string(&mesh.summary)?)
+            } else {
+                println!(
+                    "Wrote {} triangles in {} parts to {}",
+                    mesh.summary.triangle_count,
+                    mesh.summary.part_count,
+                    out.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_drawing(
+    session: &EditSession,
+    out: &Path,
+    mut report: serde_json::Value,
+    json: bool,
+) -> Result<()> {
+    if let Some(n) = session.write_new(out)? {
+        report["dwg_diagnostics"] = serde_json::json!(n);
+    }
+    report["output"] = serde_json::json!(out);
+    if json {
+        println!("{report}");
+    } else {
+        println!("{report:#}");
+    }
+    Ok(())
 }
 
 fn maintain(file: &Path, out: Option<&Path>, op: cad::edit::EditOp, json: bool) -> Result<()> {
@@ -832,9 +981,10 @@ fn run_diff(
     fit: PageFit,
     xlsx_out: Option<&Path>,
     docx_out: Option<&Path>,
+    revcloud_out: Option<&Path>,
     json: bool,
 ) -> Result<()> {
-    let outputs: Vec<&Path> = [pdf_out, xlsx_out, docx_out]
+    let outputs: Vec<&Path> = [pdf_out, xlsx_out, docx_out, revcloud_out]
         .into_iter()
         .flatten()
         .collect();
@@ -850,6 +1000,11 @@ fn run_diff(
     }
 
     let report = diff_drawings(&old_doc, &new_doc, DiffOptions { tol });
+    if let Some(out) = revcloud_out {
+        let mut session = EditSession::open(new_path)?;
+        cad::workspace::apply_revclouds(&mut session, &report, new_doc.unit, &Default::default())?;
+        session.write_new(out)?;
+    }
     if let Some(pdf_dst) = pdf_out {
         let opts = PdfOptions {
             fit,
@@ -1132,6 +1287,7 @@ fn run_grep(path: &Path, query: &str, json: bool, input_unit: Option<Unit>) -> R
 fn run_lint(
     file: &Path,
     input_unit: Option<Unit>,
+    profile: Option<LintProfile>,
     rules_path: Option<&Path>,
     xlsx_out: Option<&Path>,
     json: bool,
@@ -1141,7 +1297,8 @@ fn run_lint(
         let inputs: Vec<&Path> = [Some(file), rules_path].into_iter().flatten().collect();
         check_output_collisions(&inputs, &[dst])?;
     }
-    let rules = rules_path.map(load_lint_rules).transpose()?;
+    let rules =
+        LintRules::with_profile_override(profile, rules_path.map(load_lint_rules).transpose()?);
     let drawing = cad::load::load_drawing(file, input_unit)?;
     let report = lint_drawing(&drawing, &LintOptions { rules });
     if let Some(dst) = xlsx_out {
@@ -1393,7 +1550,7 @@ fn print_diff(
 }
 
 fn info_json(d: &Drawing, counts: &BTreeMap<&str, usize>) -> serde_json::Value {
-    serde_json::json!({
+    let mut info = serde_json::json!({
         "file": d.source_path,
         "version": d.version,
         "code_page": d.code_page,
@@ -1411,7 +1568,11 @@ fn info_json(d: &Drawing, counts: &BTreeMap<&str, usize>) -> serde_json::Value {
         })),
         "skipped_types": d.skipped_types,
         "skipped_cycles": d.skipped_cycles,
-    })
+    });
+    if let Some(mesh) = &d.mesh3d {
+        info["mesh3d"] = serde_json::json!(mesh.summary);
+    }
+    info
 }
 
 fn print_info(d: &Drawing, counts: &BTreeMap<&str, usize>) {
@@ -1423,6 +1584,12 @@ fn print_info(d: &Drawing, counts: &BTreeMap<&str, usize>) {
         eprintln!(
             "warning: assumed: true - $INSUNITS is unset or unsupported, using {}; pass --input-unit to override",
             d.unit.short_name()
+        );
+    }
+    if let Some(mesh) = &d.mesh3d {
+        println!(
+            "3D mesh:    {} parts, {} triangles",
+            mesh.summary.part_count, mesh.summary.triangle_count
         );
     }
     println!("Blocks:     {}", d.blocks.len());

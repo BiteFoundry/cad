@@ -743,6 +743,7 @@ fn for_each_seg(kind: &EntityKind, xform: Affine2d, visit: &mut impl FnMut(Seg))
         EntityKind::Insert { .. }
         | EntityKind::MultiLeader { .. }
         | EntityKind::MLine { .. }
+        | EntityKind::SolidWire { .. }
         | EntityKind::Tolerance { .. } => {}
     }
 }

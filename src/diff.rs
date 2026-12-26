@@ -239,9 +239,19 @@ fn collect_leaves(
     walk_all_leaves(drawing, &mut |v| {
         // Masks and images are not drawn geometry: they never count as a change. Neither does a
         // multileader without text, which has nothing to be compared by.
-        let Some(logical) = v.entity.kind.logical() else {
-            return;
+        // Closed 3DFACE outlines participated in 2D Diff before solid wireframes.
+        let kind = &v.entity.kind;
+        let logical = match (kind, kind.drawn()) {
+            (
+                EntityKind::SolidWire {
+                    kind_name: "3DFACE",
+                    ..
+                },
+                [outline @ EntityKind::Polyline { .. }],
+            ) => Some(outline),
+            _ => kind.logical(),
         };
+        let Some(logical) = logical else { return };
         if matches!(
             logical,
             EntityKind::Wipeout { .. } | EntityKind::RasterImage { .. }
@@ -717,6 +727,7 @@ impl Shape {
             EntityKind::Insert { .. } => unreachable!("walk_all_leaves expands inserts"),
             EntityKind::MultiLeader { .. }
             | EntityKind::MLine { .. }
+            | EntityKind::SolidWire { .. }
             | EntityKind::Tolerance { .. } => {
                 unreachable!("compared as the text or the path they stand for")
             }

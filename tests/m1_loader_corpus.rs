@@ -16,15 +16,15 @@ use serde_json::json;
 /// `(fixture, model-space entities loaded, block definitions)`.
 const CORPUS: [(&str, usize, usize); 19] = [
     ("local/sample-bridge-pier.dxf", 135, 0),
-    ("open/acadsharp-mit/sample_AC1015.dwg", 156, 23),
-    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 156, 23),
-    ("open/acadsharp-mit/sample_AC1018.dwg", 156, 23),
-    ("open/acadsharp-mit/sample_AC1021.dwg", 156, 23),
-    ("open/acadsharp-mit/sample_AC1024.dwg", 156, 23),
-    ("open/acadsharp-mit/sample_AC1027.dwg", 156, 23),
-    ("open/acadsharp-mit/sample_AC1032.dwg", 156, 23),
-    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 156, 23),
-    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 156, 23),
+    ("open/acadsharp-mit/sample_AC1015.dwg", 162, 23),
+    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 162, 23),
+    ("open/acadsharp-mit/sample_AC1018.dwg", 162, 23),
+    ("open/acadsharp-mit/sample_AC1021.dwg", 162, 23),
+    ("open/acadsharp-mit/sample_AC1024.dwg", 162, 23),
+    ("open/acadsharp-mit/sample_AC1027.dwg", 162, 23),
+    ("open/acadsharp-mit/sample_AC1032.dwg", 162, 23),
+    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 162, 23),
+    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 162, 23),
     ("open/contoso-cc0/Ground.dwg", 25_569, 74),
     ("open/contoso-cc0/Level_2.dwg", 17_090, 30),
     ("open/ezdxf-mit/3_us_main.dxf", 10_053, 0),
@@ -139,6 +139,7 @@ fn numbers(kind: &EntityKind) -> Vec<f64> {
         EntityKind::Point { pos, rotation } => vec![pos.x, pos.y, *rotation],
         EntityKind::MultiLeader { parts, .. }
         | EntityKind::MLine { parts, .. }
+        | EntityKind::SolidWire { parts, .. }
         | EntityKind::Tolerance { parts, .. } => parts.iter().flat_map(numbers).collect(),
     }
 }
@@ -856,15 +857,15 @@ fn solids_load_as_fills_and_3d_faces_as_outlines() {
         );
     }
     // A 3DFACE is seen in plan, as one closed outline; a triangle repeats its last corner.
-    let face = |corners: &[(f64, f64)]| EntityKind::Polyline {
-        verts: corners
-            .iter()
-            .map(|&(x, y)| (Point::new(x, y), 0.0))
-            .collect(),
-        closed: true,
-        plinegen: false,
-        constant_width: 0.0,
-        widths: Box::default(),
+    let face = |corners: &[(f64, f64)]| EntityKind::SolidWire {
+        kind_name: "3DFACE",
+        parts: Box::new([EntityKind::polyline(
+            corners
+                .iter()
+                .map(|&(x, y)| (Point::new(x, y), 0.))
+                .collect::<Vec<_>>(),
+            true,
+        )]),
     };
     assert_eq!(
         d.entities[2].kind,

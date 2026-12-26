@@ -16,8 +16,6 @@ use std::io::{self, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use acadrust::CadDocument;
-use acadrust::types::DxfVersion;
 use bitefoundry_mcp::{McpError, McpResult};
 use bitefoundry_runtime::{PathScope, check_unlinked, hex_encode, write_atomic_no_follow};
 use serde::Serialize;
@@ -170,17 +168,6 @@ fn unit_of(name: &str) -> Option<Unit> {
     }
 }
 
-/// `$INSUNITS` of `unit`.
-const fn unit_to_insunits(unit: Unit) -> i16 {
-    match unit {
-        Unit::Inches => 1,
-        Unit::Feet => 2,
-        Unit::Millimeters => 4,
-        Unit::Centimeters => 5,
-        Unit::Meters => 6,
-    }
-}
-
 /// Millimeters in one `unit`, which the default sizes of a text and a dimension scale with.
 const fn mm_per(unit: Unit) -> f64 {
     match unit {
@@ -295,7 +282,7 @@ impl Target {
 
 /// Make the file `path` with `bytes`. A file that is there stays as it is, and one that could
 /// not be written whole is removed.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -445,14 +432,7 @@ pub fn create_2d(scope: &PathScope, created: &CreatedFiles, args: &Args) -> McpR
             return Err(target.taken(TOOL));
         }
         let unit = unit.unwrap_or(Unit::Millimeters);
-        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-        doc.header.insertion_units = unit_to_insunits(unit);
-        doc.header.measurement = if matches!(unit, Unit::Inches | Unit::Feet) {
-            0
-        } else {
-            1
-        };
-        (EditSession::from_document(doc), unit)
+        (EditSession::new_blank(unit), unit)
     };
 
     let ops = drawing_ops(args, mm_per(unit))?;

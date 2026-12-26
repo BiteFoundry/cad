@@ -462,6 +462,10 @@ impl Script {
             doc.header.current_layer_name.clone()
         };
         let op = match cmd {
+            "REVCLOUD" => {
+                let (points, _) = i.path()?;
+                EditOp::revcloud(layer, points)
+            }
             "LINE" | "L" | "PLINE" | "PL" => {
                 let (mut points, closed) = i.path()?;
                 if matches!(cmd, "PLINE" | "PL") {

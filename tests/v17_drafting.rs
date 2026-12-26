@@ -676,7 +676,7 @@ fn cad_edit_writes_a_new_dwg_file_and_replaces_none() {
         .unwrap();
     let ops = &tool["inputSchema"]["properties"]["operations"];
     let named = ops["items"]["properties"]["op"]["enum"].as_array().unwrap();
-    assert_eq!(named.len(), 48, "{named:?}");
+    assert_eq!(named.len(), 49, "{named:?}");
     let described = ops["description"].as_str().unwrap();
     for op in [
         "offset",

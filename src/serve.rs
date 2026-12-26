@@ -58,14 +58,14 @@ use crate::report::{ReportLang, ReportOptions};
 use crate::shx;
 use crate::spatial::{Aabb, Point};
 use crate::workspace::{
-    AuditRequest, BoxParams, EditBody, EntityQuery, ExportError, ExportKind, PublishRequest,
-    SavedRevision, Scope, SnapParams, TABLE_PAGE_ROWS, TabCore, Visibility, WblockRequest,
-    add_sidecar_lists, build_tab_core, check_editable, dedup_folder_name, edit_session,
-    edited_tab_core, export_tab_bytes, file_name, folder_sidecar_name, folder_upload_name,
-    grips_json, is_cad_name, load_drawing_in_scope, modified_dwg_bytes, pick_entity,
-    query_entities, read_dir_sidecars, register_sidecar, resolve_folder_asset, resolve_layout,
-    resolve_plot_style, sanitize_name, scope_resolver, select_box_json, snap_json, table_page_json,
-    viewport_cadv,
+    AuditRequest, BoxParams, EditBody, EntityQuery, ExportError, ExportKind, GeneratedTab,
+    PublishRequest, SavedRevision, Scope, ScriptRequest, SnapParams, TABLE_PAGE_ROWS, TabCore,
+    Visibility, WblockRequest, add_sidecar_lists, build_tab_core, check_editable,
+    dedup_folder_name, edit_session, edited_tab_core, export_tab_bytes, file_name,
+    folder_sidecar_name, folder_upload_name, grips_json, is_cad_name, load_drawing_in_scope,
+    modified_dwg_bytes, pick_entity, query_entities, read_dir_sidecars, register_sidecar,
+    resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name, scope_resolver,
+    select_box_json, snap_json, table_page_json, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -309,6 +309,11 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/tabs/{id}/unit", post(post_unit))
         .route("/api/folder/open", post(post_folder_open))
         .route("/api/info", get(get_info))
+        .route("/api/mesh3d", get(get_mesh))
+        .route("/api/lint", get(get_lint))
+        .route("/api/script", post(post_script))
+        .route("/api/import-pdf", post(post_import_pdf).layer(open_limit))
+        .route("/api/diff-revclouds", post(post_revclouds))
         .route("/api/table", get(get_table))
         .route("/api/viewport", get(get_viewport))
         .route("/api/pick", get(get_pick))
@@ -1637,6 +1642,132 @@ async fn get_agent_model(
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
 }
 
+async fn get_mesh(State(ws): State<Arc<Workspace>>, Query(q): Query<TabParam>) -> Api<Bytes> {
+    let tab = ws.tab(q.tab.as_deref())?;
+    blocking(move || {
+        tab.core
+            .mesh_envelope()
+            .map(Bytes::from)
+            .map_err(bad_request)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LintQuery {
+    tab: Option<String>,
+    #[serde(default)]
+    profile: crate::lint::LintProfile,
+}
+
+async fn get_lint(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<LintQuery>,
+) -> Api<Json<Value>> {
+    let tab = ws.tab(q.tab.as_deref())?;
+    blocking(move || Ok(Json(tab.core.lint_profile(q.profile).info_json()))).await
+}
+
+async fn post_script(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+    Json(body): Json<ScriptRequest>,
+) -> Api<Json<Value>> {
+    let ((report, edit), tab) = edit_tab(ws, target, move |session, _| {
+        crate::script::run_script(session, &body.script)
+    })
+    .await?;
+    Ok(Json(
+        json!({"info":tab.core.info,"report":report,"edit":edit}),
+    ))
+}
+
+fn open_generated(ws: &Workspace, generated: GeneratedTab) -> Api<Json<Value>> {
+    let GeneratedTab {
+        core,
+        bytes,
+        mut response,
+    } = generated;
+    let path = ws.store_upload(&(core.file_name.clone(), bytes.into()))?;
+    let tab = TabEntry {
+        id: String::new(),
+        canonical_path: fs::canonicalize(&path).map_err(|e| internal(e.into()))?,
+        raw_path: path.clone(),
+        path,
+        disk_sha256: None,
+        unit: Some(core.drawing.unit),
+        old_path: None,
+        folder: None,
+        plot_styles: Vec::new(),
+        parsed: OnceLock::new(),
+        core,
+    };
+    let mut state = ws.write();
+    let at = state.tabs.len();
+    response["tab_id"] = json!(state.insert(at, tab));
+    response["info"] = state.tabs[at].core.info.clone();
+    response["workspace"] = workspace_json(&state);
+    Ok(Json(response))
+}
+
+async fn post_revclouds(
+    State(ws): State<Arc<Workspace>>,
+    Query(q): Query<TabParam>,
+    body: Option<Json<crate::revcloud::DiffRevcloudOptions>>,
+) -> Api<Json<Value>> {
+    let opts = body.map(|b| b.0).unwrap_or_default();
+    let tab = ws.tab(q.tab.as_deref())?;
+    blocking(move || {
+        let session = tab.session().map_err(bad_request)?;
+        open_generated(
+            &ws,
+            GeneratedTab::revclouds(&tab.core, session, &opts).map_err(bad_request)?,
+        )
+    })
+    .await
+}
+
+async fn post_import_pdf(
+    State(ws): State<Arc<Workspace>>,
+    Query(target): Query<EditTarget>,
+    mut form: Multipart,
+) -> Api<Json<Value>> {
+    let mut file = None;
+    let mut opts = crate::pdf_import::PdfImportOptions::default();
+    while let Some(field) = form.next_field().await.map_err(form_error)? {
+        match field.name() {
+            Some("file") => {
+                file = Some((
+                    field.file_name().unwrap_or("drawing.pdf").to_owned(),
+                    field.bytes().await.map_err(form_error)?,
+                ))
+            }
+            Some("options") => {
+                opts = serde_json::from_slice(&field.bytes().await.map_err(form_error)?)
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?
+            }
+            _ => {}
+        }
+    }
+    let (name, bytes) = file.ok_or_else(|| ApiError::bad_request("expected the field: file"))?;
+    if target.tab.is_none() {
+        return blocking(move || {
+            open_generated(
+                &ws,
+                GeneratedTab::pdf(&name, &bytes, &opts).map_err(bad_request)?,
+            )
+        })
+        .await;
+    }
+    let ((summary, edit), tab) = edit_tab(ws.clone(), target, move |session, unit| {
+        crate::pdf_import::import_pdf_into_session(session, unit, &bytes, &opts)
+    })
+    .await?;
+    Ok(Json(
+        json!({"workspace":workspace_json(&ws.read()),"tab_id":tab.id,"info":tab.core.info,"summary":summary,"edit":edit}),
+    ))
+}
+
 async fn get_info(
     State(ws): State<Arc<Workspace>>,
     Query(TabParam { tab }): Query<TabParam>,
@@ -1726,11 +1857,11 @@ struct EditTarget {
 
 /// Run `step` on the edit session of a tab and show its document in the tab from then on. The
 /// tab keeps its id, its unit, and what it names in its folder or beside it.
-async fn edit_tab(
+async fn edit_tab<T: Send + 'static>(
     ws: Arc<Workspace>,
     target: EditTarget,
-    step: impl FnOnce(&mut EditSession) -> Result<EditSummary> + Send + 'static,
-) -> Api<(EditSummary, Arc<TabEntry>)> {
+    step: impl FnOnce(&mut EditSession, Unit) -> Result<T> + Send + 'static,
+) -> Api<(T, Arc<TabEntry>)> {
     let id = ws.tab(target.tab.as_deref())?.id.clone();
     let _gate = ws.lock_tab(&id).await;
     let original = ws.tab(Some(&id))?;
@@ -1740,7 +1871,7 @@ async fn edit_tab(
     let (tab, summary) = blocking(move || {
         let mut edit = original.session().map_err(bad_request)?;
         let before = edit.current_rev_id();
-        let summary = step(&mut edit).map_err(bad_request)?;
+        let summary = step(&mut edit, original.core.drawing.unit).map_err(bad_request)?;
         let tab = if edit.current_rev_id() == before {
             original
         } else {
@@ -1773,7 +1904,7 @@ async fn post_edit(
     if body.allows_paper() {
         target.layout = None;
     }
-    edit_tab(ws, target, move |edit| body.apply(edit))
+    edit_tab(ws, target, move |edit, _| body.apply(edit))
         .await
         .map(|(summary, _)| Json(summary))
 }
@@ -1782,7 +1913,7 @@ async fn post_edit_undo(
     State(ws): State<Arc<Workspace>>,
     Query(target): Query<EditTarget>,
 ) -> Api<Json<EditSummary>> {
-    edit_tab(ws, target, EditSession::undo)
+    edit_tab(ws, target, |e, _| e.undo())
         .await
         .map(|(summary, _)| Json(summary))
 }
@@ -1791,7 +1922,7 @@ async fn post_edit_redo(
     State(ws): State<Arc<Workspace>>,
     Query(target): Query<EditTarget>,
 ) -> Api<Json<EditSummary>> {
-    edit_tab(ws, target, EditSession::redo)
+    edit_tab(ws, target, |e, _| e.redo())
         .await
         .map(|(summary, _)| Json(summary))
 }
@@ -2018,6 +2149,7 @@ async fn get_photo(
 
 #[derive(Debug, Deserialize)]
 struct ExportParams {
+    profile: Option<crate::lint::LintProfile>,
     kind: ExportKind,
     #[serde(default)]
     scope: Scope,
@@ -2038,6 +2170,10 @@ async fn post_export(
 ) -> Api<Response> {
     params.layout = (params.layout).filter(|_| params.kind == ExportKind::DrawingPdf);
     let body: Option<Value> = serde_json::from_slice(&body).ok();
+    if let Some(profile) = body.as_ref().and_then(|b| b.get("profile")) {
+        params.profile = serde_json::from_value(profile.clone())
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
     let field = body.and_then(|body| Some(body["plot_style"].as_str()?.to_owned()));
     params.plot_style = field.or(params.plot_style);
     export(&ws, params, "cad-export").await
@@ -2146,6 +2282,7 @@ async fn post_report(
         ReportFormat::Pdf => ExportKind::ReportPdf,
     };
     let params = ExportParams {
+        profile: None,
         kind,
         scope: Scope::Tab,
         tab,
@@ -2166,6 +2303,7 @@ enum Exported {
 /// browser names the saved file after the drawing.
 async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Response> {
     let ExportParams {
+        profile,
         kind,
         scope,
         tab,
@@ -2205,8 +2343,16 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
             let bytes = if kind == ExportKind::ModifiedDwg {
                 modified_dwg_bytes(core).map(|(bytes, warned)| (bytes, Some(warned)))
             } else {
-                let bytes =
-                    export_tab_bytes(kind, core, layout, &report, &plot_style, markup, photo);
+                let bytes = export_tab_bytes(
+                    kind,
+                    profile,
+                    core,
+                    layout,
+                    &report,
+                    &plot_style,
+                    markup,
+                    photo,
+                );
                 bytes.map(|bytes| (bytes, None))
             };
             bytes.map_err(|e| match e {
@@ -2354,7 +2500,7 @@ async fn post_audit(
         tab: Some(q.tab),
         layout: None,
     };
-    let (summary, tab) = edit_tab(ws, target, move |e| e.apply_batch(&[op])).await?;
+    let (summary, tab) = edit_tab(ws, target, move |e, _| e.apply_batch(&[op])).await?;
     Ok(Json(
         json!({"report":summary.audit,"info":tab.core.info,"edit":summary}),
     ))

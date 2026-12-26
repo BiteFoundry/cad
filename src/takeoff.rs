@@ -383,6 +383,7 @@ pub(crate) fn outline_keys(
         | EntityKind::Insert { .. }
         | EntityKind::MultiLeader { .. }
         | EntityKind::MLine { .. }
+        | EntityKind::SolidWire { .. }
         | EntityKind::Tolerance { .. }
         | EntityKind::Point { .. } => (Vec::new(), Vec::new()),
     }

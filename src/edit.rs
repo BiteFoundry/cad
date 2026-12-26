@@ -212,6 +212,16 @@ pub enum EditOp {
         start_deg: f64,
         end_deg: f64,
     },
+    AddRevcloud {
+        #[serde(default = "default_layer")]
+        layer: String,
+        points: Vec<[f64; 2]>,
+        arc_length: Option<f64>,
+        bulge: Option<f64>,
+        color: Option<String>,
+        tag: Option<String>,
+        text_height: Option<f64>,
+    },
     AddText {
         #[serde(default = "default_layer")]
         layer: String,
@@ -490,6 +500,28 @@ impl EditSession {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        Self::from_bytes(&path.to_string_lossy(), &std::fs::read(path)?)
+    }
+
+    /// Write a fresh drawing in the requested format and return DWG diagnostics, if applicable.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_new(&self, path: &std::path::Path) -> Result<Option<usize>> {
+        use anyhow::Context;
+        let (bytes, diagnostics) = match path.extension().and_then(|s| s.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("dwg") => {
+                let (bytes, n) = self.export_dwg_bytes()?;
+                (bytes, Some(n))
+            }
+            Some(e) if e.eq_ignore_ascii_case("dxf") => (self.export_dxf_bytes()?, None),
+            _ => bail!("expected a .dxf or .dwg output"),
+        };
+        crate::cad_gen::write_new(path, &bytes)
+            .with_context(|| format!("creating {}", path.display()))?;
+        Ok(diagnostics)
+    }
+
     /// A blank R2013 (`AC1027`) drawing session initialized for `unit`.
     pub fn new_blank(unit: Unit) -> Self {
         let mut doc = CadDocument::with_version(DxfVersion::AC1027);
@@ -667,6 +699,20 @@ impl EditSession {
     }
 }
 
+impl EditOp {
+    pub(crate) fn revcloud(layer: String, points: Vec<[f64; 2]>) -> Self {
+        Self::AddRevcloud {
+            layer,
+            points,
+            arc_length: None,
+            bulge: None,
+            color: None,
+            tag: None,
+            text_height: None,
+        }
+    }
+}
+
 fn apply_op(
     doc: &mut CadDocument,
     op: &EditOp,
@@ -709,6 +755,52 @@ fn apply_op(
             let (start, end) = (start_deg.to_radians(), end_deg.to_radians());
             let arc = ArcEntity::from_center_radius_angles(at(*cx, *cy), *r, start, end);
             add(doc, touched, layer, EntityType::Arc(arc))?;
+        }
+        EditOp::AddRevcloud {
+            layer,
+            points,
+            arc_length,
+            bulge,
+            color,
+            tag,
+            text_height,
+        } => {
+            let cloud = crate::revcloud::build_revcloud_lwpolyline(
+                layer,
+                points,
+                *arc_length,
+                *bulge,
+                None,
+            )?;
+            let start = touched.created.len();
+            add(doc, touched, layer, EntityType::LwPolyline(cloud))?;
+            if let Some(tag) = tag {
+                let height = text_height.unwrap_or(2.5);
+                anyhow::ensure!(
+                    height.is_finite() && height > 0.,
+                    "expected positive text height"
+                );
+                let bounds =
+                    Aabb::from_points(points.iter().map(|&[x, y]| Point::new(x, y))).unwrap();
+                let text = Text::with_value(tag.as_str(), at(bounds.min_x, bounds.max_y + height))
+                    .with_height(height);
+                add(doc, touched, layer, EntityType::Text(text))?;
+            }
+            if let Some(color) = color {
+                let handles: Vec<_> = touched.created[start..]
+                    .iter()
+                    .map(|h| format!("{h:X}"))
+                    .collect();
+                edit_annot::apply_set_properties(
+                    doc,
+                    &handles,
+                    None,
+                    Some(color),
+                    None,
+                    None,
+                    touched,
+                )?;
+            }
         }
         EditOp::AddText {
             layer,

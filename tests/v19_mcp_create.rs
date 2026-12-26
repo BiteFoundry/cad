@@ -1035,16 +1035,32 @@ fn serve_offers_the_create_tools_only_with_mcp_allow_write() {
     assert_eq!(refused["isError"], true, "{refused}");
     let message = refused["content"][0]["text"].as_str().unwrap();
     assert!(message.contains("read-only"), "{message}");
+    for name in ["cad_script", "cad_import_pdf"] {
+        assert!(!names.iter().any(|t| t == name));
+        let refused = read_only.rpc(
+            "tools/call",
+            json!({"name":name,"arguments":{"out_file":"new.dxf"}}),
+        );
+        assert_eq!(refused["isError"], true);
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+    }
     assert_eq!(names_in(&read_only.root), ["notes.txt"]);
     assert_eq!(read_only.get("/api/agent-events")["seq"], 0);
 
     let server = Server::start("serve_read_write", true);
     let names = server.tool_names();
-    assert_eq!(names.len(), 19, "{names:?}");
+    assert_eq!(names.len(), 21, "{names:?}");
     let tail = [
         "cad_edit",
         "cad_create_2d",
         "cad_create_3d",
+        "cad_script",
+        "cad_import_pdf",
         "cad_focus",
         "cad_viewer_state",
     ];

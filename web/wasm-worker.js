@@ -98,6 +98,15 @@ async function answer({ method, path, headers, body, parts }) {
   }
   if (at === "POST /api/folder/open") return json(engine.open_folder_file(jsonField(body, "file")));
   if (at === "GET /api/info") return json(engine.info_json(tab));
+  if (at === "GET /api/mesh3d") return binary(engine.mesh3d_bundle(tab), "application/octet-stream");
+  if (at === "GET /api/lint") return json(engine.lint_json(tab, query.get("profile") ?? "default"));
+  if (at === "POST /api/script") return json(engine.run_script(tab, body ?? "{}"));
+  if (at === "POST /api/diff-revclouds") return json(engine.diff_revclouds(tab, body ?? "{}"));
+  if (at === "POST /api/import-pdf") {
+    const [filename, bytes] = sentFile(query, body, parts);
+    const options = parts.find((part) => part.name === "options")?.value ?? "{}";
+    return json(engine.import_pdf(tab, filename, bytes, options));
+  }
   if (at === "GET /api/viewport") {
     const view = new Float64Array(["min_x", "min_y", "max_x", "max_y"].map(number));
     const [mode, layers] = [query.get("mode"), query.get("layers")];
@@ -185,9 +194,12 @@ async function answer({ method, path, headers, body, parts }) {
     if (FONT_KINDS.has(kind)) await ensureFont();
     const utc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
     // As the server reads it: the field `plot_style` of a JSON body, and else the one of the query.
+    let profile = query.get("profile");
     let plotStyle = query.get("plot_style");
     try {
-      const sent = JSON.parse(body)?.plot_style;
+      const fields = JSON.parse(body);
+      if (typeof fields?.profile === "string") profile = fields.profile;
+      const sent = fields?.plot_style;
       if (typeof sent === "string") plotStyle = sent;
     } catch {
       // No body, or one that is not JSON.
@@ -195,7 +207,7 @@ async function answer({ method, path, headers, body, parts }) {
     // A DWG comes with the count of table records its writer warns of, which is a header.
     const modified = kind === "modified_dwg" ? engine.export_modified_dwg(tab)
       : kind === "modified_dxf" ? engine.export_modified_dxf(tab) : null;
-    const bytes = modified?.bytes ?? engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"), plotStyle);
+    const bytes = modified?.bytes ?? engine.export_bytes(kind, query.get("scope"), tab, utc, query.get("lang"), query.get("layout"), plotStyle, profile);
     const { extension, content_type: type } = JSON.parse(WasmEngine.export_file_type(kind));
     const more = { "Content-Disposition": `attachment; filename="cad-export.${extension}"` };
     if (modified) {

@@ -562,6 +562,19 @@ pub fn index_drawing(drawing: &mut Drawing) {
         blocks[i].has_infinite = true;
     }
     drawing.entity_bboxes = root_bboxes(&drawing.entities, &drawing.blocks);
+    if !drawing.nested_solid_wires.is_empty() {
+        let mut owners: std::collections::HashMap<_, _> = drawing
+            .entities
+            .iter()
+            .zip(&mut drawing.entity_bboxes)
+            .map(|(e, b)| (e.handle, b))
+            .collect();
+        for wire in &drawing.nested_solid_wires {
+            if let Some(bounds) = owners.get_mut(&wire.instance_path[0].0) {
+                **bounds = bounds.union(wire.bbox);
+            }
+        }
+    }
     drawing.world_bbox = union_all(&drawing.entity_bboxes);
     drawing.bvh = FlatBvh::build(&drawing.entity_bboxes);
     for layout in &mut drawing.layouts {
@@ -748,6 +761,21 @@ impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
             Affine2d::IDENTITY,
             None,
         );
+        // These edges have already undergone the full 3D INSERT transform.
+        for wire in &d.nested_solid_wires {
+            if wire.entity.visible && !self.is_culled(wire.bbox) {
+                (self.on_leaf)(VisitedLeaf {
+                    entity: &wire.entity,
+                    key: LeafKey {
+                        instance_path: wire.instance_path.clone(),
+                        handle: wire.entity.handle,
+                    },
+                    xform: Affine2d::IDENTITY,
+                    style: resolve_effective_style(d, &wire.entity.style, None),
+                    world_bbox: wire.bbox,
+                });
+            }
+        }
     }
 
     fn is_culled(&self, world_bbox: Aabb) -> bool {

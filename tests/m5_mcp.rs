@@ -34,13 +34,15 @@ const READ_TOOLS: [&str; 11] = [
     "cad_sheets",
     "cad_tables",
 ];
-const WRITE_TOOLS: [&str; 6] = [
+const WRITE_TOOLS: [&str; 8] = [
     "cad_markup_add",
     "cad_export",
     "cad_sanitize",
     "cad_edit",
     "cad_create_2d",
     "cad_create_3d",
+    "cad_script",
+    "cad_import_pdf",
 ];
 
 struct Server {
@@ -135,7 +137,7 @@ async fn read_only_mode_hides_and_refuses_the_write_tools() {
     let stdio = Server::new(&root, false);
     let all = stdio.tool_names().await;
     assert_eq!(all, [&READ_TOOLS[..], &WRITE_TOOLS[..]].concat());
-    assert_eq!(all.len(), 17);
+    assert_eq!(all.len(), 19);
     // The tools that need the viewer of `cad serve` are neither listed nor answered.
     for live in ["cad_focus", "cad_viewer_state"] {
         let call = json!({ "name": live, "arguments": {} });
@@ -160,6 +162,14 @@ async fn read_only_mode_hides_and_refuses_the_write_tools() {
         ("cad_edit", edit),
         ("cad_create_2d", create_2d),
         ("cad_create_3d", create_3d),
+        (
+            "cad_script",
+            json!({"script":"ZOOM E","out_file":"new.dxf"}),
+        ),
+        (
+            "cad_import_pdf",
+            json!({"in_file":"test.pdf","out_file":"new.dxf"}),
+        ),
     ] {
         let error = server.err(tool, args).await;
         assert!(error.contains("read-only"), "{error}");

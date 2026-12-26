@@ -18,7 +18,7 @@ use crate::edit::{
     grips_for_entity, layer_style, linetype_names, select_box, snap_point,
 };
 use crate::geom;
-use crate::lint::{LintOptions, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
+use crate::lint::{LintOptions, LintProfile, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
 use crate::load::{ResolveFile, translate_document};
 use crate::markup::{MarkupFile, OwnershipError};
 use crate::model::LayoutViewport;
@@ -138,6 +138,7 @@ pub enum ExportKind {
     ReportDocx,
     ReportPdf,
     LintXlsx,
+    MeshStl,
     SheetsPdf,
     SheetsXlsx,
     TablesXlsx,
@@ -168,6 +169,7 @@ impl ExportKind {
                 "docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             ),
+            Self::MeshStl => ("stl", "model/stl"),
             Self::ModifiedDxf => ("dxf", "application/dxf"),
             Self::ModifiedDwg => ("dwg", "application/acad"),
         }
@@ -203,7 +205,119 @@ pub struct TabCore {
     pub edit: Option<EditSession>,
 }
 
+#[derive(Deserialize)]
+pub struct ScriptRequest {
+    pub script: String,
+}
+
+pub fn mesh_bundle(drawing: &Drawing) -> Result<&crate::mesh3d::Mesh3dBundle> {
+    drawing
+        .mesh3d
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("this drawing has no 3D mesh"))
+}
+
+pub fn apply_revclouds(
+    edit: &mut EditSession,
+    diff: &DiffReport,
+    unit: Unit,
+    opts: &crate::revcloud::DiffRevcloudOptions,
+) -> Result<EditSummary> {
+    let ops: Vec<_> = crate::revcloud::diff_revcloud_specs(diff, unit, opts)
+        .into_iter()
+        .map(|spec| EditOp::AddRevcloud {
+            layer: opts.layer.clone(),
+            points: spec.polygon,
+            arc_length: spec.arc_length,
+            bulge: None,
+            color: opts.color.clone(),
+            text_height: spec.label.as_ref().map(|l| l.2),
+            tag: spec.label.map(|l| l.0),
+        })
+        .collect();
+    edit.apply_batch(&ops)
+}
+
+/// A standalone uploaded drawing. Its bytes identify the new file and its session keeps undo.
+pub struct GeneratedTab {
+    pub core: TabCore,
+    pub bytes: Vec<u8>,
+    pub response: Value,
+}
+
+impl GeneratedTab {
+    fn new(
+        name: &str,
+        suffix: &str,
+        edit: EditSession,
+        unit: Unit,
+        response: Value,
+    ) -> Result<Self> {
+        let name = sanitize_name(name, "drawing");
+        let stem = Path::new(&name)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let source = format!("{stem}{suffix}.dxf");
+        let bytes = edit.export_dxf_bytes()?;
+        let core = edited_tab_core(edit, source.into(), Some(unit), true, &mut |_| None);
+        Ok(Self {
+            core,
+            bytes,
+            response,
+        })
+    }
+
+    pub fn pdf(
+        name: &str,
+        bytes: &[u8],
+        opts: &crate::pdf_import::PdfImportOptions,
+    ) -> Result<Self> {
+        let unit = Unit::Millimeters;
+        let mut session = EditSession::new_blank(unit);
+        let (summary, edit) =
+            crate::pdf_import::import_pdf_into_session(&mut session, unit, bytes, opts)?;
+        Self::new(
+            name,
+            "",
+            session,
+            unit,
+            json!({"summary":summary,"edit":edit}),
+        )
+    }
+
+    pub fn revclouds(
+        tab: &TabCore,
+        mut session: EditSession,
+        opts: &crate::revcloud::DiffRevcloudOptions,
+    ) -> Result<Self> {
+        let diff = tab
+            .diff
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("expected a Diff tab"))?;
+        let unit = tab.drawing.unit;
+        let edit = apply_revclouds(&mut session, diff, unit, opts)?;
+        Self::new(
+            &tab.file_name,
+            "-revcloud",
+            session,
+            unit,
+            json!({"count":diff.clusters.len(),"edit":edit}),
+        )
+    }
+}
+
 impl TabCore {
+    pub fn lint_profile(&self, profile: LintProfile) -> LintReport {
+        let mut report = lint_drawing(&self.drawing, &LintOptions::from_profile(profile));
+        report.file.clone_from(&self.lint.file);
+        report
+    }
+
+    pub fn mesh_envelope(&self) -> Result<Vec<u8>> {
+        mesh_bundle(&self.drawing)?.to_http_envelope()
+    }
+
     pub fn mark_saved_rev(&mut self, rev_id: u64) -> Result<Value> {
         let edit = self
             .edit
@@ -435,6 +549,9 @@ pub fn info_json(
         "unresolved_images": drawing.unresolved_images,
         "images": image_placements(drawing),
     });
+    if let Some(mesh) = &drawing.mesh3d {
+        info["mesh3d"] = json!(mesh.summary);
+    }
     if let Some((old, report)) = diff {
         let layers = report.by_layer.keys().map(|name| {
             layer_row(
@@ -1192,8 +1309,10 @@ pub fn query_entities(drawing: &Drawing, filter: &EntityQuery) -> Value {
 /// drawing is a [`ExportError::Conflict`]. `read_photo` gives the bytes of a defect's
 /// `photo_path`, and a photo it cannot give fails the report. The PDFs of the drawing and of its
 /// sheets are plotted with `plot_style`.
+#[allow(clippy::too_many_arguments)]
 pub fn export_tab_bytes<LM, RP>(
     kind: ExportKind,
+    profile: Option<LintProfile>,
     tab: &TabCore,
     layout: Option<&LayoutSpace>,
     report_opts: &ReportOptions,
@@ -1250,7 +1369,15 @@ where
         ExportKind::ReportPdf => {
             inspection_pdf_bytes(&tab.drawing, &markup()?, report_opts, read_photo)
         }
-        ExportKind::LintXlsx => lint_xlsx_bytes_with_lang(&tab.lint, lang),
+        ExportKind::MeshStl => {
+            let mesh =
+                mesh_bundle(&tab.drawing).map_err(|e| ExportError::BadRequest(e.to_string()))?;
+            Ok(mesh.stl_bytes.to_vec())
+        }
+        ExportKind::LintXlsx => {
+            let lint = profile.map(|p| tab.lint_profile(p));
+            lint_xlsx_bytes_with_lang(lint.as_ref().unwrap_or(&tab.lint), lang)
+        }
         ExportKind::SheetsPdf => {
             if tab.sheets.sheets.is_empty() {
                 let no_sheets = "no sheets were detected in this drawing";

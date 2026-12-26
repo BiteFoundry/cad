@@ -1215,6 +1215,7 @@ pub(crate) fn flatten_curve(
         | EntityKind::Insert { .. }
         | EntityKind::MultiLeader { .. }
         | EntityKind::MLine { .. }
+        | EntityKind::SolidWire { .. }
         | EntityKind::Tolerance { .. }
         | EntityKind::Point { .. } => return None,
     })

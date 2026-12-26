@@ -99,6 +99,7 @@ pub fn translate_document(
         },
     };
     let mut drawing = Drawing::empty(source_path, unit, unit_assumed);
+    drawing.mesh3d = crate::mesh3d::extract_mesh3d(doc, unit).map(Arc::new);
     drawing.version = SmolStr::new(format!("{:?}", doc.version));
     drawing.code_page = SmolStr::new(&doc.header.code_page);
     drawing.wipeout_frame = doc.wipeout_frame();
@@ -132,6 +133,7 @@ pub fn translate_document(
         host: &mut host,
     };
     for entity in doc.model_space_entities() {
+        record_dimension(&mut drawing, "Model", entity);
         if let EntityType::Insert(i) = entity {
             drawing.attribute_owners.extend(
                 i.attributes
@@ -143,6 +145,61 @@ pub fn translate_document(
     let model = translator.block_entities(MODEL_SPACE);
     let model_attrs = model.attrs;
     drawing.entities = model.entities;
+    for wire in crate::mesh3d::extract_plan_wireframe_2d(doc) {
+        let source = doc.get_entity(Handle::new(wire.handle));
+        // Preserve the closed path used by 2D Diff for faces with every edge visible.
+        let full_face =
+            matches!(source, Some(EntityType::Face3D(face)) if face.invisible_edges.bits() == 0);
+        let parts: Box<[EntityKind]> = if full_face && wire.edges.len() >= 3 {
+            let verts: Vec<_> = wire
+                .edges
+                .iter()
+                .map(|&([x, y], _)| (Point::new(x, y), 0.))
+                .collect();
+            Box::new([EntityKind::polyline(verts, true)])
+        } else {
+            wire.edges
+                .into_iter()
+                .map(|([x, y], [u, v])| EntityKind::Line {
+                    a: Point::new(x, y),
+                    b: Point::new(u, v),
+                })
+                .collect()
+        };
+        let entity = CadEntity {
+            handle: wire.handle,
+            visible: source.is_none_or(|e| !e.common().invisible)
+                && wire.instance_path.iter().all(|&(handle, _, _)| {
+                    doc.get_entity(Handle::new(handle))
+                        .is_none_or(|e| !e.common().invisible)
+                }),
+            style: RawStyle {
+                layer: wire.layer,
+                color: rgba(wire.color).map_or(ColorSpec::ByLayer, ColorSpec::Fixed),
+                aci: aci(wire.color),
+                ..source
+                    .map(|e| translator.style(e.common()))
+                    .unwrap_or_default()
+            },
+            kind: EntityKind::SolidWire {
+                kind_name: wire.kind_name,
+                parts,
+            },
+        };
+        if wire.instance_path.is_empty() {
+            drawing.entities.push(entity);
+        } else if let Some(bbox) =
+            crate::geom::entity_display_bbox(&entity.kind, Affine2d::IDENTITY)
+        {
+            drawing
+                .nested_solid_wires
+                .push(crate::model::NestedSolidWire {
+                    instance_path: wire.instance_path,
+                    entity,
+                    bbox,
+                });
+        }
+    }
     drawing.infinite_entities = model.infinite;
     drawing.has_draworder = model.has_draworder;
     native_tables("Model", doc.model_space_entities(), &mut drawing.tables);
@@ -176,6 +233,10 @@ pub fn translate_document(
             let viewports = doc
                 .entities_in_block(&b.name)
                 .filter_map(|e| match e {
+                    EntityType::Dimension(_) => {
+                        record_dimension(&mut drawing, &name, e);
+                        None
+                    }
                     EntityType::Viewport(vp) => {
                         translator.viewport(vp, &layer_names, &space.entities)
                     }
@@ -277,6 +338,24 @@ pub fn translate_document(
     }
     drawing.attrs = attrs;
     drawing
+}
+
+fn record_dimension(drawing: &mut Drawing, layout: &str, e: &EntityType) {
+    use acadrust::entities::Dimension;
+    let EntityType::Dimension(d) = e else { return };
+    let b = d.bounding_box();
+    drawing.dimensions.push(crate::model::DimRecord {
+        handle: e.common().handle.value(),
+        layer: e.common().layer.as_str().into(),
+        layout: layout.into(),
+        stored_measurement: d.stored_measurement(),
+        override_text: d.base().text_override().map(SmolStr::new),
+        is_angular: matches!(
+            d.as_ref(),
+            Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_)
+        ),
+        bbox: Some(Aabb::new(b.min.x, b.min.y, b.max.x, b.max.y)),
+    });
 }
 
 /// Load a DWG or DXF file and build all spatial indices (`load_raw` + `spatial::index_drawing`).
@@ -889,6 +968,20 @@ impl Translator<'_, '_> {
                     });
                     Some(idx)
                 }
+                None if matches!(
+                    e,
+                    EntityType::Face3D(_)
+                        | EntityType::Solid3D(_)
+                        | EntityType::Body(_)
+                        | EntityType::Region(_)
+                        | EntityType::Surface(_)
+                        | EntityType::Mesh(_)
+                        | EntityType::PolyfaceMesh(_)
+                        | EntityType::PolygonMesh(_)
+                ) =>
+                {
+                    continue;
+                }
                 None => {
                     let skipped = self.host.skipped.entry(e.entity_type().into());
                     *skipped.or_insert(0) += 1;
@@ -1296,19 +1389,6 @@ impl Translator<'_, '_> {
                 pattern_lines: Box::default(),
                 ocs: Affine2d::IDENTITY,
             },
-            // One outline per face keeps one entity per handle; hidden edges are drawn too.
-            EntityType::Face3D(f) => EntityKind::polyline(
-                face_outline(
-                    Affine2d::IDENTITY,
-                    vec![
-                        f.first_corner,
-                        f.second_corner,
-                        f.third_corner,
-                        f.fourth_corner,
-                    ],
-                ),
-                true,
-            ),
             _ => return None,
         })
     }

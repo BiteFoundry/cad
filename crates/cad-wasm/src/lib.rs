@@ -191,6 +191,35 @@ impl WasmEngine {
         text(hit)
     }
 
+    pub fn mesh3d_bundle(&self, tab: Option<String>) -> Js<Vec<u8>> {
+        self.ws.mesh3d_bundle(tab.as_deref()).map_err(thrown)
+    }
+
+    pub fn lint_json(&self, tab: Option<String>, profile: &str) -> Js<String> {
+        text(self.ws.lint_json(tab.as_deref(), profile))
+    }
+
+    pub fn run_script(&mut self, tab: Option<String>, body: &str) -> Js<String> {
+        text(self.ws.run_script(tab.as_deref(), body))
+    }
+
+    pub fn import_pdf(
+        &mut self,
+        tab: Option<String>,
+        name: &str,
+        pdf_bytes: &[u8],
+        opts_json: &str,
+    ) -> Js<String> {
+        text(
+            self.ws
+                .import_pdf(tab.as_deref(), name, pdf_bytes, opts_json),
+        )
+    }
+
+    pub fn diff_revclouds(&mut self, tab: Option<String>, opts_json: &str) -> Js<String> {
+        text(self.ws.diff_revclouds(tab.as_deref(), opts_json))
+    }
+
     /// `POST /api/edit` with the JSON `body` `{ "ops": [...], "visible_layers": [...] }`.
     pub fn edit_json(
         &mut self,
@@ -372,12 +401,20 @@ impl WasmEngine {
         lang: Option<String>,
         layout: Option<String>,
         plot_style: Option<String>,
+        profile: Option<String>,
     ) -> Js<Vec<u8>> {
         let (scope, tab, lang) = (scope.as_deref(), tab.as_deref(), lang.as_deref());
         let (layout, plot) = (layout.as_deref(), plot_style.as_deref());
-        let bytes = self
-            .ws
-            .export_bytes(kind, scope, tab, timestamp_utc, lang, layout, plot);
+        let bytes = self.ws.export_bytes(
+            kind,
+            scope,
+            tab,
+            timestamp_utc,
+            lang,
+            layout,
+            plot,
+            profile.as_deref(),
+        );
         bytes.map_err(thrown)
     }
 
@@ -396,7 +433,16 @@ impl WasmEngine {
     pub fn export_modified_dxf(&self, tab: Option<String>) -> Js<DwgExport> {
         let bytes = self
             .ws
-            .export_bytes("modified_dxf", None, tab.as_deref(), "", None, None, None)
+            .export_bytes(
+                "modified_dxf",
+                None,
+                tab.as_deref(),
+                "",
+                None,
+                None,
+                None,
+                None,
+            )
             .map_err(thrown)?;
         Ok(DwgExport {
             bytes,

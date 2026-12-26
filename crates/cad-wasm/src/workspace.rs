@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use cad::attrs::{
     AttrsReport, attrs_from_drawing, attrs_xlsx_bytes_with_lang, drawing_attr_rows, group_attr_rows,
 };
-use cad::edit::{EditSession, EditSummary};
+use cad::edit::EditSession;
 use cad::grep::{GrepMatch, GrepReport, collect_drawing_texts, grep_drawing};
 use cad::load::{ResolveFile, load_drawing_bytes_with_resolver};
 use cad::markup::{
@@ -30,6 +30,7 @@ use cad::workspace::{
     resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name, select_box_json,
     snap_json, table_page_json, viewport_cadv,
 };
+use cad::workspace::{GeneratedTab, ScriptRequest};
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
@@ -636,11 +637,11 @@ impl MemWorkspace {
 
     /// Run `step` on the edit session of a tab, which is one drawing shown in Model Space, and
     /// show its document in the tab from then on.
-    fn edit_tab(
+    fn edit_tab<T: serde::Serialize>(
         &mut self,
         tab: Option<&str>,
         layout: Option<&str>,
-        step: impl FnOnce(&mut EditSession) -> anyhow::Result<EditSummary>,
+        step: impl FnOnce(&mut EditSession) -> anyhow::Result<T>,
     ) -> MemResult<Value> {
         let at = self.tab_at(tab)?;
         let tab = &self.tabs[at];
@@ -654,6 +655,81 @@ impl MemWorkspace {
         let core = self.edited_core(tab, edit, tab.unit);
         self.tabs[at].core = core;
         Ok(json!(summary))
+    }
+
+    pub fn mesh3d_bundle(&self, tab: Option<&str>) -> MemResult<Vec<u8>> {
+        self.tab(tab)?.core.mesh_envelope().map_err(bad_request)
+    }
+
+    pub fn lint_json(&self, tab: Option<&str>, profile: &str) -> MemResult<Value> {
+        let profile = profile.parse().map_err(bad_request)?;
+        Ok(self.tab(tab)?.core.lint_profile(profile).info_json())
+    }
+
+    pub fn run_script(&mut self, tab: Option<&str>, body: &str) -> MemResult<Value> {
+        let body: ScriptRequest = serde_json::from_str(body).map_err(bad_request)?;
+        let mut result = self.edit_tab(tab, None, |session| {
+            let (report, edit) = cad::script::run_script(session, &body.script)?;
+            Ok(json!({"report":report,"edit":edit}))
+        })?;
+        result["info"] = self.tab(tab)?.core.info.clone();
+        Ok(result)
+    }
+
+    fn open_generated(&mut self, generated: GeneratedTab) -> Value {
+        let GeneratedTab {
+            mut core,
+            bytes,
+            mut response,
+        } = generated;
+        let storage_key = format!("{}/{}", &sha256_hex(&bytes)[..16], core.file_name);
+        core.info["content_key"] = json!(storage_key);
+        let tab = MemTab {
+            id: String::new(),
+            storage_key,
+            source_bytes: bytes.into(),
+            old_source_bytes: None,
+            unit: Some(core.drawing.unit),
+            core,
+            parsed: OnceLock::new(),
+        };
+        let at = self.tabs.len();
+        response["tab_id"] = json!(self.insert(at, tab));
+        response["info"] = self.tabs[at].core.info.clone();
+        response["workspace"] = self.workspace_json();
+        response
+    }
+
+    pub fn diff_revclouds(&mut self, tab: Option<&str>, opts_json: &str) -> MemResult<Value> {
+        let opts = serde_json::from_str(opts_json).map_err(bad_request)?;
+        let tab = self.tab(tab)?;
+        let generated =
+            GeneratedTab::revclouds(&tab.core, tab.session()?, &opts).map_err(bad_request)?;
+        Ok(self.open_generated(generated))
+    }
+
+    pub fn import_pdf(
+        &mut self,
+        tab: Option<&str>,
+        name: &str,
+        pdf_bytes: &[u8],
+        opts_json: &str,
+    ) -> MemResult<Value> {
+        let opts = serde_json::from_str(opts_json).map_err(bad_request)?;
+        if tab.is_none() {
+            return Ok(self
+                .open_generated(GeneratedTab::pdf(name, pdf_bytes, &opts).map_err(bad_request)?));
+        }
+        let unit = self.tab(tab)?.core.drawing.unit;
+        let mut result = self.edit_tab(tab, None, |session| {
+            let (summary, edit) =
+                cad::pdf_import::import_pdf_into_session(session, unit, pdf_bytes, &opts)?;
+            Ok(json!({"summary":summary,"edit":edit}))
+        })?;
+        result["workspace"] = self.workspace_json();
+        result["tab_id"] = json!(tab);
+        result["info"] = self.tab(tab)?.core.info.clone();
+        Ok(result)
     }
 
     /// `POST /api/edit`: apply the `ops` of the JSON `body` to the Model Space of a tab as one
@@ -967,7 +1043,9 @@ impl MemWorkspace {
         lang: Option<&str>,
         layout: Option<&str>,
         plot_style: Option<&str>,
+        profile: Option<&str>,
     ) -> MemResult<Vec<u8>> {
+        let profile = profile.map(str::parse).transpose().map_err(bad_request)?;
         let kind: ExportKind = parse("kind", kind)?;
         let scope = parse_or_default("scope", scope)?;
         let lang: ReportLang = parse_or_default("lang", lang)?;
@@ -991,7 +1069,9 @@ impl MemWorkspace {
         let layout = layout.filter(|_| kind == ExportKind::DrawingPdf);
         let layout = resolve_layout(&tab.core.drawing, layout).map_err(bad_request)?;
         let plot = self.plot_style(plot_style)?;
-        let bytes = export_tab_bytes(kind, &tab.core, layout, &report, &plot, markup, photo);
+        let bytes = export_tab_bytes(
+            kind, profile, &tab.core, layout, &report, &plot, markup, photo,
+        );
         bytes.map_err(export_error)
     }
 
