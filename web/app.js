@@ -604,17 +604,6 @@ function paintOverlay() {
 
   // Defects, revision callout pins, and diff clusters are of Model Space.
   const inModel = tab.layout === "Model";
-  if (inModel && sideTab === "lint" && !$("clash-pane").hidden && tab.clash) {
-    for (const finding of visibleClashes(tab)) {
-      const [x, y] = toScreen(finding.point);
-      if (x < -24 || y < -24 || x > stage.clientWidth + 24 || y > stage.clientHeight + 24) continue;
-      const pin = svg("g", { class: "diff-pin clash-pin" + (tab.clashFocus === finding.id ? " is-active" : "") });
-      pin.append(svg("circle", { cx: x, cy: y, r: 10 }), svg("text", { x, y }, String(finding.id)));
-      pin.addEventListener("pointerdown", (e) => e.stopPropagation());
-      pin.addEventListener("click", () => focusClash(tab, finding));
-      nodes.push(pin);
-    }
-  }
   if (!inModel && currentPaper(tab)?.has_content === false) {
     const box = spaceBbox(tab);
     if (box) {
@@ -1644,7 +1633,6 @@ function cadMove(tab, at) {
 }
 
 function replaceDrawingInfo(tab, info) {
-  invalidateClashes(tab);
   disposeDrawingModel(tab);
   tab.info = info;
   tab.profileLint = null;
@@ -3469,132 +3457,10 @@ function renderLint(tab) {
   $("lint-export").hidden = !tab;
 }
 
-function showReview(clash) {
-  $("show-lint").setAttribute("aria-pressed", !clash);
-  $("show-clash").setAttribute("aria-pressed", clash);
-  $("lint-pane").hidden = $("lint-profile").hidden = $("lint-count").hidden = clash;
-  $("clash-pane").hidden = !clash;
-  requestPaint();
-}
-
-function clearClash(tab) {
-  tab.clash = tab.clashQuery = tab.clashFocus = null;
-  tab.clashTrade = "all";
-}
-
-function invalidateClashes(changed) {
-  for (const tab of tabsMap.values()) {
-    if (tab !== changed && tab.clashOverlay !== changed.id) continue;
-    clearClash(tab);
-    if (tab === cur()) renderClash(tab);
-  }
-}
-
-function visibleClashes(tab) {
-  const trade = tab.clashTrade;
-  return tab.clash.findings.filter((f) => trade === "all" || f.target_trade === trade || f.disciplines.includes(trade));
-}
-
-function focusClash(tab, finding) {
-  tab.clashFocus = finding.id;
-  setLayout(tab, "Model");
-  flyTo(tab, textChangeBox(tab.info, finding));
-  for (const button of $("clash-list").querySelectorAll("button")) {
-    button.classList.toggle("is-selected-item", button.dataset.finding === String(finding.id));
-  }
-}
-
-function renderClash(tab) {
-  const select = $("clash-overlay-tab");
-  const choices = workspace.tabs.filter((other) => other.id !== tab?.id && !other.diff_mode);
-  select.replaceChildren(new Option(t("clashSingle"), ""), ...choices.map((other) => new Option(other.file, other.id)));
-  if (tab) {
-    select.value = tab.clashOverlay || "";
-    if (!select.value) tab.clashOverlay = "";
-  }
-  select.disabled = $("clash-run").disabled = !tab;
-  const summary = tab?.clash?.summary;
-  $("clash-disjoint").hidden = !summary?.overlay_disjoint;
-  $("clash-revclouds").disabled = !canCadEdit(tab) || !summary?.total || summary.overlay_disjoint;
-  $("clash-export").disabled = !summary;
-  $("clash-counts").replaceChildren();
-  $("clash-trades").replaceChildren();
-  $("clash-list").replaceChildren();
-  requestPaint();
-  if (!summary) return;
-  for (const [count, severity, label] of LINT_COUNTS) {
-    $("clash-counts").append(el("span", { className: `lint-chip is-${severity}`, textContent: t(label, { n: num(summary[count], 0) }) }));
-  }
-  for (const trade of ["all", "struct", "mech", "fire", "elec", "insul"]) {
-    const chip = el("button", { textContent: t("trade_" + trade), onclick: () => {
-      tab.clashTrade = trade;
-      renderClash(tab);
-    } });
-    chip.setAttribute("aria-pressed", trade === tab.clashTrade);
-    $("clash-trades").append(chip);
-  }
-  for (const f of visibleClashes(tab)) {
-    const li = jumpItem([
-      el("span", { className: `kind is-${f.severity}`, textContent: t("trade_" + f.target_trade) }),
-      el("span", { className: "layer", textContent: f.layers.join(", ") }),
-    ], f.detail, () => focusClash(tab, f), f.id);
-    li.firstChild.dataset.finding = f.id;
-    li.firstChild.classList.toggle("is-selected-item", f.id === tab.clashFocus);
-    $("clash-list").append(li);
-  }
-}
-
 // A drawing may be replaced under the same id. Edits advance editSeq before /info returns.
 function drawingSnapshot(tab) {
   const { info, editSeq } = tab;
   return () => tabsMap.get(tab.id) === tab && tab.info === info && tab.editSeq === editSeq;
-}
-
-async function runClash(tab, query) {
-  clearClash(tab);
-  tab.clashOverlay = query.overlay_tab ?? "";
-  tab.clashQuery = query;
-  if (cur() === tab) renderClash(tab);
-  if (query.overlay_tab && !tabsMap.has(query.overlay_tab)) await loadDrawingTab(query.overlay_tab);
-  if (tab.clashQuery !== query) return;
-  const current = clashSnapshot(tab);
-  const report = await apiJson(`/api/clash?${tabQuery(tab)}`, postJson(query));
-  if (!current()) return;
-  tab.clash = report;
-  if (cur() === tab) renderClash(tab);
-  return report;
-}
-
-function clashSnapshot(tab) {
-  const { clashQuery } = tab;
-  const baseCurrent = drawingSnapshot(tab);
-  const other = tabsMap.get(clashQuery.overlay_tab);
-  if (clashQuery.overlay_tab && !other) throw new Error(t("drawingChanged"));
-  const overlayCurrent = other && drawingSnapshot(other);
-  return () => tab.clashQuery === clashQuery && baseCurrent() && (!overlayCurrent || overlayCurrent());
-}
-
-function clashClouds(tab) {
-  const { clashQuery, layout } = tab;
-  const current = clashSnapshot(tab);
-  const send = async () => {
-    if (!current()) return;
-    const params = new URLSearchParams({ tab: tab.id, layout });
-    const { edit, info, count } = await apiJson(`/api/clash-revclouds?${params}`, postJson(clashQuery));
-    if (!edit || tabsMap.get(tab.id) !== tab) return;
-    // A committed edit still needs undo history if the overlay changed. Re-read the base in that case.
-    await acceptEdit(tab, edit, current() ? info : undefined);
-    toast(t("cloudsCreated", { n: count }));
-  };
-  return (tab.editQueue = tab.editQueue.then(send, send));
-}
-
-async function exportClash(tab) {
-  const { clashQuery } = tab;
-  const current = clashSnapshot(tab);
-  const res = await api(`/api/export?kind=clash_xlsx&${tabQuery(tab)}&lang=${getLang()}`, postJson(clashQuery));
-  const blob = await res.blob();
-  if (current()) download(blob, stemOf(tab) + "-rfi.xlsx");
 }
 
 /** The sheets found in the drawing in front: each goes to its layout, or to its frame in Model Space. */
@@ -3974,7 +3840,6 @@ function setLayout(tab, nextLayout, focusBox = null) {
   showCoords(tab);
   renderLayoutTabs(tab);
   renderTools();
-  renderClash(tab);
   renderDiffBar(tab);
   renderInspector();
   requestPaint();
@@ -4196,7 +4061,6 @@ function renderActiveTab() {
   renderLayers(tab);
   renderTakeoff(tab);
   renderLint(tab);
-  renderClash(tab);
   renderSheets(tab);
   renderTables(tab);
   renderCompare(tab);
@@ -4228,7 +4092,6 @@ function applyWorkspace(next) {
   workspace = next;
   for (const [id, state] of tabsMap) {
     if (!next.tabs.some((tab) => tab.id === id)) {
-      invalidateClashes(state);
       disposeDrawingModel(state);
       tabsMap.delete(id);
     }
@@ -4238,7 +4101,6 @@ function applyWorkspace(next) {
   document.body.classList.toggle("is-start-only", onStart && !workspace.folder);
   renderTabs();
   renderSide();
-  renderClash(cur());
   renderScopes();
   renderPlotStyles();
 }
@@ -4939,8 +4801,7 @@ const COMMANDS = [
   // In CAD mode LA is the Layer Properties Manager of the drawing; anywhere else it stays the Layers panel.
   { alias: "LA", labelKey: "cmdLA", mode: "doc", run: () => { if (cur()?.tool === "cad" && canCadEdit(cur()) && !showingStart) openLayerMgr(); else openWorkflow("layers"); } },
   { alias: "TAKEOFF", labelKey: "cmdTAKEOFF", mode: "2d", run: () => { openWorkflow("takeoff"); } },
-  { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { showReview(false); openWorkflow("lint"); } },
-  { alias: "CLASH", labelKey: "clash", mode: "2d", run: () => { showReview(true); openWorkflow("lint"); } },
+  { alias: "LINT", labelKey: "cmdLINT", mode: "2d", run: () => { openWorkflow("lint"); } },
   { alias: "SHEETS", labelKey: "cmdSHEETS", mode: "2d", run: () => { openWorkflow("attrs"); $("sidebar").scrollTop = 0; } },
   { alias: "TABLES", labelKey: "cmdTABLES", mode: "2d", run: () => { openWorkflow("attrs"); $("tables").scrollIntoView({ block: "start" }); } },
   { alias: "DIFF", labelKey: "cmdDIFF", mode: "not3d", run: () => { openWorkflow("compare"); } },
@@ -6117,18 +5978,6 @@ async function byokTool(name, args) {
     const { file, ...options } = args;
     return { json: await extrudeDrawing(tab, options) };
   }
-  if (name === "cad_clash") {
-    const { file, overlay_file, ...options } = args;
-    const other = overlay_file == null ? null : await drawingNamed(overlay_file);
-    if (other && (other === tab || other.info.diff_mode)) throw new Error(t("clashOther"));
-    const report = await runClash(tab, { ...(other ? { overlay_tab: other.id } : {}), ...options });
-    if (!report) throw new Error(t("drawingChanged"));
-    if (cur() === tab) {
-      showReview(true);
-      openWorkflow("lint");
-    }
-    return { json: report };
-  }
   // Each of these has a tool of its own, so cad_info leaves them out.
   const {
     takeoff, lint: defaultLint, clusters = [], text_changes = [], diff_layers = [], diff_by_layer = [], takeoff_delta = null,
@@ -6427,7 +6276,6 @@ $("discard-draft").addEventListener("click", () => run(() => discardDraft(cur())
 $("save").addEventListener("click", () => run(() => save(cur())));
 $("reload").addEventListener("click", () => run(() => {
   const tab = cur();
-  invalidateClashes(tab);
   disposeDrawingModel(tab);
   renderTools();
   renderScopes();
@@ -6560,20 +6408,6 @@ $("attr-block").addEventListener("change", () => {
 });
 $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
 $("lint-export").addEventListener("click", () => run(() => exportFile("lint_xlsx")));
-$("show-lint").addEventListener("click", () => showReview(false));
-$("show-clash").addEventListener("click", () => showReview(true));
-$("clash-overlay-tab").addEventListener("change", (e) => {
-  const tab = cur();
-  clearClash(tab);
-  tab.clashOverlay = e.target.value;
-  renderClash(tab);
-});
-$("clash-run").addEventListener("click", () => {
-  const tab = cur();
-  run(() => runClash(tab, tab.clashOverlay ? { overlay_tab: tab.clashOverlay } : {}));
-});
-$("clash-revclouds").addEventListener("click", () => run(() => clashClouds(cur())));
-$("clash-export").addEventListener("click", () => run(() => exportClash(cur())));
 $("lint-profile").addEventListener("change", (e) => run(() => updateLint(cur(), e.target.value)));
 $("sheets-pdf").addEventListener("click", () => run(() => exportFile("sheets_pdf")));
 $("sheets-xlsx").addEventListener("click", () => run(() => exportFile("sheets_xlsx")));

@@ -449,22 +449,6 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
     ]);
 
     let strings = || json!({"type":"array","items":{"type":"string"}});
-    let with_clash = |mut props: Value| {
-        props["overlay_file"] = file();
-        props["overlay_discipline"] =
-            json!({"type":"string","enum":["arch","struct","mech","elec","fire","insul","other"]});
-        props["rules"] = strings();
-        for name in [
-            "cluster_radius_mm",
-            "damper_search_mm",
-            "elec_wet_clearance_mm",
-            "fire_closure_tol_mm",
-            "insul_gap_tol_mm",
-        ] {
-            props[name] = plain("number");
-        }
-        props
-    };
     let mut tools = vec![
         McpToolDef::read_only(
             "cad_info",
@@ -605,14 +589,6 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
-        McpToolDef::read_only(
-            "cad_clash",
-            "Check one plan or two overlaid drawings for trade clashes and return the RFI findings.",
-            schema(
-                &["file"],
-                with_clash(json!({"file":file(), "input_unit":unit()})),
-            ),
-        ),
         McpToolDef::write(
             "cad_markup_add",
             "Record a field defect or design-review comment in the drawing's .cad-markup.json sidecar.",
@@ -643,15 +619,14 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
              export at the same path. The drawing itself is never changed.",
             schema(
                 &["kind", "file", "output"],
-                with_clash(json!({
-                    "lang": {"type":"string","enum":["en","ko"]},
+                json!({
                     "kind": {
                         "type": "string",
                         "enum": [
                             "publish_pdf","wblock_dxf","wblock_dwg",
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
                             "report_docx", "report_pdf", "png", "svg", "stl",
-                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx", "clash_xlsx",
+                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx",
                         ],
                     },
                     "file": file(),
@@ -667,7 +642,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                     "width": count(1), "height": count(1), "theme": theme(),
                     "title": text("PDF or report title"),
                     "inspector": text("Inspector name on the report"),
-                })),
+                }),
             ),
         ),
         McpToolDef::write(
@@ -964,7 +939,6 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_lint" => lint(call)?,
         "cad_sheets" => sheets(call)?,
         "cad_tables" => tables(call)?,
-        "cad_clash" => clash(call)?,
         "cad_extrude_3d" => extrude_3d(call)?,
         "cad_markup_add" => markup_add(call)?,
         "cad_export" => export(call)?,
@@ -1544,7 +1518,6 @@ enum ExportKind {
     Svg,
     Stl,
     LintXlsx,
-    ClashXlsx,
     SheetsPdf,
     SheetsXlsx,
     TablesXlsx,
@@ -1563,7 +1536,6 @@ impl ExportKind {
             | Self::SheetsPdf => "pdf",
             Self::TakeoffXlsx
             | Self::DiffXlsx
-            | Self::ClashXlsx
             | Self::LintXlsx
             | Self::SheetsXlsx
             | Self::TablesXlsx => "xlsx",
@@ -1575,52 +1547,12 @@ impl ExportKind {
     }
 }
 
-fn clash_report(
-    call: &Call,
-    drawing: &Drawing,
-    overlay: Option<&Path>,
-    opts: &crate::clash::ClashOptions,
-) -> McpResult<crate::clash::ClashReport> {
-    use crate::workspace::file_name;
-    let name = file_name(&drawing.source_path);
-    match overlay {
-        Some(path) => crate::clash::clash_two_drawings(
-            drawing,
-            &name,
-            &call.load_scoped(path)?,
-            &file_name(path),
-            opts,
-        ),
-        None => crate::clash::clash_single_drawing(drawing, &name, opts),
-    }
-    .map_err(failed)
-}
-
-fn clash(call: &Call) -> McpResult<Value> {
-    let file = call.path("file")?;
-    let overlay = call.optional_path("overlay_file")?;
-    let drawing = call.load_scoped(&file)?;
-    let opts = call.options(&["file", "overlay_file", "input_unit"])?;
-    let report = clash_report(call, &drawing, overlay.as_deref(), &opts)?;
-    call.saw(
-        Some(&file),
-        "",
-        None,
-        format!("{} clashes", report.summary.total),
-    );
-    Ok(json!(report))
-}
-
 fn export(call: &Call) -> McpResult<Value> {
     let kind: ExportKind = call.required("kind")?;
     let file = call.path("file")?;
-    let (old_file, overlay) = if kind == ExportKind::ClashXlsx {
-        (None, call.optional_path("overlay_file")?)
-    } else {
-        (call.optional_path("old_file")?, None)
-    };
+    let old_file = call.optional_path("old_file")?;
     let output = call.path("output")?;
-    if output == file || old_file.as_ref() == Some(&output) || overlay.as_ref() == Some(&output) {
+    if output == file || old_file.as_ref() == Some(&output) {
         return Err(McpError::invalid_params(format!(
             "output '{}' would overwrite an input drawing",
             output.display()
@@ -1691,7 +1623,7 @@ fn export(call: &Call) -> McpResult<Value> {
         call.confine_sidecar(&file)?;
     }
 
-    let d = if matches!(kind, ExportKind::PublishPdf | ExportKind::ClashXlsx) {
+    let d = if kind == ExportKind::PublishPdf {
         call.load_scoped(&file)?
     } else {
         call.load(&file)?
@@ -1700,23 +1632,6 @@ fn export(call: &Call) -> McpResult<Value> {
     let markup = || load_markup(&file, d.unit).map(|m| m.file);
     let written = match (kind, &old) {
         (ExportKind::WblockDxf | ExportKind::WblockDwg, _) => unreachable!(),
-        (ExportKind::ClashXlsx, _) => {
-            let opts = call.options(&[
-                "file",
-                "overlay_file",
-                "kind",
-                "output",
-                "input_unit",
-                "plot_style",
-                "lang",
-            ])?;
-            let lang = call
-                .optional("lang")?
-                .unwrap_or(crate::report::ReportLang::En);
-            let report = clash_report(call, &d, overlay.as_deref(), &opts)?;
-            crate::clash::clash_xlsx_bytes_with_lang(&report, lang)
-                .and_then(|bytes| Ok(write_atomic_no_follow(&output, &bytes)?))
-        }
         (ExportKind::PublishPdf, _) => {
             let req = crate::workspace::PublishRequest {
                 layouts: call.optional("layouts")?,

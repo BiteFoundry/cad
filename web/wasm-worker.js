@@ -100,8 +100,6 @@ async function answer({ method, path, headers, body, parts }) {
   if (at === "GET /api/info") return json(engine.info_json(tab));
   if (at === "GET /api/mesh3d") return binary(engine.mesh3d_bundle(tab), "application/octet-stream");
   if (at === "POST /api/extrude-3d") return binary(engine.extrude_3d_bundle(tab, body ?? "{}"), "application/octet-stream");
-  if (at === "POST /api/clash") return json(engine.clash_json(tab, body ?? "{}"));
-  if (at === "POST /api/clash-revclouds") return json(engine.clash_revclouds(tab, query.get("layout"), body ?? "{}"));
   if (at === "GET /api/lint") return json(engine.lint_json(tab, query.get("profile") ?? "default"));
   if (at === "POST /api/script") return json(engine.run_script(tab, body ?? "{}"));
   if (at === "POST /api/diff-revclouds") return json(engine.diff_revclouds(tab, body ?? "{}"));
@@ -194,11 +192,6 @@ async function answer({ method, path, headers, body, parts }) {
   }
   if (at === "POST /api/export") {
     const kind = query.get("kind") ?? "";
-    if (kind === "clash_xlsx") {
-      const bytes = engine.export_clash_xlsx(tab, body ?? "{}", query.get("lang"));
-      const { content_type } = JSON.parse(WasmEngine.export_file_type(kind));
-      return binary(bytes, content_type, { "Content-Disposition": 'attachment; filename="clash-rfi.xlsx"' });
-    }
     if (FONT_KINDS.has(kind)) await ensureFont();
     const utc = new Date().toISOString().replace(/\.\d+Z$/, "Z");
     // As the server reads it: the field `plot_style` of a JSON body, and else the one of the query.

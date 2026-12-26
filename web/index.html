@@ -261,10 +261,6 @@
       <div id="side-lint" class="side-pane" hidden>
         <div class="pane-head">
           <h2 data-i18n="sideLint">Lint</h2>
-          <div id="review-switch" role="group" aria-labelledby="show-lint show-clash" hidden>
-            <button id="show-lint" aria-pressed="true" aria-controls="lint-pane" data-i18n="sideLint">Lint</button>
-            <button id="show-clash" aria-pressed="false" aria-controls="clash-pane" data-i18n="clash">Clash</button>
-          </div>
           <select id="lint-profile" aria-label="Lint profile" data-i18n-aria="lintProfile">
             <option value="default" data-i18n="lintDefault">Default</option>
             <option value="aia">AIA</option>
@@ -279,17 +275,6 @@
           <div id="lint-chips" class="lint-chips"></div>
           <ul class="jump-list" id="lint-list"></ul>
           <button id="lint-export" class="subtle-btn pane-cta" hidden data-i18n="exportLintExcel">Export Lint Excel</button>
-        </div>
-        <div class="pane-body" id="clash-pane" hidden>
-          <select id="clash-overlay-tab" aria-label="Overlay drawing" data-i18n-aria="clashOverlay"></select>
-          <button id="clash-run" class="primary" data-i18n="clashRun">Run Clash</button>
-          <p class="hint" id="clash-disjoint" hidden data-i18n="clashDisjoint">Drawing extents do not overlap. Align their origins and run again.</p>
-          <div class="lint-chips" id="clash-counts"></div>
-          <div id="clash-trades"></div>
-          <button id="clash-revclouds" class="subtle-btn" disabled data-i18n="clashClouds">Create Revclouds</button>
-          <button id="clash-export" class="subtle-btn" disabled data-i18n="clashExport">Export RFI Excel</button>
-          <p class="hint" data-i18n="precheckNotice"></p>
-          <ul class="jump-list" id="clash-list"></ul>
         </div>
       </div>
       <div id="side-attrs" class="side-pane" hidden>
@@ -367,7 +352,6 @@
         <div id="byok-presets">
           <button data-preset="sketch" data-i18n="presetSketch">Sketch → CAD</button>
           <button data-preset="detail" data-i18n="presetDetail">Detail 1:5/1:10</button>
-          <button data-preset="clash" data-i18n="presetClash" hidden>MEP/Fire Clash</button>
           <button data-preset="extrude" data-i18n="presetExtrude">3D Extrude</button>
         </div>
         <div id="byok-attachments" hidden></div>

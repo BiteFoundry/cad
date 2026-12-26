@@ -188,7 +188,6 @@ The scale is `4 / 6 / 8 / 10px`, and nested corners are concentric: `inner = out
 ## Components
 
 - **AutoCAD Classic:** `[data-workspace="classic"]` uses `--ground` #1b1f26 for Model Space, `--panel` #222730 and `--tint` #2a303c for controls, and `--accent` #76c5ff. Keep the Nordic theme preference when entering Classic. The full-sheet `#crosshair` and its pickbox sit above the drawing overlay. Dock the drafting tools and three lines of `#cmd-history` above the command input.
-- **Drawing review:** The hairline `Lint | Clash` switch in `#side-lint` shares one workflow slot. Match the numbers on clash pins and list badges across trade filters.
 - **AI drawer:** Keep `#byok-presets` and `#byok-attachments` in separate horizontally scrolling rows. The removable `#byok-selection` summary sits above the prompt. On phones the conversation scrolls with the drawer and the input stays at the bottom.
 
 - **Satin Header & Workflow Switcher:** Recessed translucent track holding `Layers`/`Parts`, `Diff`, `Takeoff`, `Lint`, `Attrs`, `Search`, and `Inspect`. The active segment is solid white in Light and elevated slate in Dark; disabled tabs stay legible (`#8296af`). Counts are plain figures beside the tab, never filled badges. The brand mark is a wordmark, not a boxed button.

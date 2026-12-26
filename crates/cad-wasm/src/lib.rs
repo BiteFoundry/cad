@@ -201,33 +201,6 @@ impl WasmEngine {
             .map_err(thrown)
     }
 
-    pub fn clash_json(&self, tab: Option<String>, body: &str) -> Js<String> {
-        text(self.ws.clash_json(tab.as_deref(), body))
-    }
-
-    pub fn clash_revclouds(
-        &mut self,
-        tab: Option<String>,
-        layout: Option<String>,
-        body: &str,
-    ) -> Js<String> {
-        text(
-            self.ws
-                .clash_revclouds(tab.as_deref(), layout.as_deref(), body),
-        )
-    }
-
-    pub fn export_clash_xlsx(
-        &self,
-        tab: Option<String>,
-        body: &str,
-        lang: Option<String>,
-    ) -> Js<Vec<u8>> {
-        self.ws
-            .export_clash_xlsx(tab.as_deref(), body, lang.as_deref())
-            .map_err(thrown)
-    }
-
     pub fn lint_json(&self, tab: Option<String>, profile: &str) -> Js<String> {
         text(self.ws.lint_json(tab.as_deref(), profile))
     }

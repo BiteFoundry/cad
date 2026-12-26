@@ -61,12 +61,11 @@ use crate::workspace::{
     AuditRequest, BoxParams, EditBody, EntityQuery, ExportError, ExportKind, GeneratedTab,
     PublishRequest, SavedRevision, Scope, ScriptRequest, SnapParams, TABLE_PAGE_ROWS, TabCore,
     Visibility, WblockRequest, add_sidecar_lists, build_tab_core, check_editable,
-    clash_revcloud_ops_for_tab, clash_tabs, dedup_folder_name, edit_session, edited_tab_core,
-    export_tab_bytes, extrude_tab_to_mesh3d, file_name, folder_sidecar_name, folder_upload_name,
-    grips_json, is_cad_name, load_drawing_in_scope, modified_dwg_bytes, parse_clash_query,
-    parse_clash_request, parse_extrude_options, pick_entity, query_entities, read_dir_sidecars,
-    register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name,
-    scope_resolver, select_box_json, snap_json, table_page_json, viewport_cadv,
+    dedup_folder_name, edit_session, edited_tab_core, export_tab_bytes, extrude_tab_to_mesh3d,
+    file_name, folder_sidecar_name, folder_upload_name, grips_json, is_cad_name,
+    load_drawing_in_scope, modified_dwg_bytes, parse_extrude_options, pick_entity, query_entities,
+    read_dir_sidecars, register_sidecar, resolve_folder_asset, resolve_layout, resolve_plot_style,
+    sanitize_name, scope_resolver, select_box_json, snap_json, table_page_json, viewport_cadv,
 };
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -311,8 +310,6 @@ fn api_routes() -> Router<Arc<Workspace>> {
         .route("/api/info", get(get_info))
         .route("/api/mesh3d", get(get_mesh))
         .route("/api/extrude-3d", post(post_extrude))
-        .route("/api/clash", post(post_clash))
-        .route("/api/clash-revclouds", post(post_clash_revclouds))
         .route("/api/lint", get(get_lint))
         .route("/api/script", post(post_script))
         .route("/api/import-pdf", post(post_import_pdf).layer(open_limit))
@@ -796,11 +793,7 @@ impl WorkspaceState {
         })
     }
 
-    fn overlay(&self, id: Option<&str>) -> Api<Option<Arc<TabEntry>>> {
-        id.map(|id| self.tab(Some(id))).transpose()
-    }
-
-    fn edit_index(&self, base: &Arc<TabEntry>, overlay: Option<&Arc<TabEntry>>) -> Api<usize> {
+    fn edit_index(&self, base: &Arc<TabEntry>) -> Api<usize> {
         let at = self
             .tabs
             .iter()
@@ -808,11 +801,6 @@ impl WorkspaceState {
             .ok_or_else(|| ApiError::not_found(format!("no tab {}", base.id)))?;
         if !Arc::ptr_eq(&self.tabs[at], base) {
             return Err(ApiError::conflict("tab changed during edit"));
-        }
-        if let Some(other) = overlay
-            && !self.tabs.iter().any(|t| Arc::ptr_eq(t, other))
-        {
-            return Err(ApiError::conflict("overlay tab changed during edit"));
         }
         Ok(at)
     }
@@ -1704,79 +1692,6 @@ async fn post_extrude(
     .await
 }
 
-async fn clash_report(
-    ws: &Workspace,
-    tab: Option<&str>,
-    body: &[u8],
-) -> Api<crate::clash::ClashReport> {
-    let req = parse_clash_query(request_text(body)?).map_err(bad_request)?;
-    let (base, overlay) = {
-        let state = ws.read();
-        (state.tab(tab)?, state.overlay(req.overlay_tab.as_deref())?)
-    };
-    blocking(move || {
-        clash_tabs(&base.core, overlay.as_ref().map(|t| &t.core), &req.options).map_err(bad_request)
-    })
-    .await
-}
-
-async fn post_clash(
-    State(ws): State<Arc<Workspace>>,
-    Query(q): Query<TabParam>,
-    body: Bytes,
-) -> Api<Json<crate::clash::ClashReport>> {
-    clash_report(&ws, q.tab.as_deref(), &body).await.map(Json)
-}
-
-async fn post_clash_revclouds(
-    State(ws): State<Arc<Workspace>>,
-    Query(target): Query<EditTarget>,
-    body: Bytes,
-) -> Api<Json<Value>> {
-    let req = parse_clash_request(request_text(&body)?).map_err(bad_request)?;
-    let id = ws.tab(target.tab.as_deref())?.id.clone();
-    let _gate = ws.lock_tab(&id).await;
-    let (base, overlay) = {
-        let state = ws.read();
-        (
-            state.tab(Some(&id))?,
-            state.overlay(req.overlay_tab.as_deref())?,
-        )
-    };
-    check_editable(&base.core, target.layout.as_deref()).map_err(ApiError::bad_request)?;
-    let loader = ws.clone();
-    let (original, other) = (base.clone(), overlay.clone());
-    let update = blocking(move || {
-        let (_, ops) = clash_revcloud_ops_for_tab(
-            &original.core,
-            other.as_ref().map(|t| &t.core),
-            &req.options,
-            req.layer.as_deref(),
-            req.color.as_deref(),
-        )
-        .map_err(bad_request)?;
-        if ops.is_empty() {
-            return Ok(None);
-        }
-        let mut edit = original.session().map_err(bad_request)?;
-        let summary = edit.apply_batch(&ops).map_err(bad_request)?;
-        let tab = Arc::new(original.edited(edit, original.unit, &loader.scope));
-        Ok(Some((tab, summary, ops.len())))
-    })
-    .await?;
-    let mut state = ws.write();
-    let at = state.edit_index(&base, overlay.as_ref())?;
-    let Some((tab, summary, count)) = update else {
-        drop(state);
-        return Ok(Json(json!({"edit":null, "info":base.core.info, "count":0})));
-    };
-    state.tabs[at] = tab.clone();
-    drop(state);
-    Ok(Json(
-        json!({"edit":summary, "info":tab.core.info, "count":count}),
-    ))
-}
-
 #[derive(Deserialize)]
 struct LintQuery {
     tab: Option<String>,
@@ -2005,7 +1920,7 @@ async fn edit_tab<T: Send + 'static>(
     })
     .await?;
     let mut state = ws.write();
-    let at = state.edit_index(&expected, None)?;
+    let at = state.edit_index(&expected)?;
     state.tabs[at] = tab.clone();
     Ok((summary, tab))
 }
@@ -2271,7 +2186,8 @@ struct ExportParams {
     #[serde(default)]
     scope: Scope,
     tab: Option<String>,
-    lang: Option<ReportLang>,
+    #[serde(default)]
+    lang: ReportLang,
     /// The Paper Space layout a `drawing_pdf` prints; other kinds do not read it.
     layout: Option<String>,
     /// The plot style of the PDFs of the drawing, as `/api/viewport` reads it. The JSON field
@@ -2284,16 +2200,6 @@ async fn post_export(
     Query(mut params): Query<ExportParams>,
     body: Bytes,
 ) -> Api<Response> {
-    if params.kind == ExportKind::ClashXlsx {
-        let report = clash_report(&ws, params.tab.as_deref(), &body).await?;
-        let bytes = blocking(move || {
-            crate::clash::clash_xlsx_bytes_with_lang(&report, params.lang.unwrap_or(ReportLang::En))
-                .map_err(internal)
-        })
-        .await?;
-        let (extension, mime) = params.kind.file_type();
-        return Ok(download_response(bytes, "clash-rfi", extension, mime, None));
-    }
     params.layout = (params.layout).filter(|_| params.kind == ExportKind::DrawingPdf);
     let body: Option<Value> = serde_json::from_slice(&body).ok();
     if let Some(profile) = body.as_ref().and_then(|b| b.get("profile")) {
@@ -2412,7 +2318,7 @@ async fn post_report(
         kind,
         scope: Scope::Tab,
         tab,
-        lang: Some(lang),
+        lang,
         layout: None,
         plot_style: None,
     };
@@ -2437,7 +2343,6 @@ async fn export(ws: &Workspace, params: ExportParams, download: &str) -> Api<Res
         layout,
         plot_style,
     } = params;
-    let lang = lang.unwrap_or_default();
     let exported = if kind == ExportKind::AttrsXlsx && scope == Scope::Folder {
         Exported::FolderAttrs(ws.attrs(scope, None)?)
     } else {
@@ -2718,25 +2623,17 @@ async fn post_publish(
 
 #[cfg(test)]
 #[test]
-fn clash_commit_rejects_replaced_snapshots_or_closed_overlay() {
+fn edit_rejects_replaced_or_closed_tab() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/local");
     let scope = PathScope::new(&root, true).unwrap();
     let path = root.join("sample-bridge-pier.dxf");
     let tab = load_tab(&path, None, false, None, &scope, None).unwrap();
     let mut state = WorkspaceState::default();
-    state.insert(0, tab.clone());
-    state.insert(1, tab);
+    state.insert(0, tab);
     let base = state.tabs[0].clone();
-    let overlay = state.tabs[1].clone();
-    let commit = |state: &WorkspaceState| state.edit_index(&base, Some(&overlay));
+    let commit = |state: &WorkspaceState| state.edit_index(&base);
     assert_eq!(commit(&state).unwrap(), 0);
-    for at in [0, 1] {
-        let original = state.tabs[at].clone();
-        Arc::make_mut(&mut state.tabs[at]).core.info["changed"] = json!(true);
-        assert_eq!(commit(&state).unwrap_err().status, StatusCode::CONFLICT);
-        state.tabs[at] = original;
-    }
-    state.tabs.pop();
+    Arc::make_mut(&mut state.tabs[0]).core.info["changed"] = json!(true);
     assert_eq!(commit(&state).unwrap_err().status, StatusCode::CONFLICT);
     state.tabs.pop();
     assert_eq!(commit(&state).unwrap_err().status, StatusCode::NOT_FOUND);

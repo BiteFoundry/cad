@@ -1,4 +1,4 @@
-//! v0.22 HTTP, MCP and CLI contracts for plan extrusion and clash reports.
+//! v0.22 HTTP, MCP and CLI contracts for plan extrusion.
 use cad::edit::EditSession;
 use cad::serve::{ServeArgs, start_test_server};
 use serde_json::{Value, json};
@@ -81,11 +81,6 @@ impl Server {
         }
     }
 
-    fn get(&self, path: &str) -> Value {
-        let r = self.send("GET", path, &[], &[]);
-        assert_eq!(r.status, 200, "{:?}", r.json());
-        r.json()
-    }
     fn post(&self, path: &str, body: Value) -> Reply {
         self.send(
             "POST",
@@ -122,10 +117,6 @@ fn plans(name: &str) -> PathBuf {
             line("M-DUCT", 11000, 21000, 17000, 21000)
         ]),
     );
-    write(
-        "overlay.dxf",
-        json!([line("M-PIPE", 11000, 23000, 17000, 23000)]),
-    );
     root
 }
 
@@ -133,21 +124,6 @@ fn envelope(bytes: &[u8]) -> (Value, &[u8]) {
     let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
     let (prefix, stl) = bytes[4..].split_at(n);
     (serde_json::from_slice(prefix).unwrap(), stl)
-}
-
-fn check_workbook(data: Vec<u8>, overlay: bool) {
-    use bitefoundry_xlsx::{CellValue, XlsxWorkbook};
-    let book = XlsxWorkbook::from_bytes(data, Default::default()).unwrap();
-    assert_eq!(book.sheet_names(), ["Summary", "Coordination RFI"]);
-    let summary = book.read_sheet("Summary").unwrap();
-    let has = |s: &str| {
-        summary
-            .cells
-            .values()
-            .any(|cell| matches!(&cell.value, CellValue::Text(text) if text == s))
-    };
-    assert!(has(cad::clash::PRECHECK_NOTICE_KO));
-    assert_eq!(has("overlay.dxf"), overlay);
 }
 
 fn viscam(stl: &[u8]) -> u32 {
@@ -165,7 +141,7 @@ fn viscam(stl: &[u8]) -> u32 {
 }
 
 #[test]
-fn http_extrude_clash_and_workbooks() {
+fn http_extrude() {
     let dir = plans("read");
     let s = Server::start(&dir);
     let extruded = s.send("POST", "/api/extrude-3d", &[], &[]);
@@ -180,82 +156,6 @@ fn http_extrude_clash_and_workbooks() {
     assert_eq!(meta["origin_offset"], meta["extrude"]["origin_offset"]);
     assert!(meta["origin_offset"][0].as_f64().unwrap() > 0.);
     assert_eq!(meta["extrude"]["triangle_count"], viscam(stl));
-    let single = s.ok("/api/clash", json!({})).json();
-    assert_eq!(single["summary"]["total"], 2);
-    assert!(single["overlay_file"].is_null());
-    let id = s
-        .ok("/api/agent-open", json!({"file":"overlay.dxf"}))
-        .json()["tab_id"]
-        .take();
-    let pair = json!({"overlay_tab":id,"rules":["mep-struct-clash"]});
-    let report = s.ok("/api/clash?tab=t1", pair.clone()).json();
-    assert_eq!(report["overlay_file"], "overlay.dxf");
-    assert_eq!(report["summary"]["total"], 2);
-    assert_eq!(report["findings"][0]["point"][1], 23000.);
-    let path = "/api/export?kind=clash_xlsx&lang=ko&tab=t1";
-    for (overlay, body) in [(false, json!({})), (true, pair)] {
-        let r = s.ok(path, body);
-        assert!(r.headers["content-type"].ends_with("spreadsheetml.sheet"));
-        assert!(r.headers["content-disposition"].contains("clash-rfi.xlsx"));
-        check_workbook(r.body, overlay);
-    }
-    let clouds = s
-        .ok("/api/clash-revclouds?tab=t1", json!({"overlay_tab":id}))
-        .json();
-    assert_eq!(clouds["count"], 2);
-    assert_eq!(
-        s.ok("/api/edit/undo?tab=t1", json!({})).json()["can_undo"],
-        false
-    );
-    for route in ["/api/clash", path, "/api/clash-revclouds"] {
-        assert_eq!(s.post(route, json!({"overlay_tab":"missing"})).status, 404);
-        for bad in [
-            json!({"overlay_file":"overlay.dxf"}),
-            json!({"overlay_tab":4}),
-            json!([]),
-        ] {
-            assert_eq!(s.post(route, bad).status, 400);
-        }
-    }
-    assert_eq!(s.post(path, json!({"color":"aci:3"})).status, 400);
-    assert_eq!(s.post("/api/clash", json!({"layer":null})).status, 400);
-    assert_eq!(s.send("POST", path, &[], b"{").status, 400);
-    assert_eq!(s.send("POST", path, &[], b"  ").status, 200);
-}
-
-#[test]
-fn clouds_commit_once_and_empty_or_paper_requests_preserve_redo() {
-    let dir = plans("edit");
-    let s = Server::start(&dir);
-    let route = "/api/clash-revclouds?tab=t1";
-    let before = s.get("/api/info?tab=t1");
-    let made = s.ok(route, json!({"layer":"RFI","color":"aci:2"})).json();
-    assert_eq!(made["count"], 2);
-    assert_eq!(made["edit"]["can_undo"], true);
-    assert!(made["info"]["layers"].to_string().contains("RFI"));
-    let undo = s.ok("/api/edit/undo?tab=t1", json!({})).json();
-    assert_eq!(undo["can_undo"], false);
-    assert_eq!(undo["can_redo"], true);
-    let undone = s.get("/api/info?tab=t1");
-    let names = |info: &Value| {
-        info["layers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| l["name"].clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(names(&undone), names(&before));
-    assert_eq!(
-        s.post(&format!("{route}&layout=Sheet"), json!({})).status,
-        400
-    );
-    assert_eq!(s.get("/api/info?tab=t1"), undone);
-    let empty = s.ok(route, json!({"rules":["fire-zone-unclosed"]})).json();
-    assert_eq!(empty, json!({"count":0,"info":undone,"edit":null}));
-    let redo = s.ok("/api/edit/redo?tab=t1", json!({})).json();
-    assert_eq!(redo["can_undo"], true);
-    assert_eq!(s.get("/api/info?tab=t1")["layers"], made["info"]["layers"]);
 }
 
 fn rpc(name: &str, args: Value) -> Value {
@@ -268,24 +168,6 @@ fn exercise_tools(dir: &Path, mut send: impl FnMut(Value) -> Value) -> Value {
         assert_eq!(r["result"]["isError"], false, "{r}");
         r["result"]["structuredContent"].clone()
     };
-    for overlay in [false, true] {
-        let mut args = json!({"file":"plan.dxf","input_unit":"mm","cluster_radius_mm":250});
-        if overlay {
-            args["overlay_file"] = json!("overlay.dxf");
-        }
-        let report = call("cad_clash", args.clone());
-        assert_eq!(report["summary"]["total"], 2);
-        assert_eq!(report["overlay_file"].is_string(), overlay);
-        let name = if overlay { "pair.xlsx" } else { "single.xlsx" };
-        args["output"] = json!(name);
-        args["kind"] = json!("clash_xlsx");
-        args["lang"] = json!("ko");
-        args["plot_style"] = json!("none");
-        let result = call("cad_export", args);
-        let data = fs::read(dir.join(name)).unwrap();
-        assert_eq!(result["bytes"], data.len());
-        check_workbook(data, overlay);
-    }
     let extrude =
         json!({"file":"plan.dxf","out":"sub/model.stl","wall_height_mm":3400,"include_slab":false});
     let model = call("cad_extrude_3d", extrude.clone());
@@ -308,9 +190,6 @@ fn exercise_tools(dir: &Path, mut send: impl FnMut(Value) -> Value) -> Value {
         true
     );
     assert_eq!(fs::read(path).unwrap(), bytes);
-    let stray = json!({"file":"plan.dxf","kind":"clash_xlsx","output":"bad.xlsx","width":100});
-    assert_eq!(send(rpc("cad_export", stray))["result"]["isError"], true);
-    assert!(!dir.join("bad.xlsx").exists());
     model
 }
 
@@ -349,7 +228,7 @@ fn mcp_stdio() {
 }
 
 #[test]
-fn cli_clash_and_extrude() {
+fn cli_extrude() {
     let root = plans("cli");
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_cad"))
@@ -362,29 +241,7 @@ fn cli_clash_and_extrude() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        output.stdout
     };
-    let report: Value = serde_json::from_slice(&run(&[
-        "clash",
-        "plan.dxf",
-        "--overlay",
-        "overlay.dxf",
-        "--json",
-        "--xlsx",
-        "report.xlsx",
-        "--lang",
-        "ko",
-        "--input-unit",
-        "mm",
-    ]))
-    .unwrap();
-    assert_eq!(report["summary"]["total"], 2);
-    assert_eq!(report["overlay_file"], "overlay.dxf");
-    assert!(
-        fs::read(root.join("report.xlsx"))
-            .unwrap()
-            .starts_with(b"PK")
-    );
     run(&[
         "extrude",
         "plan.dxf",

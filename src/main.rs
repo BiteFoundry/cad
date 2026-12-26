@@ -305,7 +305,7 @@ enum Command {
         /// clients and your home directory for Claude Desktop).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Configure MCP clients in read-only mode (12 read tools only).
+        /// Configure MCP clients in read-only mode (11 read tools only).
         #[arg(long)]
         read_only: bool,
         /// Remove the `cad` MCP entry from detected or selected client configs.
@@ -320,21 +320,6 @@ enum Command {
         #[arg(long, default_value = "fixtures")]
         fixtures: PathBuf,
     },
-}
-
-#[derive(clap::Args)]
-struct ClashArgs {
-    file: PathBuf,
-    #[arg(long)]
-    overlay: Option<PathBuf>,
-    #[arg(long)]
-    json: bool,
-    #[arg(long)]
-    xlsx: Option<PathBuf>,
-    #[arg(long, default_value = "en", value_parser = ["ko","en"])]
-    lang: String,
-    #[arg(long, value_parser = parse_unit)]
-    input_unit: Option<Unit>,
 }
 
 #[derive(clap::Args)]
@@ -359,10 +344,10 @@ struct McpArgs {
     /// Root directory boundary for all file tools (defaults to current working directory).
     #[arg(long)]
     root: Option<PathBuf>,
-    /// Expose only the 12 read-only tools.
+    /// Expose only the 11 read-only tools.
     #[arg(long)]
     read_only: bool,
-    /// Expose all 21 tools (the stdio default).
+    /// Expose all 20 tools (the stdio default).
     #[arg(long, conflicts_with = "read_only")]
     allow_write: bool,
 }
@@ -451,8 +436,6 @@ enum Generate {
         #[arg(long)]
         json: bool,
     },
-    /// Check a plan or two overlaid drawings for trade clashes.
-    Clash(ClashArgs),
     /// Extrude plan walls, columns and openings into a local-origin STL.
     Extrude(ExtrudeArgs),
     /// Export a 3D drawing to a colored binary STL.
@@ -857,61 +840,6 @@ fn generate(command: Generate) -> Result<()> {
                 &opts,
             )?;
             write_drawing(&session, &out, serde_json::json!(summary), json)
-        }
-        Generate::Clash(ClashArgs {
-            file,
-            overlay,
-            json,
-            xlsx,
-            lang,
-            input_unit,
-        }) => {
-            use cad::clash::{
-                ClashOptions, clash_single_drawing, clash_two_drawings, clash_xlsx_bytes_with_lang,
-            };
-            use cad::report::ReportLang;
-            if let Some(path) = &xlsx {
-                let inputs: Vec<_> = std::iter::once(file.as_path())
-                    .chain(overlay.as_deref())
-                    .collect();
-                check_output_collisions(&inputs, &[path])?;
-            }
-            let d = cad::load::load_drawing(&file, input_unit)?;
-            let opts = ClashOptions::default();
-            let name = file.to_string_lossy();
-            let report = match overlay {
-                Some(path) => clash_two_drawings(
-                    &d,
-                    &name,
-                    &cad::load::load_drawing(&path, input_unit)?,
-                    &path.to_string_lossy(),
-                    &opts,
-                )?,
-                None => clash_single_drawing(&d, &name, &opts)?,
-            };
-            if let Some(path) = xlsx {
-                let lang = if lang == "ko" {
-                    ReportLang::Ko
-                } else {
-                    ReportLang::En
-                };
-                bitefoundry_runtime::write_atomic_no_follow(
-                    &path,
-                    &clash_xlsx_bytes_with_lang(&report, lang)?,
-                )?;
-            }
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                println!("{} clashes\n{}", report.summary.total, report.notice);
-                for f in report.findings {
-                    println!(
-                        "RFI-{} {} at ({}, {}): {}",
-                        f.id, f.rule, f.point[0], f.point[1], f.detail
-                    );
-                }
-            }
-            Ok(())
         }
         Generate::Extrude(ExtrudeArgs {
             file,
