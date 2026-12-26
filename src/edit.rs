@@ -18,6 +18,13 @@ use crate::load::{ocs, read_document_bytes, xy};
 use crate::model::{Drawing, EffectiveStyle, EntityKind};
 use crate::spatial::{Aabb, Point, VisitedLeaf, resolve_effective_style, walk_viewport};
 
+#[path = "edit_annot.rs"]
+#[allow(dead_code)] // Removed in v0.17 Wave 2 when EditOp variants wire into apply_op.
+mod edit_annot;
+#[path = "edit_geom.rs"]
+#[allow(dead_code)] // Removed in v0.17 Wave 2 when EditOp variants wire into apply_op.
+mod edit_geom;
+
 /// Undo steps kept per session; the oldest is dropped first.
 pub const MAX_UNDO: usize = 64;
 

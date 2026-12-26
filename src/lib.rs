@@ -6,6 +6,8 @@ pub mod edit;
 pub mod fonts;
 pub mod geom;
 pub mod grep;
+pub mod hatch_pat;
+pub mod linetype;
 pub mod lint;
 pub mod load;
 pub mod markup;
