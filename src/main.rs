@@ -175,10 +175,9 @@ enum Command {
         /// Treat drawing coordinates as this unit instead of $INSUNITS (mm|cm|m|in|ft).
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
-        /// Also offer cad_markup_add, cad_export, cad_sanitize, cad_edit, cad_create_2d, and
-        /// cad_create_3d on HTTP /mcp. cad_export replaces a file of the same extension inside
-        /// --root; cad_edit writes a new .dxf or .dwg; cad_create_2d and cad_create_3d write a new
-        /// .dxf, .dwg, or .stl, and add to one only with append.
+        /// Enable the nine write tools on HTTP /mcp inside --root. cad_export replaces
+        /// earlier exports. cad_extrude_3d writes a new .stl. Only the cad_create tools
+        /// support append.
         #[arg(long)]
         mcp_allow_write: bool,
         /// Plot style the viewer starts with: monochrome, grayscale, or the path of a .ctb or .stb
@@ -294,15 +293,7 @@ enum Command {
         json: bool,
     },
     /// Run the JSON-RPC 2.0 MCP server over stdio.
-    Mcp {
-        /// Root directory boundary for all file tools (defaults to current working directory).
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Expose only the 11 read-only tools and refuse the 6 that write: markup, export,
-        /// sanitize, edit, and the two create tools.
-        #[arg(long)]
-        read_only: bool,
-    },
+    Mcp(McpArgs),
     /// Configure installed AI clients (Claude Code, Codex, Claude Desktop, Cursor, VS Code,
     /// Gemini CLI) to connect to the `cad` MCP server in one command.
     Setup {
@@ -314,7 +305,7 @@ enum Command {
         /// clients and your home directory for Claude Desktop).
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Configure MCP clients in read-only mode (11 read tools only).
+        /// Configure MCP clients in read-only mode (12 read tools only).
         #[arg(long)]
         read_only: bool,
         /// Remove the `cad` MCP entry from detected or selected client configs.
@@ -329,6 +320,51 @@ enum Command {
         #[arg(long, default_value = "fixtures")]
         fixtures: PathBuf,
     },
+}
+
+#[derive(clap::Args)]
+struct ClashArgs {
+    file: PathBuf,
+    #[arg(long)]
+    overlay: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    xlsx: Option<PathBuf>,
+    #[arg(long, default_value = "en", value_parser = ["ko","en"])]
+    lang: String,
+    #[arg(long, value_parser = parse_unit)]
+    input_unit: Option<Unit>,
+}
+
+#[derive(clap::Args)]
+struct ExtrudeArgs {
+    file: PathBuf,
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Wall height in mm.
+    #[arg(long, default_value_t = 2800.)]
+    height: f64,
+    /// Wall thickness in mm.
+    #[arg(long, default_value_t = 200.)]
+    thickness: f64,
+    #[arg(long)]
+    no_slab: bool,
+    #[arg(long, value_parser = parse_unit)]
+    input_unit: Option<Unit>,
+}
+
+#[derive(clap::Args)]
+struct McpArgs {
+    /// Root directory boundary for all file tools (defaults to current working directory).
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Expose only the 12 read-only tools.
+    #[arg(long)]
+    read_only: bool,
+    /// Expose all 21 tools (the stdio default).
+    #[arg(long, conflicts_with = "read_only")]
+    allow_write: bool,
 }
 
 #[derive(clap::Args)]
@@ -415,6 +451,10 @@ enum Generate {
         #[arg(long)]
         json: bool,
     },
+    /// Check a plan or two overlaid drawings for trade clashes.
+    Clash(ClashArgs),
+    /// Extrude plan walls, columns and openings into a local-origin STL.
+    Extrude(ExtrudeArgs),
     /// Export a 3D drawing to a colored binary STL.
     Mesh3d {
         file: PathBuf,
@@ -735,7 +775,9 @@ fn main() -> Result<()> {
             keep_xdata,
             json,
         } => run_sanitize(&file, &out, drop_layers, keep_xdata, json),
-        Command::Mcp { root, read_only } => {
+        Command::Mcp(McpArgs {
+            root, read_only, ..
+        }) => {
             let root = match root {
                 Some(r) => r,
                 None => std::env::current_dir()?,
@@ -815,6 +857,89 @@ fn generate(command: Generate) -> Result<()> {
                 &opts,
             )?;
             write_drawing(&session, &out, serde_json::json!(summary), json)
+        }
+        Generate::Clash(ClashArgs {
+            file,
+            overlay,
+            json,
+            xlsx,
+            lang,
+            input_unit,
+        }) => {
+            use cad::clash::{
+                ClashOptions, clash_single_drawing, clash_two_drawings, clash_xlsx_bytes_with_lang,
+            };
+            use cad::report::ReportLang;
+            if let Some(path) = &xlsx {
+                let inputs: Vec<_> = std::iter::once(file.as_path())
+                    .chain(overlay.as_deref())
+                    .collect();
+                check_output_collisions(&inputs, &[path])?;
+            }
+            let d = cad::load::load_drawing(&file, input_unit)?;
+            let opts = ClashOptions::default();
+            let name = file.to_string_lossy();
+            let report = match overlay {
+                Some(path) => clash_two_drawings(
+                    &d,
+                    &name,
+                    &cad::load::load_drawing(&path, input_unit)?,
+                    &path.to_string_lossy(),
+                    &opts,
+                )?,
+                None => clash_single_drawing(&d, &name, &opts)?,
+            };
+            if let Some(path) = xlsx {
+                let lang = if lang == "ko" {
+                    ReportLang::Ko
+                } else {
+                    ReportLang::En
+                };
+                bitefoundry_runtime::write_atomic_no_follow(
+                    &path,
+                    &clash_xlsx_bytes_with_lang(&report, lang)?,
+                )?;
+            }
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{} clashes\n{}", report.summary.total, report.notice);
+                for f in report.findings {
+                    println!(
+                        "RFI-{} {} at ({}, {}): {}",
+                        f.id, f.rule, f.point[0], f.point[1], f.detail
+                    );
+                }
+            }
+            Ok(())
+        }
+        Generate::Extrude(ExtrudeArgs {
+            file,
+            out,
+            height,
+            thickness,
+            no_slab,
+            input_unit,
+        }) => {
+            use std::io::Write;
+            let drawing = cad::load::load_drawing(&file, input_unit)?;
+            let opts = cad::extrude3d::Extrude3dOptions {
+                wall_height_mm: height,
+                wall_thickness_mm: thickness,
+                include_slab: !no_slab,
+                ..Default::default()
+            };
+            let result = cad::extrude3d::extrude_plan_to_mesh3d(&drawing, &opts)?;
+            File::create_new(&out)
+                .with_context(|| format!("creating {}", out.display()))?
+                .write_all(&result.bundle.stl_bytes)?;
+            println!(
+                "Wrote {} triangles to {} (origin offset {:?})",
+                result.meta.triangle_count,
+                out.display(),
+                result.meta.origin_offset
+            );
+            Ok(())
         }
         Generate::Mesh3d { file, out, json } => {
             use std::io::Write;

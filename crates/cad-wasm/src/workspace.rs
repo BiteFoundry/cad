@@ -30,7 +30,10 @@ use cad::workspace::{
     resolve_folder_asset, resolve_layout, resolve_plot_style, sanitize_name, select_box_json,
     snap_json, table_page_json, viewport_cadv,
 };
-use cad::workspace::{GeneratedTab, ScriptRequest};
+use cad::workspace::{
+    GeneratedTab, ScriptRequest, clash_revcloud_ops_for_tab, clash_tabs, extrude_tab_to_mesh3d,
+    parse_clash_query, parse_clash_request, parse_extrude_options,
+};
 use serde::de::IntoDeserializer;
 use serde::de::value::{Error as ValueError, StrDeserializer};
 use serde::{Deserialize, Serialize};
@@ -661,6 +664,68 @@ impl MemWorkspace {
         self.tab(tab)?.core.mesh_envelope().map_err(bad_request)
     }
 
+    pub fn extrude_3d_bundle(&self, tab: Option<&str>, body: &str) -> MemResult<Vec<u8>> {
+        let opts = parse_extrude_options(body).map_err(bad_request)?;
+        let result = extrude_tab_to_mesh3d(&self.tab(tab)?.core, &opts).map_err(bad_request)?;
+        result.to_http_envelope().map_err(internal)
+    }
+
+    fn clash_overlay(&self, id: Option<&str>) -> MemResult<Option<&TabCore>> {
+        id.map(|id| self.tab(Some(id)).map(|t| &t.core)).transpose()
+    }
+
+    fn clash_report(&self, tab: Option<&str>, body: &str) -> MemResult<cad::clash::ClashReport> {
+        let req = parse_clash_query(body).map_err(bad_request)?;
+        let base = self.tab(tab)?;
+        let overlay = self.clash_overlay(req.overlay_tab.as_deref())?;
+        clash_tabs(&base.core, overlay, &req.options).map_err(bad_request)
+    }
+
+    pub fn clash_json(&self, tab: Option<&str>, body: &str) -> MemResult<Value> {
+        Ok(json!(self.clash_report(tab, body)?))
+    }
+
+    pub fn export_clash_xlsx(
+        &self,
+        tab: Option<&str>,
+        body: &str,
+        lang: Option<&str>,
+    ) -> MemResult<Vec<u8>> {
+        let lang = parse("lang", lang.unwrap_or("en"))?;
+        cad::clash::clash_xlsx_bytes_with_lang(&self.clash_report(tab, body)?, lang)
+            .map_err(internal)
+    }
+
+    pub fn clash_revclouds(
+        &mut self,
+        tab: Option<&str>,
+        layout: Option<&str>,
+        body: &str,
+    ) -> MemResult<Value> {
+        let req = parse_clash_request(body).map_err(bad_request)?;
+        let at = self.tab_at(tab)?;
+        let base = &self.tabs[at];
+        check_editable(&base.core, layout).map_err(bad_request)?;
+        let overlay = self.clash_overlay(req.overlay_tab.as_deref())?;
+        let (_, ops) = clash_revcloud_ops_for_tab(
+            &base.core,
+            overlay,
+            &req.options,
+            req.layer.as_deref(),
+            req.color.as_deref(),
+        )
+        .map_err(bad_request)?;
+        let summary = if ops.is_empty() {
+            None
+        } else {
+            let mut edit = base.session()?;
+            let summary = edit.apply_batch(&ops).map_err(bad_request)?;
+            self.tabs[at].core = self.edited_core(base, edit, base.unit);
+            Some(summary)
+        };
+        Ok(json!({"edit":summary,"info":self.tabs[at].core.info,"count":ops.len()}))
+    }
+
     pub fn lint_json(&self, tab: Option<&str>, profile: &str) -> MemResult<Value> {
         let profile = profile.parse().map_err(bad_request)?;
         Ok(self.tab(tab)?.core.lint_profile(profile).info_json())
@@ -1080,4 +1145,61 @@ impl MemWorkspace {
     pub fn export_dwg(&self, tab: Option<&str>) -> MemResult<(Vec<u8>, usize)> {
         modified_dwg_bytes(&self.tab(tab)?.core).map_err(export_error)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clash_and_extrusion_in_memory() {
+    let mut edit = EditSession::new_blank(Unit::Millimeters);
+    let ops = json!([
+        {"op":"add_line","layer":"S-BEAM","x1":500,"y1":0,"x2":500,"y2":2000},
+        {"op":"add_line","layer":"M-PIPE","x1":0,"y1":500,"x2":2000,"y2":500},
+        {"op":"add_line","layer":"A-WALL","x1":0,"y1":0,"x2":2000,"y2":0}
+    ]);
+    edit.apply_batch(&serde_json::from_value::<Vec<_>>(ops).unwrap())
+        .unwrap();
+    let plan = edit.export_dxf_bytes().unwrap();
+    let mut ws = MemWorkspace::default();
+    ws.open_file("base.dxf", &plan).unwrap();
+    ws.open_file("overlay.dxf", &plan).unwrap();
+    let id = Some("t1");
+    let pair = r#"{"overlay_tab":"t2"}"#;
+    assert_eq!(
+        ws.clash_json(id, pair).unwrap()["overlay_file"],
+        "overlay.dxf"
+    );
+    assert!(
+        ws.export_clash_xlsx(id, pair, None)
+            .unwrap()
+            .starts_with(b"PK")
+    );
+    assert_eq!(
+        ws.export_clash_xlsx(id, r#"{"overlay_tab":"missing"}"#, None)
+            .unwrap_err()
+            .status,
+        404
+    );
+    assert!(!ws.extrude_3d_bundle(id, "").unwrap().is_empty());
+    assert_eq!(
+        ws.clash_revclouds(id, Some("Sheet"), "{}")
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(ws.clash_revclouds(id, None, "{}").unwrap()["count"], 1);
+    ws.edit_undo(id, None).unwrap();
+    let no_hits = r#"{"rules":["fire-zone-unclosed"]}"#;
+    assert!(ws.clash_revclouds(id, None, no_hits).unwrap()["edit"].is_null());
+    ws.edit_redo(id, None).unwrap();
+    ws.open_diff("old.dxf", &plan, "new.dxf", &plan).unwrap();
+    assert_eq!(
+        ws.extrude_3d_bundle(Some("t3"), "{}").unwrap_err().status,
+        400
+    );
+    assert_eq!(
+        ws.clash_json(id, r#"{"overlay_tab":"t3"}"#)
+            .unwrap_err()
+            .status,
+        400
+    );
 }

@@ -469,7 +469,7 @@ fn mcp_blocks_query_and_exports() {
     };
     let listed = rpc("tools/list", json!({}));
     let tools = listed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 23);
     let edit = tools.iter().find(|t| t["name"] == "cad_edit").unwrap();
     assert_eq!(
         edit["inputSchema"]["properties"]["operations"]["items"]["properties"]["op"]["enum"]

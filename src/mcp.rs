@@ -140,7 +140,7 @@ pub struct AgentAction {
     pub capture: bool,
     /// `cad_create_2d` wrote `file`: a tab that shows it is to read it again.
     pub reload_file: bool,
-    /// The model `cad_create_3d` wrote, for the viewer to fetch.
+    /// The model a create or extrusion tool wrote for the viewer to fetch.
     pub created_model: Option<CreatedModelUpdate>,
 }
 
@@ -448,6 +448,23 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
         ),
     ]);
 
+    let strings = || json!({"type":"array","items":{"type":"string"}});
+    let with_clash = |mut props: Value| {
+        props["overlay_file"] = file();
+        props["overlay_discipline"] =
+            json!({"type":"string","enum":["arch","struct","mech","elec","fire","insul","other"]});
+        props["rules"] = strings();
+        for name in [
+            "cluster_radius_mm",
+            "damper_search_mm",
+            "elec_wet_clearance_mm",
+            "fire_closure_tol_mm",
+            "insul_gap_tol_mm",
+        ] {
+            props[name] = plain("number");
+        }
+        props
+    };
     let mut tools = vec![
         McpToolDef::read_only(
             "cad_info",
@@ -588,6 +605,14 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                 }),
             ),
         ),
+        McpToolDef::read_only(
+            "cad_clash",
+            "Check one plan or two overlaid drawings for trade clashes and return the RFI findings.",
+            schema(
+                &["file"],
+                with_clash(json!({"file":file(), "input_unit":unit()})),
+            ),
+        ),
         McpToolDef::write(
             "cad_markup_add",
             "Record a field defect or design-review comment in the drawing's .cad-markup.json sidecar.",
@@ -618,14 +643,15 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
              export at the same path. The drawing itself is never changed.",
             schema(
                 &["kind", "file", "output"],
-                json!({
+                with_clash(json!({
+                    "lang": {"type":"string","enum":["en","ko"]},
                     "kind": {
                         "type": "string",
                         "enum": [
                             "publish_pdf","wblock_dxf","wblock_dwg",
                             "diff_pdf", "drawing_pdf", "takeoff_xlsx", "diff_xlsx",
                             "report_docx", "report_pdf", "png", "svg", "stl",
-                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx",
+                            "lint_xlsx", "sheets_pdf", "sheets_xlsx", "tables_xlsx", "diff_docx", "clash_xlsx",
                         ],
                     },
                     "file": file(),
@@ -641,7 +667,7 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
                     "width": count(1), "height": count(1), "theme": theme(),
                     "title": text("PDF or report title"),
                     "inspector": text("Inspector name on the report"),
-                }),
+                })),
             ),
         ),
         McpToolDef::write(
@@ -814,6 +840,22 @@ fn tool_defs(live: bool) -> Vec<McpToolDef> {
             ),
         ),
         McpToolDef::write(
+            "cad_extrude_3d",
+            "Extrude a plan to a new colored STL. Add meta.origin_offset to local model coordinates to recover drawing coordinates.",
+            schema(
+                &["file", "out"],
+                json!({
+                    "file":file(), "out":text("New .stl path inside the server root"), "input_unit":unit(),
+                    "wall_height_mm":plain("number"), "wall_thickness_mm":plain("number"),
+                    "door_height_mm":plain("number"), "window_sill_mm":plain("number"),
+                    "window_head_mm":plain("number"), "include_slab":plain("boolean"),
+                    "slab_thickness_mm":plain("number"), "wall_layers":strings(),
+                    "column_layers":strings(), "door_layers":strings(), "window_layers":strings(),
+                    "visible_layers":strings(),
+                }),
+            ),
+        ),
+        McpToolDef::write(
             "cad_script",
             "Run AutoCAD commands from script or script_file on a blank drawing or a copy of in_file. Write a new DXF or DWG.",
             schema(
@@ -922,6 +964,8 @@ fn respond(call: &Call, name: &str) -> McpResult<ToolCallResponse> {
         "cad_lint" => lint(call)?,
         "cad_sheets" => sheets(call)?,
         "cad_tables" => tables(call)?,
+        "cad_clash" => clash(call)?,
+        "cad_extrude_3d" => extrude_3d(call)?,
         "cad_markup_add" => markup_add(call)?,
         "cad_export" => export(call)?,
         "cad_sanitize" => sanitize(call)?,
@@ -1017,6 +1061,20 @@ impl Call<'_> {
 
     fn path(&self, key: &str) -> McpResult<PathBuf> {
         self.optional_path(key)?.ok_or_else(|| missing(key))
+    }
+
+    fn options<T: DeserializeOwned>(&self, skip: &[&str]) -> McpResult<T> {
+        let mut fields = self.args.as_map().clone();
+        for key in skip {
+            fields.remove(*key);
+        }
+        serde_json::from_value(Value::Object(fields))
+            .map_err(|e| McpError::invalid_params(e.to_string()))
+    }
+
+    fn load_scoped(&self, path: &Path) -> McpResult<Drawing> {
+        crate::workspace::load_drawing_in_scope(path, self.unit("input_unit")?, self.scope)
+            .map_err(failed)
     }
 
     fn load(&self, path: &Path) -> McpResult<Drawing> {
@@ -1486,6 +1544,7 @@ enum ExportKind {
     Svg,
     Stl,
     LintXlsx,
+    ClashXlsx,
     SheetsPdf,
     SheetsXlsx,
     TablesXlsx,
@@ -1504,6 +1563,7 @@ impl ExportKind {
             | Self::SheetsPdf => "pdf",
             Self::TakeoffXlsx
             | Self::DiffXlsx
+            | Self::ClashXlsx
             | Self::LintXlsx
             | Self::SheetsXlsx
             | Self::TablesXlsx => "xlsx",
@@ -1515,12 +1575,52 @@ impl ExportKind {
     }
 }
 
+fn clash_report(
+    call: &Call,
+    drawing: &Drawing,
+    overlay: Option<&Path>,
+    opts: &crate::clash::ClashOptions,
+) -> McpResult<crate::clash::ClashReport> {
+    use crate::workspace::file_name;
+    let name = file_name(&drawing.source_path);
+    match overlay {
+        Some(path) => crate::clash::clash_two_drawings(
+            drawing,
+            &name,
+            &call.load_scoped(path)?,
+            &file_name(path),
+            opts,
+        ),
+        None => crate::clash::clash_single_drawing(drawing, &name, opts),
+    }
+    .map_err(failed)
+}
+
+fn clash(call: &Call) -> McpResult<Value> {
+    let file = call.path("file")?;
+    let overlay = call.optional_path("overlay_file")?;
+    let drawing = call.load_scoped(&file)?;
+    let opts = call.options(&["file", "overlay_file", "input_unit"])?;
+    let report = clash_report(call, &drawing, overlay.as_deref(), &opts)?;
+    call.saw(
+        Some(&file),
+        "",
+        None,
+        format!("{} clashes", report.summary.total),
+    );
+    Ok(json!(report))
+}
+
 fn export(call: &Call) -> McpResult<Value> {
     let kind: ExportKind = call.required("kind")?;
     let file = call.path("file")?;
-    let old_file = call.optional_path("old_file")?;
+    let (old_file, overlay) = if kind == ExportKind::ClashXlsx {
+        (None, call.optional_path("overlay_file")?)
+    } else {
+        (call.optional_path("old_file")?, None)
+    };
     let output = call.path("output")?;
-    if output == file || old_file.as_ref() == Some(&output) {
+    if output == file || old_file.as_ref() == Some(&output) || overlay.as_ref() == Some(&output) {
         return Err(McpError::invalid_params(format!(
             "output '{}' would overwrite an input drawing",
             output.display()
@@ -1591,9 +1691,8 @@ fn export(call: &Call) -> McpResult<Value> {
         call.confine_sidecar(&file)?;
     }
 
-    let d = if kind == ExportKind::PublishPdf {
-        crate::workspace::load_drawing_in_scope(&file, call.unit("input_unit")?, call.scope)
-            .map_err(failed)?
+    let d = if matches!(kind, ExportKind::PublishPdf | ExportKind::ClashXlsx) {
+        call.load_scoped(&file)?
     } else {
         call.load(&file)?
     };
@@ -1601,6 +1700,23 @@ fn export(call: &Call) -> McpResult<Value> {
     let markup = || load_markup(&file, d.unit).map(|m| m.file);
     let written = match (kind, &old) {
         (ExportKind::WblockDxf | ExportKind::WblockDwg, _) => unreachable!(),
+        (ExportKind::ClashXlsx, _) => {
+            let opts = call.options(&[
+                "file",
+                "overlay_file",
+                "kind",
+                "output",
+                "input_unit",
+                "plot_style",
+                "lang",
+            ])?;
+            let lang = call
+                .optional("lang")?
+                .unwrap_or(crate::report::ReportLang::En);
+            let report = clash_report(call, &d, overlay.as_deref(), &opts)?;
+            crate::clash::clash_xlsx_bytes_with_lang(&report, lang)
+                .and_then(|bytes| Ok(write_atomic_no_follow(&output, &bytes)?))
+        }
         (ExportKind::PublishPdf, _) => {
             let req = crate::workspace::PublishRequest {
                 layouts: call.optional("layouts")?,
@@ -1811,6 +1927,37 @@ fn create_2d(call: &Call) -> McpResult<Value> {
 /// looks at a new one from the front corner; one that grew keeps the camera it has.
 fn create_3d(call: &Call) -> McpResult<Value> {
     let made = cad_gen::create_3d(call.scope, call.created, call.args.as_map())?;
+    publish_model(call, made.update, made.summary, made.lock);
+    Ok(made.output)
+}
+
+fn extrude_3d(call: &Call) -> McpResult<Value> {
+    let file = call.path("file")?;
+    let out = call.args.required_str("out")?;
+    let drawing = call.load_scoped(&file)?;
+    let opts = call.options(&["file", "out", "input_unit"])?;
+    let result = crate::extrude3d::extrude_plan_to_mesh3d(&drawing, &opts).map_err(failed)?;
+    let (model, lock) = cad_gen::write_stl_bundle(
+        call.scope,
+        &out,
+        &result.bundle,
+        Some(result.meta.origin_offset),
+    )?;
+    let output = json!({
+        "file": model.rel_file, "meta": result.meta,
+        "parts": model.parts.len(), "triangles": model.total_triangles,
+    });
+    let summary = format!(
+        "{} ({} parts, {} tris)",
+        model.rel_file,
+        model.parts.len(),
+        model.total_triangles
+    );
+    publish_model(call, model, summary, lock);
+    Ok(output)
+}
+
+fn publish_model(call: &Call, model: CreatedModelUpdate, summary: String, lock: PathLock) {
     let iso = || Camera3d {
         preset: Some("iso".to_owned()),
         azimuth: None,
@@ -1821,14 +1968,13 @@ fn create_3d(call: &Call) -> McpResult<Value> {
         part_id: None,
     };
     *call.seen.borrow_mut() = AgentAction {
-        camera_3d: (!made.update.appended).then(iso),
-        model_file: Some(made.update.rel_file.clone()),
-        summary: made.summary,
-        created_model: Some(made.update),
+        camera_3d: (!model.appended).then(iso),
+        model_file: Some(model.rel_file.clone()),
+        summary,
+        created_model: Some(model),
         ..AgentAction::default()
     };
-    *call.lock.borrow_mut() = Some(made.lock);
-    Ok(made.output)
+    *call.lock.borrow_mut() = Some(lock);
 }
 
 // ── Viewer tool ─────────────────────────────────────────────────────────────

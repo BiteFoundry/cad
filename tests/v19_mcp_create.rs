@@ -1026,7 +1026,7 @@ fn keys(event: &Value) -> Vec<&str> {
 fn serve_offers_the_create_tools_only_with_mcp_allow_write() {
     let read_only = Server::start("serve_read_only", false);
     let names = read_only.tool_names();
-    assert_eq!(names.len(), 13, "{names:?}");
+    assert_eq!(names.len(), 14, "{names:?}");
     assert!(!names.iter().any(|name| name.starts_with("cad_create")));
     let circle = json!({ "type": "circle", "cx": 0, "cy": 0, "r": 5 });
     let call =
@@ -1035,7 +1035,7 @@ fn serve_offers_the_create_tools_only_with_mcp_allow_write() {
     assert_eq!(refused["isError"], true, "{refused}");
     let message = refused["content"][0]["text"].as_str().unwrap();
     assert!(message.contains("read-only"), "{message}");
-    for name in ["cad_script", "cad_import_pdf"] {
+    for name in ["cad_script", "cad_import_pdf", "cad_extrude_3d"] {
         assert!(!names.iter().any(|t| t == name));
         let refused = read_only.rpc(
             "tools/call",
@@ -1054,17 +1054,18 @@ fn serve_offers_the_create_tools_only_with_mcp_allow_write() {
 
     let server = Server::start("serve_read_write", true);
     let names = server.tool_names();
-    assert_eq!(names.len(), 21, "{names:?}");
+    assert_eq!(names.len(), 23, "{names:?}");
     let tail = [
         "cad_edit",
         "cad_create_2d",
         "cad_create_3d",
+        "cad_extrude_3d",
         "cad_script",
         "cad_import_pdf",
         "cad_focus",
         "cad_viewer_state",
     ];
-    assert_eq!(names[14..], tail);
+    assert_eq!(names[15..], tail);
 }
 
 #[test]

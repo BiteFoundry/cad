@@ -21,7 +21,7 @@ const LEVEL_2: &str = "open/contoso-cc0/Level_2.dwg";
 const MULTI_SHEET: &str = "local/demo-multi-sheet.dxf";
 const SCHEDULES: &str = "local/demo-schedule-table.dxf";
 const SAMPLE: &str = "open/acadsharp-mit/sample_AC1032.dwg";
-const READ_TOOLS: [&str; 11] = [
+const READ_TOOLS: [&str; 12] = [
     "cad_info",
     "cad_query",
     "cad_measure",
@@ -33,14 +33,16 @@ const READ_TOOLS: [&str; 11] = [
     "cad_lint",
     "cad_sheets",
     "cad_tables",
+    "cad_clash",
 ];
-const WRITE_TOOLS: [&str; 8] = [
+const WRITE_TOOLS: [&str; 9] = [
     "cad_markup_add",
     "cad_export",
     "cad_sanitize",
     "cad_edit",
     "cad_create_2d",
     "cad_create_3d",
+    "cad_extrude_3d",
     "cad_script",
     "cad_import_pdf",
 ];
@@ -137,7 +139,7 @@ async fn read_only_mode_hides_and_refuses_the_write_tools() {
     let stdio = Server::new(&root, false);
     let all = stdio.tool_names().await;
     assert_eq!(all, [&READ_TOOLS[..], &WRITE_TOOLS[..]].concat());
-    assert_eq!(all.len(), 19);
+    assert_eq!(all.len(), 21);
     // The tools that need the viewer of `cad serve` are neither listed nor answered.
     for live in ["cad_focus", "cad_viewer_state"] {
         let call = json!({ "name": live, "arguments": {} });
@@ -162,6 +164,7 @@ async fn read_only_mode_hides_and_refuses_the_write_tools() {
         ("cad_edit", edit),
         ("cad_create_2d", create_2d),
         ("cad_create_3d", create_3d),
+        ("cad_extrude_3d", json!({"file":"pier.dxf","out":"new.stl"})),
         (
             "cad_script",
             json!({"script":"ZOOM E","out_file":"new.dxf"}),
@@ -203,7 +206,7 @@ fn stdio_server_answers_on_the_cad_binary() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(replies[0]["result"]["tools"].as_array().unwrap().len(), 12);
     assert_eq!(replies[1]["result"]["isError"], false);
 }
 

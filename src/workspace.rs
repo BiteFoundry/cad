@@ -12,11 +12,13 @@ use serde_json::{Value, json};
 use smol_str::SmolStr;
 
 use crate::attrs::{attrs_from_drawing, attrs_xlsx_bytes_with_lang};
+use crate::clash::{ClashOptions, ClashReport};
 use crate::diff::{DiffOptions, DiffReport, DiffStatus, diff_drawings};
 use crate::edit::{
     EditOp, EditSession, EditSummary, SnapMode, SnapModes, edit_pick_handle, entity_props,
     grips_for_entity, layer_style, linetype_names, select_box, snap_point,
 };
+use crate::extrude3d::{Extrude3dOptions, Extrude3dResult};
 use crate::geom;
 use crate::lint::{LintOptions, LintProfile, LintReport, lint_drawing, lint_xlsx_bytes_with_lang};
 use crate::load::{ResolveFile, translate_document};
@@ -138,6 +140,7 @@ pub enum ExportKind {
     ReportDocx,
     ReportPdf,
     LintXlsx,
+    ClashXlsx,
     MeshStl,
     SheetsPdf,
     SheetsXlsx,
@@ -159,6 +162,7 @@ impl ExportKind {
             Self::DiffXlsx
             | Self::TakeoffXlsx
             | Self::AttrsXlsx
+            | Self::ClashXlsx
             | Self::LintXlsx
             | Self::SheetsXlsx
             | Self::TablesXlsx => (
@@ -215,6 +219,83 @@ pub fn mesh_bundle(drawing: &Drawing) -> Result<&crate::mesh3d::Mesh3dBundle> {
         .mesh3d
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("this drawing has no 3D mesh"))
+}
+
+pub fn parse_extrude_options(raw: &str) -> Result<Extrude3dOptions> {
+    Ok(serde_json::from_str(if raw.trim().is_empty() {
+        "{}"
+    } else {
+        raw
+    })?)
+}
+
+pub fn extrude_tab_to_mesh3d(tab: &TabCore, opts: &Extrude3dOptions) -> Result<Extrude3dResult> {
+    anyhow::ensure!(tab.diff.is_none(), "extrusion requires a single drawing");
+    crate::extrude3d::extrude_plan_to_mesh3d(&tab.drawing, opts)
+}
+
+pub struct ParsedClashRequest {
+    pub overlay_tab: Option<String>,
+    pub layer: Option<String>,
+    pub color: Option<String>,
+    pub options: ClashOptions,
+}
+
+pub fn parse_clash_request(raw: &str) -> Result<ParsedClashRequest> {
+    parse_clash_fields(raw, true)
+}
+
+pub fn parse_clash_query(raw: &str) -> Result<ParsedClashRequest> {
+    parse_clash_fields(raw, false)
+}
+
+fn parse_clash_fields(raw: &str, revclouds: bool) -> Result<ParsedClashRequest> {
+    let mut fields: serde_json::Map<String, Value> =
+        serde_json::from_str(if raw.trim().is_empty() { "{}" } else { raw })?;
+    let mut take = |key: &str| match fields.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        _ => anyhow::bail!("{key} must be a string or null"),
+    };
+    Ok(ParsedClashRequest {
+        overlay_tab: take("overlay_tab")?.filter(|id| !id.is_empty()),
+        layer: if revclouds { take("layer")? } else { None },
+        color: if revclouds { take("color")? } else { None },
+        options: serde_json::from_value(Value::Object(fields))?,
+    })
+}
+
+pub fn clash_tabs(
+    base: &TabCore,
+    overlay: Option<&TabCore>,
+    opts: &ClashOptions,
+) -> Result<ClashReport> {
+    anyhow::ensure!(
+        base.diff.is_none() && overlay.is_none_or(|tab| tab.diff.is_none()),
+        "clash checks require single-drawing tabs"
+    );
+    match overlay {
+        Some(other) => crate::clash::clash_two_drawings(
+            &base.drawing,
+            &base.file_name,
+            &other.drawing,
+            &other.file_name,
+            opts,
+        ),
+        None => crate::clash::clash_single_drawing(&base.drawing, &base.file_name, opts),
+    }
+}
+
+pub fn clash_revcloud_ops_for_tab(
+    base: &TabCore,
+    overlay: Option<&TabCore>,
+    opts: &ClashOptions,
+    layer: Option<&str>,
+    color: Option<&str>,
+) -> Result<(ClashReport, Vec<EditOp>)> {
+    let report = clash_tabs(base, overlay, opts)?;
+    let ops = crate::clash::clash_revcloud_ops(&report, base.drawing.unit, layer, color);
+    Ok((report, ops))
 }
 
 pub fn apply_revclouds(
@@ -1373,6 +1454,11 @@ where
             let mesh =
                 mesh_bundle(&tab.drawing).map_err(|e| ExportError::BadRequest(e.to_string()))?;
             Ok(mesh.stl_bytes.to_vec())
+        }
+        ExportKind::ClashXlsx => {
+            let report = clash_tabs(tab, None, &ClashOptions::default())
+                .map_err(|e| ExportError::BadRequest(e.to_string()))?;
+            crate::clash::clash_xlsx_bytes_with_lang(&report, lang)
         }
         ExportKind::LintXlsx => {
             let lint = profile.map(|p| tab.lint_profile(p));

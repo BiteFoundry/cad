@@ -56,7 +56,7 @@ pub struct PartSlice {
     pub triangles: u32,
 }
 
-/// What `cad_create_3d` wrote, for the viewer of `cad serve`.
+/// What `cad_create_3d` or `cad_extrude_3d` wrote for the viewer of `cad serve`.
 #[derive(Debug, Clone)]
 pub struct CreatedModelUpdate {
     /// The model, as its canonical path inside the root.
@@ -65,6 +65,7 @@ pub struct CreatedModelUpdate {
     pub rel_file: String,
     pub unit: String,
     pub appended: bool,
+    pub origin_offset: Option<[f64; 3]>,
     /// Of the bytes the file holds now.
     pub sha256_prefix: String,
     pub total_triangles: u32,
@@ -257,6 +258,12 @@ impl Target {
     }
 
     fn taken(&self, tool: &str) -> McpError {
+        if tool == "cad_extrude_3d" {
+            return invalid(format!(
+                "'out': {} already exists: choose a new name",
+                self.rel_file
+            ));
+        }
         invalid(format!(
             "'file': {} already exists and is not replaced: choose a new name, or pass append: \
              true to add to a file {tool} made",
@@ -754,12 +761,44 @@ pub fn create_3d(scope: &PathScope, created: &CreatedFiles, args: &Args) -> McpR
             rel_file: rel_file.clone(),
             unit: unit.short_name().to_owned(),
             appended: append,
+            origin_offset: None,
             sha256_prefix,
             total_triangles: total,
             parts: slices,
         },
         lock: target.lock,
     })
+}
+
+pub(crate) fn write_stl_bundle(
+    scope: &PathScope,
+    raw_file: &str,
+    bundle: &crate::mesh3d::Mesh3dBundle,
+    origin_offset: Option<[f64; 3]>,
+) -> McpResult<(CreatedModelUpdate, PathLock)> {
+    let target = Target::claim(scope, raw_file, &["stl"])?;
+    let path = target.write(&bundle.stl_bytes, false, "cad_extrude_3d")?;
+    let summary = &bundle.summary;
+    let parts = summary
+        .parts
+        .iter()
+        .map(|p| PartSlice {
+            name: p.name.clone(),
+            color: p.color.clone(),
+            triangles: p.triangles,
+        })
+        .collect();
+    let model = CreatedModelUpdate {
+        path,
+        rel_file: target.rel_file,
+        unit: summary.unit.short_name().to_owned(),
+        appended: false,
+        origin_offset,
+        sha256_prefix: sha256_prefix(&bundle.stl_bytes),
+        total_triangles: summary.triangle_count,
+        parts,
+    };
+    Ok((model, target.lock))
 }
 
 fn bbox_json(lo: Vec3, hi: Vec3) -> Value {
@@ -848,6 +887,12 @@ fn read_stl(bytes: &[u8]) -> Result<StlFile, String> {
         return Err("is not a binary STL, which is the only kind an append adds to".to_owned());
     }
     let header = String::from_utf8_lossy(&bytes[..STL_HEADER]).to_ascii_lowercase();
+    if header.contains("; origin=local-extrude") {
+        return Err(
+            "cannot append unshifted cad_create_3d primitives onto a local-origin extruded STL"
+                .to_owned(),
+        );
+    }
     if header.contains("color=") {
         let why = "has the COLOR= header of Materialise Magics, whose colors do not mix with \
                    the VisCAM colors written here";
