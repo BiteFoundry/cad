@@ -9,7 +9,7 @@ use smol_str::SmolStr;
 use crate::geom;
 use crate::model::{
     BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace,
-    LeafKey, LineTypeSpec, LineWeightSpec, RawStyle, ResolvedLineType, Rgba,
+    LeafKey, LineTypeSpec, LineWeightSpec, RawStyle, Rgba,
 };
 
 /// 2D point in model-space `f64` coordinates (`+Y` up).
@@ -563,7 +563,7 @@ fn root_bboxes(entities: &[CadEntity], blocks: &[BlockDef]) -> Vec<Aabb> {
                 Some(grid) => blocks[grid.block_idx as usize]
                     .local_bbox
                     .map(|b| grid.bbox(b)),
-                None => geom::entity_local_bbox(e),
+                None => geom::entity_display_bbox(&e.kind, Affine2d::IDENTITY),
             }
             .unwrap_or(Aabb::EMPTY)
         })
@@ -607,7 +607,7 @@ impl BlockIndexer {
                     cut_at = cut_at.min(child_cut_at);
                     child_bbox.map(|b| grid.bbox(b))
                 }
-                None => geom::entity_local_bbox(entity),
+                None => geom::entity_display_bbox(&entity.kind, Affine2d::IDENTITY),
             };
             bboxes.push(bbox.unwrap_or(Aabb::EMPTY));
         }
@@ -651,6 +651,14 @@ pub fn resolve_effective_style(
         _ => &raw.layer,
     };
     let def = drawing.layers.get(layer);
+    // A dash pattern travels with the linetype it belongs to, as the color index with its color.
+    let (linetype, linetype_id) = match raw.linetype {
+        LineTypeSpec::Resolved(linetype) => (linetype, raw.linetype_id),
+        LineTypeSpec::ByLayer => def.map_or_else(Default::default, |l| (l.linetype, l.linetype_id)),
+        LineTypeSpec::ByBlock => {
+            parent.map_or_else(Default::default, |p| (p.linetype, p.linetype_id))
+        }
+    };
     // The color index travels with the color it names.
     let (rgba, aci) = match raw.color {
         ColorSpec::Fixed(rgba) => (rgba, raw.aci),
@@ -667,11 +675,9 @@ pub fn resolve_effective_style(
             LineWeightSpec::ByLayer => def.map_or(DEFAULT_LINEWEIGHT_MM, |l| l.lineweight_mm),
             LineWeightSpec::ByBlock => parent.map_or(DEFAULT_LINEWEIGHT_MM, |p| p.lineweight_mm),
         },
-        linetype: match raw.linetype {
-            LineTypeSpec::Resolved(linetype) => linetype,
-            LineTypeSpec::ByLayer => def.map_or(ResolvedLineType::Solid, |l| l.linetype),
-            LineTypeSpec::ByBlock => parent.map_or(ResolvedLineType::Solid, |p| p.linetype),
-        },
+        linetype,
+        linetype_id,
+        linetype_scale: raw.linetype_scale,
         visible: def.is_none_or(LayerDef::is_visible) && parent.is_none_or(|p| p.visible),
     }
 }
@@ -683,6 +689,7 @@ pub struct VisitedLeaf<'a> {
     pub key: LeafKey,
     pub xform: Affine2d,
     pub style: EffectiveStyle,
+    /// Bounds of what is drawn: the ribbon of a wide polyline, not only its centerline.
     pub world_bbox: Aabb,
 }
 
@@ -746,7 +753,7 @@ impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
             let world_bbox = if axis_aligned {
                 xform.apply_aabb(bbox)
             } else {
-                geom::entity_bbox(&entity.kind, xform).unwrap_or(Aabb::EMPTY)
+                geom::entity_display_bbox(&entity.kind, xform).unwrap_or(Aabb::EMPTY)
             };
             if self.is_culled(world_bbox) {
                 continue;

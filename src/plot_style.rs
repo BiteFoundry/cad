@@ -106,6 +106,8 @@ mod tests {
             aci,
             lineweight_mm: 0.25,
             linetype: ResolvedLineType::Solid,
+            linetype_id: None,
+            linetype_scale: 1.0,
             visible: true,
         }
     }

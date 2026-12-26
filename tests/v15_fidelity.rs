@@ -1024,6 +1024,8 @@ fn truecolor_pastel_solid_hatch_keeps_its_color_while_aci7_and_bylayer_darken() 
         solid: true,
         pattern: "SOLID".into(),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let pastel = Rgba::rgb(0xF8, 0xFA, 0xFC);
     let undeclared = RawStyle {

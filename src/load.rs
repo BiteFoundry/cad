@@ -15,7 +15,7 @@ use acadrust::entities::{
     MText, RasterImage, Spline, Table, Text, TextHorizontalAlignment, TextVerticalAlignment,
     VerticalAlignment, Viewport, Wipeout, WipeoutClipType,
 };
-use acadrust::objects::ObjectType;
+use acadrust::objects::{ObjectType, SortEntitiesTable};
 use acadrust::tables::DimStyle;
 use acadrust::types::{Color, Handle, LineWeight, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfReader, Entity, EntityType};
@@ -23,11 +23,13 @@ use anyhow::{Result, anyhow, bail};
 use image::{ImageFormat, ImageReader};
 use smol_str::{SmolStr, format_smolstr};
 
+use crate::hatch_pat::HatchPatternLineDef;
+use crate::linetype::{LinetypeDef, effective_ltscale};
 use crate::model::{
     AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EmbeddedImage,
     EntityKind, HatchEdge, HatchLoop, HatchStyle, LayerDef, LayoutSpace, LayoutViewport,
-    LineTypeSpec, LineWeightSpec, NativeTable, RawStyle, ResolvedLineType, Rgba, TableCell,
-    TableMerge, TextAlign, TextStyleDef, Unit, UnresolvedXref,
+    LineTypeSpec, LineWeightSpec, LinetypeId, NativeTable, RawStyle, ResolvedLineType, Rgba,
+    TableCell, TableMerge, TextAlign, TextStyleDef, Unit, UnresolvedXref,
 };
 use crate::spatial::{Aabb, Affine2d, InsertGrid, Point, resolve_effective_style};
 
@@ -102,7 +104,10 @@ pub fn translate_document(
     let mut host = Host {
         resolve,
         open: HashSet::from([file_key(&drawing.source_path.to_string_lossy())]),
+        ltscale: doc.header.linetype_scale,
         layers: BTreeMap::new(),
+        linetypes: Vec::new(),
+        linetype_ids: HashMap::new(),
         text_styles: BTreeMap::new(),
         blocks: Vec::new(),
         block_attrs: Vec::new(),
@@ -112,14 +117,17 @@ pub fn translate_document(
         skipped: BTreeMap::new(),
     };
     let block_index = host.add_document(doc, "");
+    let sort_tables = sort_tables(doc);
     let mut translator = Translator {
         doc,
         block_index: &block_index,
+        sort_tables: &sort_tables,
         prefix: "",
         host: &mut host,
     };
-    let (entities, model_attrs) = translator.entities(doc.model_space_entities());
+    let (entities, model_attrs, has_draworder) = translator.block_entities(MODEL_SPACE);
     drawing.entities = entities;
+    drawing.has_draworder = has_draworder;
     native_tables("Model", doc.model_space_entities(), &mut drawing.tables);
     // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
     drawing.skipped_types = std::mem::take(&mut translator.host.skipped);
@@ -146,7 +154,7 @@ pub fn translate_document(
             let name = SmolStr::new(tab.map_or(&b.name, |l| &l.name));
             let tab_order = tab.map_or(i16::MAX, |l| l.tab_order);
             let sheet = tab.map(|l| l.plot_style_sheet.as_str());
-            let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
+            let (entities, attrs, has_draworder) = translator.block_entities(&b.name);
             native_tables(&name, doc.entities_in_block(&b.name), &mut drawing.tables);
             let viewports = doc
                 .entities_in_block(&b.name)
@@ -161,6 +169,7 @@ pub fn translate_document(
                 entities,
                 viewports,
                 plot_style_sheet: sheet.filter(|s| !s.is_empty()).map(SmolStr::new),
+                has_draworder,
                 ..LayoutSpace::default()
             };
             (layout, attrs)
@@ -171,8 +180,32 @@ pub fn translate_document(
     (drawing.layouts, layout_attrs) = layouts.into_iter().unzip();
 
     drawing.layers = host.layers;
+    drawing.linetypes = host.linetypes;
     drawing.text_styles = host.text_styles;
     drawing.blocks = host.blocks;
+    // What inserts a sorted block is drawn in order too, down to Model Space and the layouts.
+    let inserts_sorted = |entities: &[CadEntity], blocks: &[BlockDef]| {
+        entities.iter().any(|e| match e.kind {
+            EntityKind::Insert { block_idx, .. } => blocks[block_idx as usize].has_draworder,
+            _ => false,
+        })
+    };
+    loop {
+        let blocks = &drawing.blocks;
+        let found: Vec<usize> = (0..blocks.len())
+            .filter(|&i| !blocks[i].has_draworder && inserts_sorted(&blocks[i].entities, blocks))
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for i in found {
+            drawing.blocks[i].has_draworder = true;
+        }
+    }
+    drawing.has_draworder |= inserts_sorted(&drawing.entities, &drawing.blocks);
+    for layout in &mut drawing.layouts {
+        layout.has_draworder |= inserts_sorted(&layout.entities, &drawing.blocks);
+    }
     // A host that keeps a block under an XREF's name is indexed at the XREF's own, added later.
     drawing.block_index = (drawing.blocks.iter().zip(0u32..))
         .map(|(b, i)| (b.name.clone(), i))
@@ -249,7 +282,12 @@ struct Host<'r> {
     /// The files being read, from the drawing down to the XREF at hand. One that names a file
     /// already here is a cycle.
     open: HashSet<String>,
+    /// `$LTSCALE` of the drawing, which scales the linetypes of its XREFs too.
+    ltscale: f64,
     layers: BTreeMap<SmolStr, LayerDef>,
+    linetypes: Vec<LinetypeDef>,
+    /// Index in `linetypes` of each linetype with a dash pattern, by its scoped uppercase name.
+    linetype_ids: HashMap<SmolStr, u32>,
     text_styles: BTreeMap<SmolStr, TextStyleDef>,
     blocks: Vec<BlockDef>,
     /// Attribute values of the INSERTs in each of `blocks`.
@@ -275,13 +313,31 @@ fn scoped(prefix: &str, name: &str) -> SmolStr {
 }
 
 impl Host<'_> {
-    /// Add the layers, text styles, and blocks of `doc`, named behind `prefix`. Returns where
-    /// each block went in `blocks`, by the name `doc` itself has for it, so that the INSERTs of
-    /// an XREF reach its own blocks and never a namesake in the host.
+    /// The dash pattern of the linetype `name` of the document named behind `prefix`.
+    fn linetype_id(&self, prefix: &str, name: &str) -> LinetypeId {
+        let key = scoped(prefix, &name.to_ascii_uppercase());
+        self.linetype_ids.get(&key).copied()
+    }
+
+    /// Add the linetypes, layers, text styles, and blocks of `doc`, named behind `prefix`.
+    /// Returns where each block went in `blocks`, by the name `doc` itself has for it, so that
+    /// the INSERTs of an XREF reach its own blocks and never a namesake in the host.
     fn add_document(&mut self, doc: &CadDocument, prefix: &str) -> HashMap<SmolStr, u32> {
-        // The first definition stays: a host keeps its own settings for the layers of an XREF.
+        // The first definition stays: a host keeps its own settings for the linetypes and the
+        // layers of an XREF.
+        for t in doc.line_types.iter().filter(|t| !t.elements.is_empty()) {
+            let key = scoped(prefix, &t.name.to_ascii_uppercase());
+            self.linetype_ids.entry(key).or_insert_with(|| {
+                self.linetypes.push(LinetypeDef {
+                    dashes: t.elements.iter().map(|e| e.length).collect(),
+                    pattern_len: t.pattern_length,
+                });
+                self.linetypes.len() as u32 - 1
+            });
+        }
         for l in doc.layers.iter() {
             let name = scoped_layer(prefix, &l.name);
+            let linetype_id = self.linetype_id(prefix, &l.line_type);
             self.layers.entry(name.clone()).or_insert_with(|| LayerDef {
                 name,
                 color: rgba(l.color).unwrap_or(Rgba::WHITE),
@@ -291,6 +347,7 @@ impl Host<'_> {
                     _ => DEFAULT_LINEWEIGHT_MM,
                 },
                 linetype: resolve_linetype(&l.line_type),
+                linetype_id,
                 on: !l.flags.off,
                 frozen: l.flags.frozen,
             });
@@ -323,6 +380,7 @@ impl Host<'_> {
             });
             self.block_attrs.push(Vec::new());
         }
+        let sort_tables = sort_tables(doc);
         for (b, idx) in records.iter().zip(first..) {
             if !b.xref_path.is_empty() && self.fill_from_xref(idx, &b.xref_path) {
                 continue;
@@ -330,11 +388,13 @@ impl Host<'_> {
             let mut translator = Translator {
                 doc,
                 block_index: &block_index,
+                sort_tables: &sort_tables,
                 prefix,
                 host: self,
             };
-            let (entities, attrs) = translator.entities(doc.entities_in_block(&b.name));
+            let (entities, attrs, has_draworder) = translator.block_entities(&b.name);
             self.blocks[idx].entities = entities;
+            self.blocks[idx].has_draworder = has_draworder;
             self.block_attrs[idx] = attrs;
         }
         block_index
@@ -359,17 +419,20 @@ impl Host<'_> {
         self.open.insert(key.clone());
         let prefix = format!("{block}|");
         let block_index = self.add_document(&doc, &prefix);
+        let sort_tables = sort_tables(&doc);
         let mut translator = Translator {
             doc: &doc,
             block_index: &block_index,
+            sort_tables: &sort_tables,
             prefix: &prefix,
             host: self,
         };
-        let (entities, attrs) = translator.entities(doc.model_space_entities());
+        let (entities, attrs, has_draworder) = translator.block_entities(MODEL_SPACE);
         self.open.remove(&key);
         // An XREF is placed by the base point of its drawing (`$INSBASE`).
         self.blocks[idx].base_point = xy(doc.header.model_space_insertion_base);
         self.blocks[idx].entities = entities;
+        self.blocks[idx].has_draworder = has_draworder;
         self.block_attrs[idx] = attrs;
         true
     }
@@ -656,16 +719,47 @@ fn table_bounds(t: &Table) -> Aabb {
         .unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0))
 }
 
+const MODEL_SPACE: &str = "*Model_Space";
+
+/// The `SORTENTSTABLE` of each block record of `doc` that has one; none unless `$SORTENTS`
+/// (bits 4 and 16) has the drawing regenerated or plotted in their order.
+fn sort_tables(doc: &CadDocument) -> HashMap<Handle, &SortEntitiesTable> {
+    let is_sorted = doc.header.sort_entities & (4 | 16) != 0;
+    let tables = doc.objects.values().filter_map(|o| match o {
+        ObjectType::SortEntitiesTable(t) if is_sorted => Some((t.block_owner_handle, t)),
+        _ => None,
+    });
+    tables.collect()
+}
+
 struct Translator<'a, 'r> {
     doc: &'a CadDocument,
     /// Index in `Host::blocks` of each block of `doc`.
     block_index: &'a HashMap<SmolStr, u32>,
+    /// [`sort_tables`] of `doc`.
+    sort_tables: &'a HashMap<Handle, &'a SortEntitiesTable>,
     /// `"{xref}|"` for the document of an XREF; empty for the drawing's own.
     prefix: &'a str,
     host: &'a mut Host<'r>,
 }
 
 impl Translator<'_, '_> {
+    /// The entities of the block `name` in the order they are drawn, and whether a
+    /// `SORTENTSTABLE` set it: each by its sort handle, which is its own handle unless the table
+    /// gives it another, and those of one sort handle as the file has them. The order is set
+    /// before the entities are translated, so every INSERT keeps its attributes.
+    fn block_entities(&mut self, name: &str) -> (Vec<CadEntity>, Vec<RawAttr>, bool) {
+        let doc = self.doc;
+        let mut source: Vec<&EntityType> = doc.entities_in_block(name).collect();
+        let record = doc.block_records.get(name);
+        let table = record.and_then(|record| self.sort_tables.get(&record.handle).copied());
+        if let Some(table) = table {
+            source.sort_by_key(|e| table.effective_sort_handle(e.common().handle).value());
+        }
+        let (entities, attrs) = self.entities(source.into_iter());
+        (entities, attrs, table.is_some())
+    }
+
     fn entities<'e>(
         &mut self,
         source: impl Iterator<Item = &'e EntityType>,
@@ -782,6 +876,15 @@ impl Translator<'_, '_> {
             .layers
             .get(&common.layer)
             .map_or(common.layer.as_str(), |l| l.name.as_str());
+        let (linetype, linetype_id) = match common.linetype.as_str() {
+            "" => (LineTypeSpec::ByLayer, None),
+            name if name.eq_ignore_ascii_case("ByLayer") => (LineTypeSpec::ByLayer, None),
+            name if name.eq_ignore_ascii_case("ByBlock") => (LineTypeSpec::ByBlock, None),
+            name => (
+                LineTypeSpec::Resolved(resolve_linetype(name)),
+                self.host.linetype_id(self.prefix, name),
+            ),
+        };
         RawStyle {
             layer: scoped_layer(self.prefix, layer),
             color: match common.color {
@@ -795,12 +898,9 @@ impl Translator<'_, '_> {
                 LineWeight::Default => LineWeightSpec::Default,
                 LineWeight::Value(v) => LineWeightSpec::Mm(f32::from(v) / 100.0),
             },
-            linetype: match common.linetype.as_str() {
-                "" => LineTypeSpec::ByLayer,
-                name if name.eq_ignore_ascii_case("ByLayer") => LineTypeSpec::ByLayer,
-                name if name.eq_ignore_ascii_case("ByBlock") => LineTypeSpec::ByBlock,
-                name => LineTypeSpec::Resolved(resolve_linetype(name)),
-            },
+            linetype,
+            linetype_id,
+            linetype_scale: effective_ltscale(self.host.ltscale, common.linetype_scale),
         }
     }
 
@@ -855,17 +955,31 @@ impl Translator<'_, '_> {
                 a: xy(l.start),
                 b: xy(l.end),
             },
-            EntityType::LwPolyline(p) => EntityKind::Polyline {
-                verts: map_vertices(
-                    ocs(p.normal, p.elevation),
-                    p.vertices.iter().map(|v| (xy2(v.location), v.bulge)),
-                    p.is_closed,
-                ),
-                closed: p.is_closed,
-            },
+            EntityType::LwPolyline(p) => {
+                let m = ocs(p.normal, p.elevation);
+                // A tilted polyline is flattened, which leaves its vertices without their widths.
+                let has_widths = is_conformal(m)
+                    && (p.vertices.iter()).any(|v| v.start_width > 0.0 || v.end_width > 0.0);
+                let widths = p.vertices.iter().map(|v| (v.start_width, v.end_width));
+                EntityKind::Polyline {
+                    verts: map_vertices(
+                        m,
+                        p.vertices.iter().map(|v| (xy2(v.location), v.bulge)),
+                        p.is_closed,
+                    ),
+                    closed: p.is_closed,
+                    plinegen: p.plinegen,
+                    constant_width: p.constant_width,
+                    widths: if has_widths {
+                        widths.collect()
+                    } else {
+                        Box::default()
+                    },
+                }
+            }
             // Spline-fit polylines also carry their undrawn control frame.
-            EntityType::Polyline2D(p) => EntityKind::Polyline {
-                verts: map_vertices(
+            EntityType::Polyline2D(p) => EntityKind::polyline(
+                map_vertices(
                     ocs(p.normal, p.elevation),
                     p.vertices
                         .iter()
@@ -873,26 +987,24 @@ impl Translator<'_, '_> {
                         .map(|v| (xy(v.location), v.bulge)),
                     p.is_closed(),
                 ),
-                closed: p.is_closed(),
-            },
-            EntityType::Polyline(p) => EntityKind::Polyline {
-                verts: p
-                    .vertices
+                p.is_closed(),
+            ),
+            EntityType::Polyline(p) => EntityKind::polyline(
+                p.vertices
                     .iter()
                     .filter(|v| !is_spline_frame(i32::from(v.flags.bits())))
                     .map(|v| (xy(v.location), 0.0))
-                    .collect(),
-                closed: p.is_closed(),
-            },
-            EntityType::Polyline3D(p) => EntityKind::Polyline {
-                verts: p
-                    .vertices
+                    .collect::<Vec<_>>(),
+                p.is_closed(),
+            ),
+            EntityType::Polyline3D(p) => EntityKind::polyline(
+                p.vertices
                     .iter()
                     .filter(|v| !is_spline_frame(v.flags))
                     .map(|v| (xy(v.position), 0.0))
-                    .collect(),
-                closed: p.is_closed(),
-            },
+                    .collect::<Vec<_>>(),
+                p.is_closed(),
+            ),
             EntityType::Circle(c) => {
                 let m = ocs(c.normal, c.center.z);
                 let center = m.apply(xy(c.center));
@@ -986,10 +1098,12 @@ impl Translator<'_, '_> {
                 solid: true,
                 pattern: SmolStr::new_static("SOLID"),
                 acadrust_area: None,
+                pattern_lines: Box::default(),
+                ocs: Affine2d::IDENTITY,
             },
             // One outline per face keeps one entity per handle; hidden edges are drawn too.
-            EntityType::Face3D(f) => EntityKind::Polyline {
-                verts: face_outline(
+            EntityType::Face3D(f) => EntityKind::polyline(
+                face_outline(
                     Affine2d::IDENTITY,
                     vec![
                         f.first_corner,
@@ -998,8 +1112,8 @@ impl Translator<'_, '_> {
                         f.fourth_corner,
                     ],
                 ),
-                closed: true,
-            },
+                true,
+            ),
             _ => return None,
         })
     }
@@ -1085,10 +1199,7 @@ impl Translator<'_, '_> {
             let hook = Point::new(end.x + x.x * len, end.y + x.y * len);
             verts.insert(last, (hook, 0.0));
         }
-        EntityKind::Polyline {
-            verts: verts.into(),
-            closed: false,
-        }
+        EntityKind::polyline(verts, false)
     }
 
     /// A dimension style length at drawing scale; a scale of 0 marks annotative styles.
@@ -1323,6 +1434,16 @@ fn hatch_kind(h: &Hatch) -> EntityKind {
         solid: h.is_solid,
         pattern: SmolStr::new(&h.pattern.name),
         acadrust_area: h.area(),
+        // DXF and DWG store the lines with the angle and the scale of the hatch applied.
+        pattern_lines: (h.pattern.lines.iter().filter(|_| !h.is_solid))
+            .map(|l| HatchPatternLineDef {
+                angle_rad: l.angle,
+                base: xy2(l.base_point),
+                offset: xy2(l.offset),
+                dashes: l.dash_lengths.as_slice().into(),
+            })
+            .collect(),
+        ocs: m,
     }
 }
 

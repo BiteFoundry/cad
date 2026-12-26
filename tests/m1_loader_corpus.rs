@@ -276,6 +276,7 @@ fn hatch_styles_and_loops_are_preserved() {
         solid,
         pattern,
         acadrust_area,
+        ..
     } = &by_handle(&d, 0x277).kind
     else {
         panic!("0x277 is not a hatch");
@@ -842,6 +843,9 @@ fn solids_load_as_fills_and_3d_faces_as_outlines() {
             .map(|&(x, y)| (Point::new(x, y), 0.0))
             .collect(),
         closed: true,
+        plinegen: false,
+        constant_width: 0.0,
+        widths: Box::default(),
     };
     assert_eq!(
         d.entities[2].kind,
@@ -946,7 +950,7 @@ fn tilted_normal_projects_circle_to_ellipse_and_flattens_bulge() {
     );
     let circle = numbers(&d.entities[0].kind);
     assert_close(&circle, &[0.0, 0.0, 4.0, 0.0, 0.5, 0.0, TAU], 1e-9);
-    let EntityKind::Polyline { verts, closed } = &d.entities[1].kind else {
+    let EntityKind::Polyline { verts, closed, .. } = &d.entities[1].kind else {
         panic!("not a polyline");
     };
     assert!(*closed && verts.len() == 128);

@@ -1283,7 +1283,7 @@ fn leaf_prims(leaf: &VisitedLeaf<'_>, chord_err: f64, out: &mut Vec<Prim>) {
     let m = leaf.xform;
     match &leaf.entity.kind {
         EntityKind::Line { a, b } => out.push(Prim::Seg(m.apply(*a), m.apply(*b))),
-        EntityKind::Polyline { verts, closed } => {
+        EntityKind::Polyline { verts, closed, .. } => {
             let verts = geom::transform_polyline_segments(verts, *closed, m, chord_err);
             let ends = verts
                 .iter()

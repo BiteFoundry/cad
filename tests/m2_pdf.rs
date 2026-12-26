@@ -134,6 +134,8 @@ fn square_hatch(style: HatchStyle, half_sizes: &[f64]) -> EntityKind {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     }
 }
 
@@ -259,6 +261,9 @@ fn drawing_is_scaled_uniformly_with_y_up() {
             .map(|(x, y)| (Point::new(x, y), 0.0))
             .into(),
         closed: false,
+        plinegen: false,
+        constant_width: 0.0,
+        widths: Box::default(),
     }]);
     let tokens = page_tokens(&export_drawing("orientation", &drawing));
     let pts: Vec<(f64, f64)> = tokens
@@ -381,6 +386,8 @@ fn leaf(kind: EntityKind, linetype: ResolvedLineType) -> DiffLeaf {
             lineweight_mm: 0.25,
             linetype,
             visible: true,
+            linetype_id: None,
+            linetype_scale: 1.0,
         },
         world_bbox,
     }
@@ -393,6 +400,9 @@ fn diff_report() -> DiffReport {
     let arc = EntityKind::Polyline {
         verts: Box::new([(Point::new(20.0, 20.0), 1.0), (Point::new(60.0, 20.0), 1.0)]),
         closed: true,
+        plinegen: false,
+        constant_width: 0.0,
+        widths: Box::default(),
     };
     let items = vec![
         // Listed top to bottom: the exporter must reorder them.

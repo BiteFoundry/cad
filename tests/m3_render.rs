@@ -77,6 +77,8 @@ fn square_hatch(style: HatchStyle, half_sizes: &[f64]) -> EntityKind {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     }
 }
 
@@ -93,6 +95,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
             linetype: ResolvedLineType::Solid,
             on,
             frozen: false,
+            linetype_id: None,
         };
         d.layers.insert(name, def);
     }
@@ -107,6 +110,8 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
                 aci: None,
                 lineweight: LineWeightSpec::Mm(1.0),
                 linetype: LineTypeSpec::Resolved(ResolvedLineType::Solid),
+                linetype_id: None,
+                linetype_scale: 1.0,
             },
             visible: true,
             kind,
@@ -132,6 +137,8 @@ fn diff_leaf(layer: &str, kind: EntityKind) -> DiffLeaf {
             lineweight_mm: 1.0,
             linetype: ResolvedLineType::Solid,
             visible: true,
+            linetype_id: None,
+            linetype_scale: 1.0,
         },
     }
 }
@@ -495,6 +502,8 @@ struct Cadv {
     segs: Vec<([f32; 4], u32)>,
     fills: Vec<(u32, Vec<Vec<[f32; 2]>>)>,
     texts: Vec<Label>,
+    /// The first style of each pass after the first: a drawing under `DRAWORDER` has them.
+    passes: Vec<u32>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -523,7 +532,7 @@ impl Reader<'_> {
     }
 }
 
-/// Read every section and require that the payload ends exactly after the last text.
+/// Read every section and require that the payload ends exactly after the last pass.
 fn parse(payload: &[u8]) -> Cadv {
     let mut r = Reader(payload);
     assert_eq!(&r.take::<4>(), b"CADV");
@@ -532,7 +541,7 @@ fn parse(payload: &[u8]) -> Cadv {
     let origin = (r.f64(), r.f64());
     let [style_cnt, seg_cnt, fill_cnt, text_cnt] = [r.u32(), r.u32(), r.u32(), r.u32()];
     let paper_style_start = r.u32();
-    assert_eq!(r.u32(), 0);
+    let pass_cnt = r.u32();
     assert_eq!(payload.len() - r.0.len(), 48);
 
     let styles: Vec<Style> = (0..style_cnt)
@@ -575,7 +584,9 @@ fn parse(payload: &[u8]) -> Cadv {
             }
         })
         .collect();
+    let passes: Vec<u32> = (0..pass_cnt).map(|_| r.u32()).collect();
     assert!(r.0.is_empty(), "{} trailing bytes", r.0.len());
+    assert!(passes.is_sorted_by(|a, b| a < b) && passes.iter().all(|&p| 0 < p && p < style_cnt));
 
     assert!(segs.is_sorted_by_key(|s| s.1), "segments sorted by style");
     let used = (segs.iter().map(|s| s.1))
@@ -590,6 +601,7 @@ fn parse(payload: &[u8]) -> Cadv {
         segs,
         fills,
         texts,
+        passes,
     }
 }
 
@@ -628,7 +640,18 @@ fn cadv_round_trips_a_real_dwg() {
             .iter()
             .all(|s| s.diff_state == 0 && s.dash_kind <= 5)
     );
-    let distinct = (0..cadv.styles.len()).all(|i| !cadv.styles[..i].contains(&cadv.styles[i]));
+    // The drawing has a `DRAWORDER`: its styles are shared within each pass, not across them.
+    assert!(drawing.has_draworder && !cadv.passes.is_empty());
+    let ends = cadv.passes.iter().map(|&first| first as usize);
+    let bounds: Vec<usize> = [0]
+        .into_iter()
+        .chain(ends)
+        .chain([cadv.styles.len()])
+        .collect();
+    let distinct = bounds.windows(2).all(|pass| {
+        let styles = &cadv.styles[pass[0]..pass[1]];
+        (0..styles.len()).all(|i| !styles[..i].contains(&styles[i]))
+    });
     assert!(distinct, "styles are shared");
 }
 
@@ -912,6 +935,8 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
                 solid: true,
                 pattern: SmolStr::new("SOLID"),
                 acadrust_area: None,
+                pattern_lines: Box::default(),
+                ocs: cad::spatial::Affine2d::IDENTITY,
             },
         },
         CadEntity {
@@ -965,6 +990,8 @@ fn cadv_layout_keeps_paper_entities_drawn_after_model_even_with_matching_style()
                     solid: true,
                     pattern: SmolStr::new("SOLID"),
                     acadrust_area: None,
+                    pattern_lines: Box::default(),
+                    ocs: cad::spatial::Affine2d::IDENTITY,
                 },
             },
             CadEntity {

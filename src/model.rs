@@ -8,6 +8,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
+use crate::hatch_pat::HatchPatternLineDef;
+use crate::linetype::{LinetypeDef, has_polyline_width};
 use crate::spatial::{Aabb, Affine2d, FlatBvh, Point};
 
 /// Linear drawing unit (`$INSUNITS`). Defaults to `Millimeters` when `$INSUNITS == 0`.
@@ -121,6 +123,9 @@ pub enum ResolvedLineType {
     Dot = 5,
 }
 
+/// Index into `Drawing::linetypes` of the dash pattern a linetype has; `None` for one without.
+pub type LinetypeId = Option<u32>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LineTypeSpec {
     #[default]
@@ -138,6 +143,10 @@ pub struct RawStyle {
     pub aci: Option<u8>,
     pub lineweight: LineWeightSpec,
     pub linetype: LineTypeSpec,
+    /// The dash pattern of a `Resolved` linetype.
+    pub linetype_id: LinetypeId,
+    /// `$LTSCALE` times the linetype scale of the entity.
+    pub linetype_scale: f64,
 }
 
 impl Default for RawStyle {
@@ -148,6 +157,8 @@ impl Default for RawStyle {
             aci: None,
             lineweight: LineWeightSpec::ByLayer,
             linetype: LineTypeSpec::ByLayer,
+            linetype_id: None,
+            linetype_scale: 1.0,
         }
     }
 }
@@ -162,6 +173,9 @@ pub struct EffectiveStyle {
     pub aci: Option<u8>,
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
+    /// The dash pattern that is drawn in place of `linetype`, at `linetype_scale`.
+    pub linetype_id: LinetypeId,
+    pub linetype_scale: f64,
     pub visible: bool,
 }
 
@@ -173,6 +187,7 @@ pub struct LayerDef {
     pub aci: Option<u8>,
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
+    pub linetype_id: LinetypeId,
     pub on: bool,
     pub frozen: bool,
 }
@@ -245,6 +260,13 @@ pub enum EntityKind {
     Polyline {
         verts: Box<[(Point, f64)]>,
         closed: bool,
+        /// True when a dash pattern runs on across the vertices instead of restarting at each.
+        plinegen: bool,
+        /// Width of every segment whose own widths are both 0. A polyline with a width is drawn
+        /// as a filled ribbon; its length, area, and Diff stay those of `verts`.
+        constant_width: f64,
+        /// Start and end width of the segment leaving each vertex; empty when none has a width.
+        widths: Box<[(f64, f64)]>,
     },
     Circle {
         center: Point,
@@ -279,6 +301,10 @@ pub enum EntityKind {
         solid: bool,
         pattern: SmolStr,
         acadrust_area: Option<f64>,
+        /// The lines of the pattern, in the coordinates `ocs` maps to those of `loops`. They
+        /// are drawn in place of the tint; a hatch without them keeps it.
+        pattern_lines: Box<[HatchPatternLineDef]>,
+        ocs: Affine2d,
     },
     Text {
         pos: Point,
@@ -324,6 +350,23 @@ pub enum EntityKind {
 }
 
 impl EntityKind {
+    /// A polyline of plain `verts`: no width, and a dash pattern that restarts at each vertex.
+    pub fn polyline(verts: impl Into<Box<[(Point, f64)]>>, closed: bool) -> Self {
+        Self::Polyline {
+            verts: verts.into(),
+            closed,
+            plinegen: false,
+            constant_width: 0.0,
+            widths: Box::default(),
+        }
+    }
+
+    /// True for a polyline with a width, which is drawn as a filled ribbon.
+    pub fn is_wide_polyline(&self) -> bool {
+        matches!(self, Self::Polyline { constant_width, widths, .. }
+            if has_polyline_width(*constant_width, widths))
+    }
+
     pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Line { .. } => "LINE",
@@ -360,6 +403,8 @@ pub struct BlockDef {
     pub entity_bboxes: Vec<Aabb>,
     pub local_bbox: Option<Aabb>,
     pub bvh: FlatBvh,
+    /// True when `entities` are in the order of a `SORTENTSTABLE`, here or in a block it inserts.
+    pub has_draworder: bool,
 }
 
 /// Attribute values of one `INSERT` placed directly in Model Space or a Paper Space layout.
@@ -467,6 +512,8 @@ pub struct LayoutSpace {
     pub bvh: FlatBvh,
     /// The `.ctb` or `.stb` the layout names for plotting.
     pub plot_style_sheet: Option<SmolStr>,
+    /// As [`BlockDef::has_draworder`].
+    pub has_draworder: bool,
 }
 
 impl LayoutSpace {
@@ -502,6 +549,10 @@ pub struct Drawing {
     pub unresolved_xrefs: Vec<UnresolvedXref>,
     /// Paths of the raster images that were not found or are not PNG or JPEG.
     pub unresolved_images: Vec<SmolStr>,
+    /// The dash patterns of the linetypes that have one, of the drawing and of its XREFs.
+    pub linetypes: Vec<LinetypeDef>,
+    /// As [`BlockDef::has_draworder`], for Model Space.
+    pub has_draworder: bool,
 }
 
 impl Drawing {
@@ -529,6 +580,8 @@ impl Drawing {
             images: Vec::new(),
             unresolved_xrefs: Vec::new(),
             unresolved_images: Vec::new(),
+            linetypes: Vec::new(),
+            has_draworder: false,
         }
     }
 

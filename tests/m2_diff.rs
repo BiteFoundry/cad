@@ -36,6 +36,9 @@ fn poly(verts: &[(f64, f64, f64)], closed: bool) -> EntityKind {
     EntityKind::Polyline {
         verts: verts.iter().map(|&(x, y, b)| (pt(x, y), b)).collect(),
         closed,
+        plinegen: false,
+        constant_width: 0.0,
+        widths: Box::default(),
     }
 }
 
@@ -473,6 +476,8 @@ fn hatch_loop_order_is_ignored() {
         solid: true,
         pattern: "SOLID".into(),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let (outer, a, b) = (
         square(0.0, 0.0, 1000.0),

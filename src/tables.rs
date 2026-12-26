@@ -274,7 +274,7 @@ impl<'a> Space<'a, '_> {
                 self.segs
                     .extend(Seg::new(world(a), world(b), from_title_block));
             }
-            EntityKind::Polyline { verts, closed } => {
+            EntityKind::Polyline { verts, closed, .. } => {
                 let ends = verts
                     .iter()
                     .skip(1)

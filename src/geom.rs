@@ -7,6 +7,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use crate::linetype::{WideVertex, effective_segment_widths, ribbon_display_bbox};
 use crate::model::{CadEntity, EntityKind, HatchEdge, HatchLoop, HatchStyle, TextAlign};
 use crate::spatial::{Aabb, Affine2d, FlatBvh, Point};
 
@@ -650,7 +651,9 @@ fn for_each_seg(kind: &EntityKind, xform: Affine2d, visit: &mut impl FnMut(Seg))
     let mut emit = |s: Seg| visit(s.transform(xform));
     match kind {
         EntityKind::Line { a, b } => emit(Seg::Line(*a, *b)),
-        EntityKind::Polyline { verts, closed } => polyline_segs(verts, *closed).for_each(emit),
+        EntityKind::Polyline { verts, closed, .. } => {
+            polyline_segs(verts, *closed).for_each(emit);
+        }
         EntityKind::Circle { center, radius } => {
             emit(Seg::Arc(ArcSeg::circle(*center, *radius, 0.0, TAU)));
         }
@@ -748,6 +751,45 @@ pub fn entity_bbox(kind: &EntityKind, xform: Affine2d) -> Option<Aabb> {
         bbox = Some(bbox.map_or(s.bbox(), |b| b.union(s.bbox())));
     });
     bbox
+}
+
+/// The vertices of a polyline that is drawn as a filled ribbon, each with the widths of the
+/// segment leaving it, and whether it closes. `None` for any other entity.
+pub fn wide_vertices(kind: &EntityKind) -> Option<(Vec<WideVertex>, bool)> {
+    let EntityKind::Polyline {
+        verts,
+        closed,
+        constant_width,
+        widths,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    if !kind.is_wide_polyline() {
+        return None;
+    }
+    let wide = verts.iter().enumerate().map(|(i, &(pos, bulge))| {
+        let (start_width, end_width) =
+            effective_segment_widths(*constant_width, widths.get(i).copied());
+        WideVertex {
+            pos,
+            bulge,
+            start_width,
+            end_width,
+        }
+    });
+    Some((wide.collect(), *closed))
+}
+
+/// Bounds of what a leaf draws: [`entity_bbox`], widened to the ribbon of a wide polyline, which
+/// is seen while its centerline is not. Lengths, areas, takeoff, and Diff stay on [`entity_bbox`].
+pub fn entity_display_bbox(kind: &EntityKind, xform: Affine2d) -> Option<Aabb> {
+    let ribbon =
+        wide_vertices(kind).map(|(verts, closed)| ribbon_display_bbox(&verts, closed, xform));
+    ribbon
+        .filter(|bbox| !bbox.is_empty())
+        .or_else(|| entity_bbox(kind, xform))
 }
 
 /// Exact local bounding box for a non-`Insert` entity (including bulge/arc extrema).

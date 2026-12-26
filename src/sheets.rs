@@ -366,6 +366,7 @@ fn rectangle(kind: &EntityKind) -> Option<Aabb> {
     let EntityKind::Polyline {
         verts,
         closed: true,
+        ..
     } = kind
     else {
         return None;

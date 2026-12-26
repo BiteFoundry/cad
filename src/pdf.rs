@@ -23,11 +23,15 @@ use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
 
 use crate::diff::{DiffCluster, DiffLeaf, DiffReport, DiffStatus};
 use crate::geom;
+use crate::linetype::LinetypeDef;
 use crate::model::{
     Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba, Unit,
 };
 use crate::plot_style::{PlotStyleSpec, apply_plot_style};
-use crate::render::{image_to_world, is_truecolor_solid_hatch, paper_ink, shx_strokes};
+use crate::render::{
+    Detail, flatten_curve, image_to_world, is_linework, is_truecolor_solid_hatch, leaf_detail,
+    paper_ink, shx_strokes,
+};
 use crate::report::ReportLang;
 use crate::sheets::DetectedSheet;
 use crate::spatial::{self, Aabb, Affine2d, Point, VisitedLeaf};
@@ -221,6 +225,7 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
             frame: None,
         }],
         callouts: Vec::new(),
+        ordered: drawing.has_draworder,
     }
 }
 
@@ -261,6 +266,7 @@ pub(crate) fn clipped_model_sheet<'a>(
             frame: None,
         }],
         callouts: Vec::new(),
+        ordered: drawing.has_draworder,
     }
 }
 
@@ -290,11 +296,19 @@ fn leaf_shape<'a>(
         EntityKind::RasterImage { image_id, .. } => drawing.images.get(*image_id as usize),
         _ => None,
     };
-    let pen = if is_truecolor_solid_hatch(kind, &leaf.style) {
+    let mut pen = if is_truecolor_solid_hatch(kind, &leaf.style) {
         Pen::new(&leaf.style, leaf.style.rgba, 1.0)
     } else {
         plot_pen(&leaf.style, plot_style)
     };
+    // The dashes of a custom linetype are strokes of a solid pen. A wipeout frame has none.
+    let (id, scale) = (leaf.style.linetype_id, leaf.style.linetype_scale);
+    let linetype = id
+        .and_then(|id| drawing.linetypes.get(id as usize))
+        .filter(|_| !matches!(kind, EntityKind::Wipeout { .. }));
+    if linetype.is_some() {
+        pen.linetype = ResolvedLineType::Solid;
+    }
     Shape {
         kind,
         xform,
@@ -303,6 +317,7 @@ fn leaf_shape<'a>(
         strokes: shx_strokes(drawing, kind, xform),
         image,
         mask_frame: drawing.wipeout_frame == 1,
+        linetype: linetype.map(|def| (def, scale)),
     }
 }
 
@@ -387,6 +402,7 @@ pub(crate) fn layout_sheet<'a>(
         bbox: layout.bbox.unwrap_or(Aabb::EMPTY),
         passes,
         callouts: Vec::new(),
+        ordered: drawing.has_draworder || layout.has_draworder,
     }
 }
 
@@ -425,6 +441,7 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
                     strokes: None,
                     image: None,
                     mask_frame: false,
+                    linetype: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -505,6 +522,7 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
         bbox,
         passes,
         callouts,
+        ordered: false,
     }
 }
 
@@ -614,6 +632,8 @@ struct Shape<'a> {
     image: Option<&'a EmbeddedImage>,
     /// Whether the boundary of a wipeout is printed.
     mask_frame: bool,
+    /// The dash pattern of its custom linetype and the scale of it, drawn with a solid `pen`.
+    linetype: Option<(&'a LinetypeDef, f64)>,
 }
 
 struct Field {
@@ -657,6 +677,8 @@ pub(crate) struct Sheet<'a> {
     /// Bottom to top.
     passes: Vec<Pass<'a>>,
     callouts: Vec<&'a DiffCluster>,
+    /// Under `DRAWORDER`: shapes are drawn in order, only neighbors of one pen together.
+    ordered: bool,
 }
 
 impl Sheet<'_> {
@@ -712,11 +734,16 @@ impl Sheet<'_> {
                 // Fills, strokes, and text alike stop at the clip rectangle.
                 if !pass.shapes.is_empty() {
                     let on_page = |clip| to_page.apply_aabb(clip).expand(pass.clip_pad_pt);
+                    let view = View {
+                        to_page,
+                        clip: pass.clip,
+                        ordered: self.ordered,
+                    };
                     match pass.clip.map(|clip| rect_path(on_page(clip))) {
-                        None => draw_shapes(&mut surface, text, &pass.shapes, to_page),
+                        None => draw_shapes(&mut surface, text, &pass.shapes, view),
                         Some(Some(clip)) => {
                             surface.push_clip_path(&clip, &FillRule::NonZero);
-                            draw_shapes(&mut surface, text, &pass.shapes, to_page);
+                            draw_shapes(&mut surface, text, &pass.shapes, view);
                             surface.pop();
                         }
                         Some(None) => {}
@@ -890,11 +917,33 @@ fn stroke_rect(s: &mut Surface, r: Aabb, stroke: Stroke) {
     }
 }
 
+/// How one pass is drawn.
+#[derive(Clone, Copy)]
+struct View {
+    to_page: Affine2d,
+    /// The world rectangle the pass is cut at.
+    clip: Option<Aabb>,
+    ordered: bool,
+}
+
+/// True for neighbors that are drawn together under `DRAWORDER`: linework of one pen.
+fn shares_batch(a: &Shape, b: &Shape) -> bool {
+    let is_linework = |shape: &Shape| is_linework(shape.kind, shape.strokes.is_some());
+    is_linework(a) && is_linework(b) && a.pen.batch_key() == b.pen.batch_key()
+}
+
 /// Draw one pass in drawing order, as runs that each end with a wipeout: the run is drawn, then
 /// the wipeout masks it in the white of the paper.
-fn draw_shapes(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: Affine2d) {
+fn draw_shapes(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], view: View) {
+    let to_page = view.to_page;
     for run in shapes.split_inclusive(|shape| matches!(shape.kind, EntityKind::Wipeout { .. })) {
-        draw_run(s, text, run, to_page);
+        if view.ordered {
+            for group in run.chunk_by(shares_batch) {
+                draw_run(s, text, group, view);
+            }
+        } else {
+            draw_run(s, text, run, view);
+        }
         let Some(mask) = run.last() else { continue };
         let EntityKind::Wipeout { boundary } = mask.kind else {
             continue;
@@ -957,9 +1006,10 @@ fn draw_image(s: &mut Surface, shape: &Shape, to_page: Affine2d) {
     }
 }
 
-/// Draw one run: images, then hatch fills in drawing order, then batched linework, then text on
-/// top.
-fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: Affine2d) {
+/// Draw one run: images, then hatch and ribbon fills in drawing order, then batched linework,
+/// then text on top.
+fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], view: View) {
+    let to_page = view.to_page;
     for shape in shapes {
         draw_image(s, shape, to_page);
     }
@@ -982,15 +1032,47 @@ fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: A
             continue;
         }
         let xform = shape.xform.then(to_page);
-        let EntityKind::Hatch { style, loops, .. } = shape.kind else {
-            if let Some((pts, closed)) = flatten_curve(shape.kind, xform) {
-                batch(shape.pen, &pts, closed);
-            }
-            continue;
-        };
+        let (kind, linetype) = (shape.kind, shape.linetype);
+        let detail = leaf_detail(
+            kind,
+            shape.xform,
+            linetype,
+            to_page,
+            view.clip,
+            FLATNESS_PT,
+            MIN_STROKE_PT,
+        );
         let boundary_pen = Pen {
             linetype: ResolvedLineType::Solid,
             ..shape.pen
+        };
+        let lines = match detail {
+            Some(Detail::Ribbon(outlines)) => {
+                let mut ribbon = PathBuilder::new();
+                for pts in &outlines {
+                    add_contour(&mut ribbon, pts, true);
+                }
+                if let Some(ribbon) = ribbon.finish() {
+                    s.set_stroke(None);
+                    s.set_fill(Some(fill(shape.pen.rgba, 1.0, FillRule::NonZero)));
+                    s.draw_path(&ribbon);
+                }
+                continue;
+            }
+            Some(Detail::Strokes(lines)) => Some(lines),
+            None => None,
+        };
+        for &(a, b) in lines.iter().flatten() {
+            batch(boundary_pen, &[a, b], false);
+        }
+        let EntityKind::Hatch { style, loops, .. } = shape.kind else {
+            if lines.is_none()
+                && let Some((pts, closed)) =
+                    flatten_curve(kind, xform, FLATNESS_PT, &mut Vec::new())
+            {
+                batch(shape.pen, &pts, closed);
+            }
+            continue;
         };
         let mut area = PathBuilder::new();
         for i in geom::select_hatch_loops(*style, loops) {
@@ -998,7 +1080,8 @@ fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: A
             add_contour(&mut area, &pts, true);
             batch(boundary_pen, &pts, true);
         }
-        if let Some(area) = area.finish() {
+        // Pattern lines are printed in place of the tint.
+        if let Some(area) = area.finish().filter(|_| lines.is_none()) {
             s.set_stroke(None);
             s.set_fill(Some(fill(
                 shape.pen.rgba,
@@ -1016,66 +1099,6 @@ fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], to_page: A
     for shape in shapes.iter().filter(|shape| shape.strokes.is_none()) {
         text.draw_entity(s, shape, to_page);
     }
-}
-
-/// Page-space points of a curve entity and whether they close; `None` for other kinds.
-fn flatten_curve(kind: &EntityKind, xform: Affine2d) -> Option<(Vec<Point>, bool)> {
-    Some(match kind {
-        EntityKind::Line { a, b } => (vec![xform.apply(*a), xform.apply(*b)], false),
-        EntityKind::Polyline { verts, closed } => {
-            let mut pts: Vec<Point> = Vec::with_capacity(verts.len() + 1);
-            pts.extend(verts.first().map(|v| xform.apply(v.0)));
-            let next = verts
-                .iter()
-                .skip(1)
-                .chain(verts.first().filter(|_| *closed));
-            for (&(a, bulge), &(b, _)) in verts.iter().zip(next) {
-                if bulge == 0.0 {
-                    pts.push(xform.apply(b));
-                } else {
-                    let arc = geom::flatten_bulge_arc(a, b, bulge, xform, FLATNESS_PT);
-                    pts.extend_from_slice(&arc[1..]);
-                }
-            }
-            (pts, *closed)
-        }
-        EntityKind::Circle { center, radius } => {
-            let full = std::f64::consts::TAU;
-            let pts = geom::flatten_arc(*center, *radius, 0.0, full, xform, FLATNESS_PT);
-            (pts, true)
-        }
-        EntityKind::Arc {
-            center,
-            radius,
-            start_rad,
-            end_rad,
-        } => (
-            geom::flatten_arc(*center, *radius, *start_rad, *end_rad, xform, FLATNESS_PT),
-            false,
-        ),
-        EntityKind::Ellipse {
-            center,
-            major_axis,
-            ratio,
-            start_param,
-            end_param,
-        } => {
-            let range = (*start_param, *end_param);
-            let pts =
-                geom::flatten_ellipse(*center, *major_axis, *ratio, range, xform, FLATNESS_PT);
-            (pts, false)
-        }
-        EntityKind::Spline {
-            sampled, closed, ..
-        } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
-        EntityKind::Hatch { .. }
-        | EntityKind::Text { .. }
-        | EntityKind::Wipeout { .. }
-        | EntityKind::RasterImage { .. }
-        | EntityKind::Insert { .. } => {
-            return None;
-        }
-    })
 }
 
 /// CAD revision cloud with a small tag around one change cluster. The scallops bulge outward

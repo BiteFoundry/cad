@@ -22,6 +22,10 @@ use tiny_skia::{
 use crate::diff::{DiffLeaf, DiffReport, DiffStatus};
 use crate::fonts;
 use crate::geom;
+use crate::hatch_pat::clip_hatch_pattern;
+use crate::linetype::{
+    LinetypeDef, polyline_ribbon_polygons, stroke_dashed_polyline, transform_ribbon_polygons,
+};
 use crate::model::{
     Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba,
 };
@@ -173,7 +177,7 @@ pub fn render_drawing_png(drawing: &Drawing, opts: &PngOptions) -> Result<Vec<u8
             } else {
                 Shape::themed(kind, xform, &style, opts.theme)
             };
-            shapes.push(shape.with_shx(drawing));
+            shapes.push(shape.with_shx(drawing).with_linetype(drawing, &style));
         }
     });
     canvas.draw_shapes(&shapes, Some(drawing));
@@ -205,7 +209,7 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
         if leaf.style.visible {
             bbox = bbox.union(leaf.world_bbox);
             let shape = Shape::themed(&leaf.entity.kind, leaf.xform, &leaf.style, theme);
-            let shape = shape.with_shx(drawing);
+            let shape = shape.with_shx(drawing).with_linetype(drawing, &leaf.style);
             layers.entry(shape.layer.clone()).or_default().push(shape);
         }
     });
@@ -244,7 +248,7 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
         write!(w, r#"<g id="layer-"#)?;
         write_escaped(&mut w, layer)?;
         writeln!(w, r#"" fill="none" stroke-linejoin="round">"#)?;
-        for shape in shapes.iter().filter(|s| s.is_hatch()) {
+        for shape in shapes.iter().filter(|s| s.is_hatch() && !s.has_pattern()) {
             write!(
                 w,
                 r#"<path fill="{}"{} fill-rule="evenodd" d=""#,
@@ -252,6 +256,20 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
                 opacity_attr("fill-opacity", shape.fill)
             )?;
             write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+            writeln!(w, r#""/>"#)?;
+        }
+        for shape in shapes.iter().filter(|s| s.kind.is_wide_polyline()) {
+            let Some(Detail::Ribbon(outlines)) = shape.detail(to_svg, None, FLATNESS, 1.0) else {
+                continue;
+            };
+            write!(
+                w,
+                r#"<path fill="{}"{} fill-rule="nonzero" d=""#,
+                hex(shape.pen.rgba),
+                opacity_attr("fill-opacity", shape.pen.rgba)
+            )?;
+            let outlines: Vec<_> = outlines.into_iter().map(|pts| (pts, true)).collect();
+            write_path_data(&mut w, &outlines)?;
             writeln!(w, r#""/>"#)?;
         }
         shapes.sort_by_key(|s| s.pen.batch_key());
@@ -275,8 +293,18 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
                 write!(w, r#" stroke-dasharray="{}""#, dash.join(" "))?;
             }
             write!(w, r#" d=""#)?;
-            for shape in batch {
-                write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+            for shape in batch.iter().filter(|s| !s.kind.is_wide_polyline()) {
+                let lines = match shape.detail(to_svg, None, FLATNESS, 1.0) {
+                    Some(Detail::Strokes(lines)) => Some(lines),
+                    _ => None,
+                };
+                if shape.is_hatch() || lines.is_none() {
+                    write_path_data(&mut w, &shape.contours(to_svg, FLATNESS))?;
+                }
+                for (a, b) in lines.into_iter().flatten() {
+                    let (x0, y0, x1, y1) = (milli(a.x), milli(a.y), milli(b.x), milli(b.y));
+                    write!(w, "M{x0} {y0}L{x1} {y1}")?;
+                }
             }
             writeln!(w, r#""/>"#)?;
         }
@@ -324,6 +352,7 @@ pub(crate) const fn is_truecolor_solid_hatch(kind: &EntityKind, style: &Effectiv
 pub fn pack_drawing_viewport_cadv(drawing: &Drawing, query: &ViewportQuery) -> Vec<u8> {
     let mut packer = CadvPacker::new(query, drawing.layers.keys());
     packer.wipeout_frame = drawing.wipeout_frame != 0;
+    packer.ordered = drawing.has_draworder;
     let (view, min_extent) = (packer.view, packer.min_extent());
     spatial::walk_viewport(drawing, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
@@ -349,6 +378,7 @@ pub fn pack_layout_viewport_cadv(
 ) -> Vec<u8> {
     let mut packer = CadvPacker::new(query, drawing.layers.keys());
     packer.wipeout_frame = drawing.wipeout_frame != 0;
+    packer.ordered = drawing.has_draworder || layout.has_draworder;
     let (view, min_extent) = (packer.view, packer.min_extent());
     for vp in &layout.viewports {
         let to_paper = vp.model_to_paper;
@@ -379,10 +409,7 @@ pub fn pack_layout_viewport_cadv(
                 (r.max_x, r.max_y),
                 (r.min_x, r.max_y),
             ];
-            let frame = EntityKind::Polyline {
-                verts: corners.map(|(x, y)| (Point::new(x, y), 0.0)).into(),
-                closed: true,
-            };
+            let frame = EntityKind::polyline(corners.map(|(x, y)| (Point::new(x, y), 0.0)), true);
             let frame = query.plotted(drawing, &frame, Affine2d::IDENTITY, &style);
             packer.add(&frame, 0);
             packer.next_layer();
@@ -439,13 +466,14 @@ impl ViewportQuery {
     /// A leaf of `drawing` as its `CADV` sends it: in the color it is plotted with.
     fn plotted<'a>(
         &self,
-        drawing: &Drawing,
+        drawing: &'a Drawing,
         kind: &'a EntityKind,
         xform: Affine2d,
         style: &EffectiveStyle,
     ) -> Shape<'a> {
         let (style, _) = apply_plot_style(style, &self.plot_style, Rgba::WHITE);
-        Shape::plain(kind, xform, &style).with_shx(drawing)
+        let shape = Shape::plain(kind, xform, &style).with_shx(drawing);
+        shape.with_linetype(drawing, &style)
     }
 
     fn plot_flag(&self) -> u16 {
@@ -503,6 +531,9 @@ struct Shape<'a> {
     /// The strokes of a text whose SHX fonts are registered, in world coordinates. Such a text
     /// is linework: no output draws it with a TrueType font.
     strokes: Option<Vec<(Point, Point)>>,
+    /// The dash pattern of its custom linetype and the scale of it. They are drawn as strokes of
+    /// a solid pen.
+    linetype: Option<(&'a LinetypeDef, f64)>,
 }
 
 impl<'a> Shape<'a> {
@@ -532,7 +563,49 @@ impl<'a> Shape<'a> {
             },
             fill: with_alpha(fill, (f32::from(fill.a) * opacity).round() as u8),
             strokes: None,
+            linetype: None,
         }
+    }
+
+    /// In the dash pattern `style` has in `drawing`, which replaces the built-in dashes. The
+    /// outline of a hatch and the frame of a wipeout stay as they are.
+    fn with_linetype(mut self, drawing: &'a Drawing, style: &EffectiveStyle) -> Self {
+        let def = style
+            .linetype_id
+            .and_then(|id| drawing.linetypes.get(id as usize));
+        let is_outline = matches!(
+            self.kind,
+            EntityKind::Hatch { .. } | EntityKind::Wipeout { .. }
+        );
+        if let Some(def) = def.filter(|_| !is_outline && self.strokes.is_none()) {
+            self.linetype = Some((def, style.linetype_scale));
+            self.pen.linetype = ResolvedLineType::Solid;
+        }
+        self
+    }
+
+    fn detail(
+        &self,
+        to_out: Affine2d,
+        clip_world: Option<Aabb>,
+        flatness: f64,
+        px: f64,
+    ) -> Option<Detail> {
+        let (kind, linetype) = (self.kind, self.linetype);
+        leaf_detail(kind, self.xform, linetype, to_out, clip_world, flatness, px)
+    }
+
+    /// A hatch whose pattern lines are drawn in place of its tint.
+    fn has_pattern(&self) -> bool {
+        matches!(self.kind, EntityKind::Hatch { pattern_lines, .. } if !pattern_lines.is_empty())
+    }
+
+    fn is_linework(&self) -> bool {
+        is_linework(self.kind, self.strokes.is_some())
+    }
+
+    fn shares_batch(&self, next: &Self) -> bool {
+        self.is_linework() && next.is_linework() && self.pen.batch_key() == next.pen.batch_key()
     }
 
     /// With the text of `drawing` in the SHX fonts of its style, when they are registered.
@@ -602,65 +675,16 @@ impl<'a> Shape<'a> {
             return lines;
         }
         let xform = self.xform.then(to_out);
-        let (mut pts, closed) = match self.kind {
-            EntityKind::Line { a, b } => (vec![xform.apply(*a), xform.apply(*b)], false),
-            EntityKind::Polyline { verts, closed } => {
-                let mut pts: Vec<Point> = Vec::with_capacity(verts.len() + 1);
-                pts.extend(verts.first().map(|v| xform.apply(v.0)));
-                let next = verts
-                    .iter()
-                    .skip(1)
-                    .chain(verts.first().filter(|_| *closed));
-                for (&(a, bulge), &(b, _)) in verts.iter().zip(next) {
-                    if bulge == 0.0 {
-                        pts.push(xform.apply(b));
-                    } else {
-                        let arc = geom::flatten_bulge_arc(a, b, bulge, xform, flatness);
-                        pts.extend_from_slice(&arc[1..]);
-                    }
-                }
-                (pts, *closed)
-            }
-            EntityKind::Circle { center, radius } => {
-                let full = std::f64::consts::TAU;
-                let pts = geom::flatten_arc(*center, *radius, 0.0, full, xform, flatness);
-                (pts, true)
-            }
-            EntityKind::Arc {
-                center,
-                radius,
-                start_rad,
-                end_rad,
-            } => (
-                geom::flatten_arc(*center, *radius, *start_rad, *end_rad, xform, flatness),
-                false,
-            ),
-            EntityKind::Ellipse {
-                center,
-                major_axis,
-                ratio,
-                start_param,
-                end_param,
-            } => {
-                let range = (*start_param, *end_param);
-                let pts =
-                    geom::flatten_ellipse(*center, *major_axis, *ratio, range, xform, flatness);
-                (pts, false)
-            }
-            EntityKind::Spline {
-                sampled, closed, ..
-            } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
-            EntityKind::Hatch { style, loops, .. } => {
-                return geom::select_hatch_loops(*style, loops)
-                    .into_iter()
-                    .map(|i| (geom::flatten_hatch_loop(&loops[i], xform, flatness), true))
-                    .filter(|(pts, _)| pts.len() > 1)
-                    .collect();
-            }
-            EntityKind::Text { .. }
-            | EntityKind::Wipeout { .. }
-            | EntityKind::RasterImage { .. }
-            | EntityKind::Insert { .. } => return Vec::new(),
+        if let EntityKind::Hatch { style, loops, .. } = self.kind {
+            return geom::select_hatch_loops(*style, loops)
+                .into_iter()
+                .map(|i| (geom::flatten_hatch_loop(&loops[i], xform, flatness), true))
+                .filter(|(pts, _)| pts.len() > 1)
+                .collect();
+        }
+        let curve = flatten_curve(self.kind, xform, flatness, &mut Vec::new());
+        let Some((mut pts, closed)) = curve else {
+            return Vec::new();
         };
         if closed && pts.len() > 2 && pts[0].dist(pts[pts.len() - 1]) <= flatness * 1e-3 {
             pts.pop();
@@ -758,6 +782,189 @@ pub(crate) fn shx_strokes(
         strokes.extend(shaped.segments.iter().map(|&(a, b)| (at(a), at(b))));
     }
     Some(strokes)
+}
+
+/// True for a leaf that is strokes alone, `is_shx_text` or a curve without a width: no fill,
+/// mask, image, or TrueType text. Under `DRAWORDER`, neighbors of one pen are drawn together
+/// only when both are.
+pub(crate) fn is_linework(kind: &EntityKind, is_shx_text: bool) -> bool {
+    let is_curve = matches!(
+        kind,
+        EntityKind::Line { .. }
+            | EntityKind::Polyline { .. }
+            | EntityKind::Circle { .. }
+            | EntityKind::Arc { .. }
+            | EntityKind::Ellipse { .. }
+            | EntityKind::Spline { .. }
+    );
+    is_shx_text || (is_curve && !kind.is_wide_polyline())
+}
+
+/// Points of a curve entity mapped by `xform`, within `flatness` of it, and whether they close:
+/// a closed polyline and a circle end on their first point again. `None` for any other entity.
+/// `breaks` takes the index of the point each polyline segment starts at.
+pub(crate) fn flatten_curve(
+    kind: &EntityKind,
+    xform: Affine2d,
+    flatness: f64,
+    breaks: &mut Vec<usize>,
+) -> Option<(Vec<Point>, bool)> {
+    Some(match kind {
+        EntityKind::Line { a, b } => (vec![xform.apply(*a), xform.apply(*b)], false),
+        EntityKind::Polyline { verts, closed, .. } => {
+            let mut pts: Vec<Point> = Vec::with_capacity(verts.len() + 1);
+            pts.extend(verts.first().map(|v| xform.apply(v.0)));
+            let next = verts
+                .iter()
+                .skip(1)
+                .chain(verts.first().filter(|_| *closed));
+            for (&(a, bulge), &(b, _)) in verts.iter().zip(next) {
+                breaks.push(pts.len() - 1);
+                if bulge == 0.0 {
+                    pts.push(xform.apply(b));
+                } else {
+                    let arc = geom::flatten_bulge_arc(a, b, bulge, xform, flatness);
+                    pts.extend_from_slice(&arc[1..]);
+                }
+            }
+            (pts, *closed)
+        }
+        EntityKind::Circle { center, radius } => {
+            let full = std::f64::consts::TAU;
+            let pts = geom::flatten_arc(*center, *radius, 0.0, full, xform, flatness);
+            (pts, true)
+        }
+        EntityKind::Arc {
+            center,
+            radius,
+            start_rad,
+            end_rad,
+        } => (
+            geom::flatten_arc(*center, *radius, *start_rad, *end_rad, xform, flatness),
+            false,
+        ),
+        EntityKind::Ellipse {
+            center,
+            major_axis,
+            ratio,
+            start_param,
+            end_param,
+        } => {
+            let range = (*start_param, *end_param);
+            let pts = geom::flatten_ellipse(*center, *major_axis, *ratio, range, xform, flatness);
+            (pts, false)
+        }
+        EntityKind::Spline {
+            sampled, closed, ..
+        } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
+        EntityKind::Hatch { .. }
+        | EntityKind::Text { .. }
+        | EntityKind::Wipeout { .. }
+        | EntityKind::RasterImage { .. }
+        | EntityKind::Insert { .. } => return None,
+    })
+}
+
+/// What a leaf draws in place of its outline or its tint, in output coordinates.
+pub(crate) enum Detail {
+    /// The outline of a wide polyline, to fill by the nonzero rule. Its centerline is not drawn.
+    Ribbon(Vec<Vec<Point>>),
+    /// Strokes of a solid pen: the lines of a hatch pattern, drawn in place of its tint, or the
+    /// dashes of a custom linetype, drawn in place of the outline. A dot is one pixel long.
+    Strokes(Vec<(Point, Point)>),
+}
+
+/// The [`Detail`] of the leaf `kind` placed by `xform` and drawn in the dash pattern and scale
+/// `linetype`, in the space `to_out` maps world points to. `None` for a leaf that is drawn as
+/// its plain outline: any without a width, a pattern, or a dash pattern, and one whose dash
+/// pattern repeats within a pixel, which shows as a continuous line.
+///
+/// Pattern lines and dashes are generated inside `clip_world` only, where there is one, at the
+/// phase they have in the whole. `flatness` and `px`, the size of a pixel, are in output units.
+pub(crate) fn leaf_detail(
+    kind: &EntityKind,
+    xform: Affine2d,
+    linetype: Option<(&LinetypeDef, f64)>,
+    to_out: Affine2d,
+    clip_world: Option<Aabb>,
+    flatness: f64,
+    px: f64,
+) -> Option<Detail> {
+    let place = xform.then(to_out);
+    if let Some((verts, closed)) = geom::wide_vertices(kind) {
+        let mut outlines = Vec::new();
+        let chord_err = flatness / place.max_abs_row_sum();
+        polyline_ribbon_polygons(&verts, closed, chord_err, &mut outlines);
+        return Some(Detail::Ribbon(transform_ribbon_polygons(&outlines, place)));
+    }
+    if let EntityKind::Hatch {
+        style,
+        loops,
+        pattern_lines,
+        ocs,
+        ..
+    } = kind
+    {
+        if pattern_lines.is_empty() {
+            return None;
+        }
+        // The pattern is cut where its lines are defined: in the coordinates of the hatch.
+        let place = ocs.then(place);
+        let everywhere = Aabb::new(-f64::INFINITY, -f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let clip = clip_world.map_or(Some(everywhere), |world| {
+            spatial::view_in(ocs.then(xform), world)
+        });
+        let mut lines = Vec::new();
+        if let (Some(to_ocs), Some(clip)) = (ocs.inverse(), clip) {
+            let tol = flatness / place.max_abs_row_sum();
+            let outlines: Vec<Vec<Point>> = geom::select_hatch_loops(*style, loops)
+                .into_iter()
+                .map(|i| geom::flatten_hatch_loop(&loops[i], to_ocs, tol))
+                .collect();
+            clip_hatch_pattern(&outlines, pattern_lines, clip, &mut lines);
+        }
+        let strokes = lines.into_iter().map(|(a, b)| {
+            let (a, b) = (place.apply(a), place.apply(b));
+            if a == b {
+                (
+                    Point::new(a.x - px / 2.0, a.y),
+                    Point::new(a.x + px / 2.0, a.y),
+                )
+            } else {
+                (a, b)
+            }
+        });
+        return Some(Detail::Strokes(strokes.collect()));
+    }
+    let (def, scale) = linetype?;
+    let mut breaks = Vec::new();
+    let (pts, closed) = flatten_curve(kind, place, flatness, &mut breaks)?;
+    let scale = scale * place.det().abs().sqrt();
+    if def.dashes.iter().map(|d| d.abs()).sum::<f64>() * scale < px {
+        return None;
+    }
+    // Only a polyline can have its pattern restart at its vertices.
+    let plinegen = !matches!(
+        kind,
+        EntityKind::Polyline {
+            plinegen: false,
+            ..
+        }
+    );
+    let clip = clip_world.map(|world| to_out.apply_aabb(world));
+    let mut strokes = Vec::new();
+    stroke_dashed_polyline(
+        &pts,
+        &breaks,
+        closed,
+        plinegen,
+        def,
+        scale,
+        px,
+        clip,
+        &mut strokes,
+    );
+    Some(Detail::Strokes(strokes))
 }
 
 /// Maps the pixels of an image, counted from its top-left corner with rows running down, to where
@@ -908,10 +1115,20 @@ impl Canvas {
 
     /// The shapes in drawing order, as runs that each end with a wipeout: the run is drawn, then
     /// the wipeout masks it, with its frame when `drawing` plots wipeout frames.
+    ///
+    /// A drawing under `DRAWORDER` keeps the order of its entities within a run too: only
+    /// neighbors that are linework of one pen are drawn together.
     fn draw_shapes(&mut self, shapes: &[Shape], drawing: Option<&Drawing>) {
+        let ordered = drawing.is_some_and(|drawing| drawing.has_draworder);
         for run in shapes.split_inclusive(|shape| matches!(shape.kind, EntityKind::Wipeout { .. }))
         {
-            self.draw_run(run, drawing);
+            if ordered {
+                for group in run.chunk_by(Shape::shares_batch) {
+                    self.draw_run(group, drawing);
+                }
+            } else {
+                self.draw_run(run, drawing);
+            }
             let Some((mask, pts)) = run.last().and_then(|s| Some((s, s.mask(self.to_px)?))) else {
                 continue;
             };
@@ -925,22 +1142,47 @@ impl Canvas {
         }
     }
 
-    /// Images, then hatch fills in drawing order, then batched linework, then text on top.
+    /// Images, then hatch and ribbon fills in drawing order, then batched linework, then text on
+    /// top.
     fn draw_run(&mut self, shapes: &[Shape], drawing: Option<&Drawing>) {
         const FLATNESS_PX: f64 = 0.1;
         for shape in shapes {
             self.draw_image(shape, drawing.map_or(&[], |drawing| &drawing.images));
         }
+        let view = self.world_view();
         let mut strokes: BTreeMap<(u32, u32, u8), (Pen, PathBuilder)> = BTreeMap::new();
         for shape in shapes {
-            let contours = shape.contours(self.to_px, FLATNESS_PX);
-            if shape.is_hatch() {
+            let lines = match shape.detail(self.to_px, Some(view), FLATNESS_PX, 1.0) {
+                Some(Detail::Ribbon(outlines)) => {
+                    let mut path = PathBuilder::new();
+                    for pts in &outlines {
+                        add_contour(&mut path, pts, true);
+                    }
+                    if let Some(path) = path.finish() {
+                        self.fill(&path, shape.pen.rgba, FillRule::Winding);
+                    }
+                    continue;
+                }
+                Some(Detail::Strokes(lines)) => Some(lines),
+                None => None,
+            };
+            // A hatch keeps its outline; pattern lines are drawn in place of its fill.
+            let contours = if shape.is_hatch() || lines.is_none() {
+                shape.contours(self.to_px, FLATNESS_PX)
+            } else {
+                Vec::new()
+            };
+            if shape.is_hatch() && lines.is_none() {
                 self.fill_contours(&contours, shape.fill);
             }
             let (_, path) = strokes
                 .entry(shape.pen.batch_key())
                 .or_insert_with(|| (shape.pen, PathBuilder::new()));
             self.add_visible(path, &contours);
+            for (a, b) in lines.into_iter().flatten() {
+                path.move_to(a.x as f32, a.y as f32);
+                path.line_to(b.x as f32, b.y as f32);
+            }
         }
         for (pen, path) in strokes.into_values() {
             self.stroke(path, pen);
@@ -1448,6 +1690,10 @@ struct CadvPacker<'a> {
     passes: Vec<u32>,
     /// Whether the boundary of a wipeout is drawn.
     wipeout_frame: bool,
+    /// Under `DRAWORDER`: every shape starts a pass, except linework in the style of the shape
+    /// before it, `last_stroke`. The viewer draws pass after pass, so the order is kept.
+    ordered: bool,
+    last_stroke: Option<[u8; 12]>,
 }
 
 /// Text lower than this on screen is not sent.
@@ -1485,6 +1731,8 @@ impl<'a> CadvPacker<'a> {
             paper_style_start: 0,
             passes: Vec::new(),
             wipeout_frame: false,
+            ordered: false,
+            last_stroke: None,
         }
     }
 
@@ -1493,7 +1741,7 @@ impl<'a> CadvPacker<'a> {
         self.world_per_px * 0.75
     }
 
-    fn style_id(&mut self, shape: &Shape, rgba: Rgba, diff_state: u8) -> u32 {
+    fn style_record(&self, shape: &Shape, rgba: Rgba, diff_state: u8) -> [u8; 12] {
         let layer_id = self.layer_ids.get(shape.layer.as_str());
         let mut record = [0; 12];
         record[..4].copy_from_slice(&rgba.to_u32().to_le_bytes());
@@ -1501,6 +1749,11 @@ impl<'a> CadvPacker<'a> {
         record[8] = shape.pen.linetype as u8;
         record[9] = diff_state;
         record[10..].copy_from_slice(&layer_id.unwrap_or(&u16::MAX).to_le_bytes());
+        record
+    }
+
+    fn style_id(&mut self, shape: &Shape, rgba: Rgba, diff_state: u8) -> u32 {
+        let record = self.style_record(shape, rgba, diff_state);
         *self.style_ids.entry(record).or_insert_with(|| {
             self.styles.extend(record);
             self.segs.push(Vec::new());
@@ -1533,6 +1786,16 @@ impl<'a> CadvPacker<'a> {
             ty: -self.origin.y,
             ..Affine2d::IDENTITY
         };
+        if self.ordered {
+            // A fill, a text, a mask, and a change of pen each start a pass.
+            let pen = shape.pen.rgba;
+            let stroke = (shape.is_linework()).then(|| self.style_record(shape, pen, diff_state));
+            if stroke.is_none() || stroke != self.last_stroke {
+                self.next_layer();
+                self.passes.push(self.segs.len() as u32);
+            }
+            self.last_stroke = stroke;
+        }
         if shape.is_text() {
             let is_inside = clip.is_none_or(|clip| {
                 geom::entity_bbox(shape.kind, shape.xform)
@@ -1556,33 +1819,54 @@ impl<'a> CadvPacker<'a> {
             self.next_layer();
             self.passes.push(self.segs.len() as u32);
         }
+        let flatness = (self.world_per_px * 0.5).max(1e-6);
+        let local_clip = clip.map(|clip| to_local.apply_aabb(clip));
+        let seen = clip.map_or(Some(self.view), |clip| {
+            spatial::intersect_aabb(clip, self.view)
+        });
+        let detail = match (seen, is_mask) {
+            (Some(_), false) => shape.detail(to_local, seen, flatness, self.world_per_px),
+            _ => None,
+        };
+        let lines = match detail {
+            Some(Detail::Ribbon(mut outlines)) => {
+                // The viewer fills by the even-odd rule, which leaves a hole where an outline
+                // overlaps itself: each segment is sent once more alone, and the fills add up.
+                // Not in a translucent color, which would show where they add up.
+                let is_opaque = shape.pen.rgba.a == 255;
+                let wide = geom::wide_vertices(shape.kind)
+                    .filter(|(verts, _)| verts.len() > 2 && is_opaque);
+                if let Some((verts, closed)) = wide {
+                    let place = shape.xform.then(to_local);
+                    let chord_err = flatness / place.max_abs_row_sum();
+                    let ends = verts.iter().skip(1).chain(verts.first().filter(|_| closed));
+                    let mut pieces = Vec::new();
+                    for (&a, &b) in verts.iter().zip(ends) {
+                        polyline_ribbon_polygons(&[a, b], false, chord_err, &mut pieces);
+                    }
+                    outlines.extend(transform_ribbon_polygons(&pieces, place));
+                }
+                for pts in &outlines {
+                    self.add_fill(shape, shape.pen.rgba, diff_state, [&pts[..]], local_clip);
+                }
+                return;
+            }
+            Some(Detail::Strokes(lines)) => Some(lines),
+            None => None,
+        };
+        // A hatch keeps its outline; pattern lines are sent in place of its fill.
         let contours = match mask {
             Some(pts) => vec![(pts, true)],
-            None => shape.contours(to_local, (self.world_per_px * 0.5).max(1e-6)),
+            None if shape.is_hatch() || lines.is_none() => shape.contours(to_local, flatness),
+            None => Vec::new(),
         };
-        if contours.is_empty() {
+        if contours.is_empty() && lines.is_none() {
             return;
         }
-        let local_clip = clip.map(|clip| to_local.apply_aabb(clip));
-        if shape.is_hatch() || is_mask {
-            let loops = contours.iter().map(|(pts, _)| match local_clip {
-                Some(r) => Cow::Owned(clip_polygon(pts, r)),
-                None => Cow::Borrowed(&pts[..]),
-            });
-            let loops: Vec<Cow<[Point]>> = loops
-                .filter(|pts| local_clip.is_none() || pts.len() >= 3)
-                .collect();
-            if !loops.is_empty() {
-                let state = diff_state | if is_mask { STYLE_MASK } else { 0 };
-                let style_id = self.style_id(shape, shape.fill, state);
-                put_u32(&mut self.fills, style_id);
-                put_u32(&mut self.fills, loops.len() as u32);
-                for pts in &loops {
-                    put_u32(&mut self.fills, pts.len() as u32);
-                    pts.iter().for_each(|&p| put_point(&mut self.fills, p));
-                }
-                self.fill_cnt += 1;
-            }
+        if (shape.is_hatch() && lines.is_none()) || is_mask {
+            let state = diff_state | if is_mask { STYLE_MASK } else { 0 };
+            let loops = contours.iter().map(|(pts, _)| &pts[..]);
+            self.add_fill(shape, shape.fill, state, loops, local_clip);
         }
         if is_mask && !self.wipeout_frame {
             return;
@@ -1599,6 +1883,40 @@ impl<'a> CadvPacker<'a> {
                 put_u32(segs, style_id);
             }
         }
+        for (a, b) in lines.into_iter().flatten() {
+            put_point(segs, a);
+            put_point(segs, b);
+            put_u32(segs, style_id);
+        }
+    }
+
+    /// One fill of `loops` in the color `rgba`, each cut at `clip` when there is one.
+    fn add_fill<'p>(
+        &mut self,
+        shape: &Shape,
+        rgba: Rgba,
+        state: u8,
+        loops: impl IntoIterator<Item = &'p [Point]>,
+        clip: Option<Aabb>,
+    ) {
+        let loops = loops.into_iter().map(|pts| match clip {
+            Some(r) => Cow::Owned(clip_polygon(pts, r)),
+            None => Cow::Borrowed(pts),
+        });
+        let loops: Vec<Cow<[Point]>> = loops
+            .filter(|pts| clip.is_none() || pts.len() >= 3)
+            .collect();
+        if loops.is_empty() {
+            return;
+        }
+        let style_id = self.style_id(shape, rgba, state);
+        put_u32(&mut self.fills, style_id);
+        put_u32(&mut self.fills, loops.len() as u32);
+        for pts in &loops {
+            put_u32(&mut self.fills, pts.len() as u32);
+            pts.iter().for_each(|&p| put_point(&mut self.fills, p));
+        }
+        self.fill_cnt += 1;
     }
 
     /// Text is sent as position, height, and rotation, so mirrored text is turned readable within

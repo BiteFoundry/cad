@@ -245,6 +245,12 @@ fn collect_leaves(
             return;
         }
         let xform = v.xform.then(to_unit);
+        // A wide polyline is compared by its centerline, whatever its ribbon covers.
+        let world_bbox = if v.entity.kind.is_wide_polyline() {
+            geom::entity_bbox(&v.entity.kind, xform).unwrap_or(Aabb::EMPTY)
+        } else {
+            to_unit.apply_aabb(v.world_bbox)
+        };
         let next_layer = layers.len() as u32;
         out.push(Leaf {
             shape: Shape::new(&v.entity.kind, xform, joint),
@@ -254,7 +260,7 @@ fn collect_leaves(
                 kind: v.entity.kind.clone(),
                 xform,
                 style: v.style,
-                world_bbox: to_unit.apply_aabb(v.world_bbox),
+                world_bbox,
             },
         });
     });
@@ -662,7 +668,7 @@ impl Shape {
                     xform,
                 ))
             }
-            EntityKind::Polyline { verts, closed } => {
+            EntityKind::Polyline { verts, closed, .. } => {
                 Self::Polyline(Path::new(verts, *closed, xform))
             }
             EntityKind::Spline {

@@ -306,7 +306,7 @@ pub(crate) fn outline_keys(
             vec![path_key(&[(*a, 0.0), (*b, 0.0)], false, xform)],
             Vec::new(),
         ),
-        EntityKind::Polyline { verts, closed } => {
+        EntityKind::Polyline { verts, closed, .. } => {
             (vec![path_key(verts, *closed, xform)], Vec::new())
         }
         EntityKind::Spline {

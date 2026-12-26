@@ -275,6 +275,7 @@ fn open_gap(kind: &EntityKind, xform: Affine2d, gap_tol: f64) -> Option<f64> {
     let EntityKind::Polyline {
         verts,
         closed: false,
+        ..
     } = kind
     else {
         return None;

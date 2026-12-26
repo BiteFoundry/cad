@@ -89,6 +89,7 @@ fn layer(d: &mut Drawing, name: &str, color: Rgba, on: bool) {
         linetype: ResolvedLineType::Center,
         on,
         frozen: false,
+        linetype_id: None,
     };
     d.layers.insert(name.into(), def);
 }
@@ -135,6 +136,8 @@ fn hatch(style: HatchStyle, loops: Vec<HatchLoop>) -> EntityKind {
         solid: true,
         pattern: "SOLID".into(),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     }
 }
 
@@ -177,6 +180,9 @@ fn tiny_bulges_do_not_disturb_area_or_distance() {
         let kind = EntityKind::Polyline {
             verts: verts[..2].into(),
             closed: false,
+            plinegen: false,
+            constant_width: 0.0,
+            widths: Box::default(),
         };
         let q = pt(d / 2.0, 10.0);
         let dist = point_to_entity_distance(q, &kind, ID);
@@ -196,6 +202,9 @@ fn bounding_boxes_include_curve_extrema() {
         let kind = EntityKind::Polyline {
             verts: [(pt(0.0, 0.0), bulge), (pt(2.0, 0.0), 0.0)].into(),
             closed: false,
+            plinegen: false,
+            constant_width: 0.0,
+            widths: Box::default(),
         };
         let b = entity_local_bbox(&entity(1, "0", kind)).unwrap();
         assert_box(b, expected, 1e-12);
@@ -228,6 +237,9 @@ fn bounding_boxes_include_curve_extrema() {
     let empty = EntityKind::Polyline {
         verts: Box::default(),
         closed: true,
+        plinegen: false,
+        constant_width: 0.0,
+        widths: Box::default(),
     };
     assert_eq!(entity_bbox(&empty, ID), None);
     assert_eq!(entity_bbox(&insert(0, Point::ZERO), ID), None);
@@ -292,6 +304,9 @@ fn reversing_mixed_bulges_preserves_the_curve() {
         let original = EntityKind::Polyline {
             verts: verts.into(),
             closed,
+            plinegen: false,
+            constant_width: 0.0,
+            widths: Box::default(),
         };
         let segments = if closed { 5 } else { 4 };
         for i in 0..segments {
@@ -409,6 +424,9 @@ fn distances_and_boxes_match_dense_sampling_under_any_transform() {
             ]
             .into(),
             closed: false,
+            plinegen: false,
+            constant_width: 0.0,
+            widths: Box::default(),
         },
     ];
     let xforms = [
@@ -731,6 +749,8 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
         aci: None,
         lineweight: LineWeightSpec::ByBlock,
         linetype: LineTypeSpec::ByBlock,
+        linetype_id: None,
+        linetype_scale: 1.0,
     };
     let seg = |handle, style: RawStyle| CadEntity {
         handle,
@@ -776,6 +796,8 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                     aci: Some(1),
                     lineweight: LineWeightSpec::Mm(0.7),
                     linetype: LineTypeSpec::Resolved(ResolvedLineType::Hidden),
+                    linetype_id: None,
+                    linetype_scale: 1.0,
                 },
                 visible: true,
                 kind: insert(1, Point::ZERO),
@@ -794,6 +816,8 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
         lineweight_mm,
         linetype,
         visible,
+        linetype_id: None,
+        linetype_scale: 1.0,
     };
     let styles: Vec<_> = all_leaves(&d).into_iter().map(|l| l.style).collect();
     assert_eq!(

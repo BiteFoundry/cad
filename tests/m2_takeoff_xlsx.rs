@@ -272,6 +272,9 @@ fn poly(verts: &[(f64, f64, f64)], closed: bool) -> EntityKind {
             .map(|&(x, y, b)| (Point::new(x, y), b))
             .collect(),
         closed,
+        plinegen: false,
+        constant_width: 0.0,
+        widths: Box::default(),
     }
 }
 
@@ -422,6 +425,8 @@ fn hatch_outlines_on_its_layer_add_length_but_no_area() {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let square = |s: f64| {
         poly(
@@ -490,6 +495,8 @@ fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let square = poly(
         &[
@@ -552,6 +559,8 @@ fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let h_ignore = EntityKind::Hatch {
         style: HatchStyle::Ignore,
@@ -559,6 +568,8 @@ fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let r2 = synthetic(
         vec![],
@@ -581,6 +592,8 @@ fn non_uniform_scaled_circular_island_and_different_hatch_styles_are_exact() {
         solid: true,
         pattern: SmolStr::new("SOLID"),
         acadrust_area: None,
+        pattern_lines: Box::default(),
+        ocs: cad::spatial::Affine2d::IDENTITY,
     };
     let full_ellipse = EntityKind::Ellipse {
         center: Point::ZERO,
