@@ -718,9 +718,10 @@ body.is-start-only main { grid-template-columns: minmax(0, 1fr); }
 .pane-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text); }
 .pane-head .actions { display: flex; gap: 2px; }
 #side-lint .pane-head { gap: 6px; flex-wrap: wrap; }
-#review-switch { border: 1px solid var(--rule); gap: 1px; padding: 0; border-radius: 6px; background: var(--rule); }
-#review-switch button { border-radius: 5px; background: var(--panel); }
-#review-switch button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-signal); }
+#review-switch { display: inline-grid; grid-template-columns: 1fr 1fr; }
+#review-switch button { padding: 8px 10px; font-size: 11.5px; line-height: 1.1; border-color: var(--rule-strong); border-radius: 6px 0 0 6px; }
+#review-switch button + button { border-left: 0; border-radius: 0 6px 6px 0; }
+#review-switch button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-signal); font-weight: 600; }
 #clash-overlay-tab, #clash-pane { min-width: 0; }
 #clash-disjoint { padding: 6px 8px; background: var(--banner-bg); color: var(--banner-text); border-left: 2px solid var(--modified); }
 #clash-trades { display: flex; flex-wrap: wrap; gap: 4px; }
