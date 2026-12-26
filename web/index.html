@@ -260,7 +260,10 @@
       </div>
       <div id="side-lint" class="side-pane" hidden>
         <div class="pane-head">
-          <h2 data-i18n="sideLint">Lint</h2>
+          <div id="review-switch" role="group" aria-labelledby="show-lint show-coord">
+            <button id="show-lint" aria-pressed="true" aria-controls="lint-pane" data-i18n="sideLint">Lint</button>
+            <button id="show-coord" aria-pressed="false" aria-controls="coord-pane" data-i18n="sideCoord">Coord</button>
+          </div>
           <select id="lint-profile" aria-label="Lint profile" data-i18n-aria="lintProfile">
             <option value="default" data-i18n="lintDefault">Default</option>
             <option value="aia">AIA</option>
@@ -275,6 +278,31 @@
           <div id="lint-chips" class="lint-chips"></div>
           <ul class="jump-list" id="lint-list"></ul>
           <button id="lint-export" class="subtle-btn pane-cta" hidden data-i18n="exportLintExcel">Export Lint Excel</button>
+        </div>
+        <div id="coord-pane" hidden>
+          <div id="coord-coverage" role="status"></div>
+          <div class="pane-body">
+            <p id="coord-scope" class="hint"></p>
+            <label><span data-i18n="coordOverlay">Overlay</span><select id="coord-overlay-tab"></select></label>
+            <details id="coord-layers-box">
+              <summary data-i18n="coordLayers">Layer roles</summary>
+              <div id="coord-layers"></div>
+              <label><input type="checkbox" id="coord-roles-confirmed"><span data-i18n="coordConfirm">Confirm layer roles</span></label>
+            </details>
+            <details id="coord-premises-box">
+              <summary data-i18n="coordPremises">Project premises</summary>
+              <form id="coord-premises" autocomplete="off"></form>
+            </details>
+            <button id="coord-run" class="primary" data-i18n="coordRun" disabled>Run Coordination Check</button>
+            <p id="coord-origin-alert" role="alert" hidden></p>
+            <details id="coord-breakdown" hidden>
+              <summary data-i18n="coordBreakdown">Coverage details</summary>
+              <div></div>
+            </details>
+            <button id="coord-export" class="subtle-btn" data-i18n="coordExport" disabled>Export Checklist Excel</button>
+            <button id="coord-revclouds" class="subtle-btn" data-i18n="coordClouds" disabled>Create Selected Revclouds</button>
+            <div id="coord-list"></div>
+          </div>
         </div>
       </div>
       <div id="side-attrs" class="side-pane" hidden>
@@ -352,6 +380,7 @@
         <div id="byok-presets">
           <button data-preset="sketch" data-i18n="presetSketch">Sketch → CAD</button>
           <button data-preset="detail" data-i18n="presetDetail">Detail 1:5/1:10</button>
+          <button data-preset="coord" data-i18n="presetCoord">Coord Checklist</button>
           <button data-preset="extrude" data-i18n="presetExtrude">3D Extrude</button>
         </div>
         <div id="byok-attachments" hidden></div>

@@ -635,6 +635,14 @@ function paintOverlay() {
       nodes.push(pin);
     });
   }
+  if (inModel && tab.coordPin && sideTab === "lint" && !$("coord-pane").hidden) {
+    const { id, point, bbox } = tab.coordPin;
+    if (bbox) rect(bbox, "pick");
+    const [x, y] = toScreen(point ?? [(bbox.min_x + bbox.max_x) / 2, (bbox.min_y + bbox.max_y) / 2]);
+    const pin = svg("g", { class: "diff-pin coord-pin is-active" });
+    pin.append(svg("circle", { cx: x, cy: y, r: 8 + String(id).length * 3 }), svg("text", { x, y }, id));
+    nodes.push(pin);
+  }
   if (tab.picked?.bbox) rect(tab.picked.bbox, "pick");
   // Live synchronized Agent View box on the main 2D stage (PiP & POV), gliding smoothly to each target.
   const { agentFocus } = tab;
@@ -1635,6 +1643,7 @@ function cadMove(tab, at) {
 function replaceDrawingInfo(tab, info) {
   disposeDrawingModel(tab);
   tab.info = info;
+  invalidateCoord(tab);
   tab.profileLint = null;
   if (tab.lintProfile !== "default") run(() => updateLint(tab, tab.lintProfile));
 }
@@ -2307,6 +2316,7 @@ async function findDraft(tab) {
 
 function drawingChanged(tab) {
   const seq = ++tab.editSeq;
+  if (coordEditor && (tab === coordEditor.tab || tab === coordEditor.overlay)) clearCoord();
   clearTimeout(tab.autosaveTimer);
   tab.autosaveTimer = null;
   if (tab.dirty && recoverable(tab)) tab.autosaveTimer = setTimeout(() => autosave(tab, seq), 2000);
@@ -3457,6 +3467,329 @@ function renderLint(tab) {
   $("lint-export").hidden = !tab;
 }
 
+// Coordination uses the same Model Space and layer names as the engine.
+const COORD_ROLES = [
+  "column", "beam", "struct_wall", "slab", "foundation", "grid", "arch_wall", "arch_door", "arch_window",
+  "room_boundary", "shaft", "elec_shaft", "elec_room", "escape_stair", "emergency_elevator", "combustible_storage",
+  "floor_boundary", "hydrant_excluded", "fire_zone", "fire_wall", "fire_shutter", "fire_pipe", "fire_duct", "hydrant",
+  "mech_duct", "mech_pipe", "wet_pipe", "gas_pipe", "gas_meter", "gas_joint", "riser", "elec_tray", "elec_conduit",
+  "elec_panel", "elec_meter_switchgear", "elec_switch", "elec_outlet", "ev_charger", "insul", "ignore", "unclassified",
+];
+
+function coordText(tag, key, props) {
+  const node = el(tag, { ...props, textContent: t(key) });
+  node.dataset.i18n = key;
+  return node;
+}
+
+function premise(name, type = "checkbox", required = false) {
+  const label = coordText("span", `coord_${name}`);
+  if (type === "checkbox") return el("label", {}, el("input", { name, type }), label);
+  const control = Array.isArray(type)
+    ? el("select", { name, required }, el("option", { value: "", textContent: "—" }),
+      ...type.map((value) => coordText("option", `coord_${value}`, { value })))
+    : el("input", { name, type, required });
+  if (type === "number") Object.assign(control, { min: 0, step: name === "housing_units" ? 1 : "any" });
+  return el("label", {}, label, control);
+}
+
+function buildPremises() {
+  const heading = (name) => coordText("b", `coord_${name}`);
+  const yesNo = ["true", "false"];
+  const regions = ["jungbu1", "jungbu2", "nambu"];
+  const add = coordText("button", "coordAddInsul", { type: "button", className: "subtle-btn" });
+  add.onclick = () => {
+    const remove = coordText("button", "coordRemoveInsul", { type: "button" });
+    const spec = el("div", { className: "coord-spec" },
+      premise("label", "text", true), premise("assembly", ["exterior_wall", "top_roof", "lowest_floor", "heated_interfloor"], true),
+      premise("exposure", ["direct", "indirect"], true), premise("residential_apt", yesNo, true),
+      premise("underfloor_heating", yesNo), premise("grade", ["ga", "na", "da", "ra"], true),
+      premise("thickness_mm", "number", true), remove);
+    remove.onclick = () => { spec.remove(); clearCoord(); };
+    add.before(spec);
+    clearCoord();
+    spec.querySelector("input").focus();
+  };
+  $("coord-premises").replaceChildren(
+    heading("project"), premise("floor", "text"), premise("permit_application_date", "date"),
+    premise("housing_approval_application_date", "date"), premise("housing_units", "number"),
+    heading("routes"), premise("overlay_same_floor_scale_aligned"), premise("shaft_floor_to_floor"),
+    premise("services_real_route_confirmed"), premise("risers_through_floor_confirmed"),
+    heading("compartment"), premise("article46_1_applies"), premise("centerline_boundary_confirmed"),
+    premise("floor_band", ["up_to_10f", "floor11_plus"]), premise("has_auto_extinguishing", yesNo),
+    premise("non_combustible_interior_finish", yesNo), premise("no_article46_2_exemption"), premise("hydrant_set_complete"),
+    heading("ev"), premise("self_propelled_underground_parking"), premise("ev_kec_2026_applies"),
+    premise("ev_same_floor_confirmed"), premise("ev_measurement_origin_confirmed"),
+    heading("energy"), premise("energy_region", [...regions, "jeju"]), premise("condensation_region", regions), add,
+    heading("plenum"), el("div", { id: "coord-plenum" },
+      premise("floor_height_mm", "number"), premise("beam_depth_mm", "number"),
+      premise("ceiling_height_mm", "number"), premise("duct_height_mm", "number")));
+}
+
+function readPremises() {
+  const values = (root) => {
+    const data = {};
+    for (const input of root.querySelectorAll(":scope > label > [name]")) {
+      const { name, type, value } = input;
+      if (type === "checkbox") {
+        if (input.checked) data[name] = true;
+      } else if (value !== "") {
+        if (type === "number") data[name] = input.valueAsNumber;
+        else if (type === "select-one" && ["true", "false"].includes(value)) data[name] = value === "true";
+        else data[name] = value;
+      }
+    }
+    return data;
+  };
+  const form = $("coord-premises");
+  const premises = values(form);
+  // serde's snake_case spelling of FloorBand::UpTo10F.
+  if (premises.floor_band === "up_to_10f") premises.floor_band = "up_to10_f";
+  premises.plenum = values($("coord-plenum"));
+  premises.insulation_checks = [...form.querySelectorAll(".coord-spec")].map(values);
+  return premises;
+}
+
+let coordEditor = null;
+
+function showCoord(show) {
+  $("show-lint").setAttribute("aria-pressed", !show);
+  $("show-coord").setAttribute("aria-pressed", show);
+  $("lint-pane").hidden = $("lint-profile").hidden = $("lint-count").hidden = show;
+  $("coord-pane").hidden = !show;
+  syncCoord();
+  requestPaint();
+}
+
+function clearCoord() {
+  if (!coordEditor) return;
+  const { tab } = coordEditor;
+  tab.coord = tab.coordQuery = tab.coordPin = null;
+  renderCoord(tab);
+}
+
+function invalidateCoord(changed) {
+  if (!coordEditor || (changed !== coordEditor.tab && changed.id !== coordEditor.overlayId)) return;
+  syncCoord(true);
+}
+
+// Bind the form to the pair being reviewed. Switching the base or overlay drops all confirmations.
+function syncCoord(reload = false) {
+  const tab = cur();
+  const available = editableDrawing(tab) && !showingStart;
+  $("show-coord").disabled = !available;
+  const visible = !$("coord-pane").hidden && sideTab === "lint";
+  if (!visible && !coordEditor) return;
+  const select = $("coord-overlay-tab");
+  const choices = workspace.tabs.filter(({ id, diff_mode }) => id !== tab?.id && !diff_mode && !visibleModel(id));
+  if (coordEditor && coordEditor.tab !== tab) select.value = "";
+  const overlayId = choices.some(({ id }) => id === select.value) ? select.value : "";
+  const samePair = available && coordEditor?.tab === tab && coordEditor.overlayId === overlayId;
+  if (reload || !samePair) {
+    clearCoord();
+    coordEditor = null;
+  }
+  if (!visible) return;
+  select.replaceChildren(el("option", { value: "", textContent: t("coordSingle") }),
+    ...choices.map(({ id, file }) => el("option", { value: id, textContent: file })));
+  select.value = overlayId;
+  select.disabled = !available;
+  if (coordEditor) return;
+  $("coord-layers").replaceChildren();
+  $("coord-roles-confirmed").checked = false;
+  $("coord-roles-confirmed").disabled = $("coord-run").disabled = true;
+  if (!samePair) buildPremises();
+  renderCoord(available ? tab : null);
+  if (!available) return;
+  const editor = coordEditor = { tab, overlayId };
+  run(async () => {
+    try {
+      const query = new URLSearchParams({ tab: tab.id });
+      if (editor.overlayId) {
+        query.set("overlay_tab", editor.overlayId);
+        if (!tabsMap.has(editor.overlayId)) await loadDrawingTab(editor.overlayId);
+        if (editor !== coordEditor) return;
+        editor.overlay = tabsMap.get(editor.overlayId);
+        if (!editor.overlay) throw new Error(t("coordStale"));
+      }
+      const layers = await apiJson(`/api/coord-layers?${query}`);
+      if (editor !== coordEditor) return;
+      editor.layers = layers;
+      renderCoordLayers();
+      $("coord-roles-confirmed").disabled = $("coord-run").disabled = false;
+    } catch (error) {
+      if (editor !== coordEditor) return;
+      coordEditor = null;
+      throw error;
+    }
+  });
+}
+
+// A drawing can have thousands of layers. Build their menus only when the mapping is open.
+function renderCoordLayers() {
+  if (!$("coord-layers-box").open || !coordEditor?.layers) return;
+  const roles = choice(COORD_ROLES.map((role) => [role, t(`role_${role}`)]), COORD_ROLES[0]);
+  const rows = [];
+  for (const side of ["base", "overlay"]) {
+    const layers = coordEditor.layers[side];
+    if (!layers.length) continue;
+    rows.push(el("b", { textContent: t(side === "base" ? "coordBase" : "coordOverlay") }));
+    for (const layer of layers) {
+      const select = roles.cloneNode(true);
+      select.value = layer.role ?? layer.suggested_role;
+      select.onchange = () => {
+        layer.role = select.value;
+        $("coord-roles-confirmed").checked = false;
+        clearCoord();
+      };
+      const counts = t("coordCounts", { n: layer.entity_count, h: layer.hatch_count });
+      rows.push(el("label", {}, el("span", {}, layer.layer, el("small", { textContent: counts })), select));
+    }
+  }
+  $("coord-layers").replaceChildren(...rows);
+}
+
+function coordSnapshot({ tab, overlay }) {
+  const baseCurrent = drawingSnapshot(tab);
+  const overlayCurrent = overlay && drawingSnapshot(overlay);
+  return () => baseCurrent() && (!overlayCurrent || overlayCurrent());
+}
+
+async function runCoord() {
+  const form = $("coord-premises");
+  if (!form.checkValidity()) {
+    $("coord-premises-box").open = true;
+    form.reportValidity();
+    return;
+  }
+  const { tab, overlayId, layers } = coordEditor;
+  const overrides = (rows) => rows.map(({ layer, role, suggested_role }) => ({ layer, role: role ?? suggested_role }));
+  const options = {
+    base_layers: overrides(layers.base), overlay_layers: overrides(layers.overlay),
+    roles_confirmed: $("coord-roles-confirmed").checked, premises: readPremises(),
+  };
+  clearCoord();
+  const current = coordSnapshot(coordEditor);
+  const body = tab.coordQuery = { overlay_tab: overlayId || undefined, options };
+  const report = await apiJson(`/api/coord?${tabQuery(tab)}&lang=${getLang()}`, postJson(body));
+  if (body !== tab.coordQuery) return;
+  if (!current()) throw new Error(t("coordStale"));
+  tab.coord = report;
+  renderCoord(tab);
+}
+
+function renderCoord(tab) {
+  const report = tab?.coord;
+  $("coord-scope").textContent = report?.scope_notice ?? t("coordScope");
+  $("coord-coverage").textContent = t(tab ? "coordBefore" : "coordNeedDrawing");
+  $("coord-origin-alert").hidden = $("coord-breakdown").hidden = $("coord-export").disabled = !report;
+  $("coord-revclouds").disabled = true;
+  const list = $("coord-list");
+  list.replaceChildren();
+  requestPaint();
+  if (!report) return;
+  const { coverage: c, items } = report;
+  const shift = c.origin_shift_suspected;
+  const alert = $("coord-origin-alert");
+  alert.hidden = !shift && !c.overlay_disjoint;
+  alert.textContent = [shift && t("coordShift", shift), c.overlay_disjoint && t("coordDisjoint")].filter(Boolean).join(" ");
+  const metric = (key, count) => el("span", {}, t(key), " ", el("b", { textContent: count }));
+  const unmapped = tab.coordQuery.overlay_tab
+    ? `${c.base_unclassified_layers.length} + ${c.overlay_unclassified_layers.length}`
+    : c.base_unclassified_layers.length;
+  $("coord-coverage").replaceChildren(metric("coordRules", c.rules_run.length), metric("coordEntities", c.checked_entities),
+    metric("coordUnmapped", unmapped), metric("coordMissing", c.rules_skipped_missing_premises.length),
+    metric("coordGeometry", c.rules_skipped_no_geometry.length),
+    el("b", { textContent: t(c.roles_confirmed_by_user ? "coordConfirmed" : "coordProposed") }));
+  const skips = (rules) => rules.map(({ rule, reason }) => `${rule} — ${reason}`);
+  const parts = [
+    ["coordRules", c.rules_run], ["coordMissing", skips(c.rules_skipped_missing_premises)],
+    ["coordGeometry", skips(c.rules_skipped_no_geometry)],
+    ["coordBase", c.base_unclassified_layers], ["coordOverlay", c.overlay_unclassified_layers],
+  ];
+  $("coord-breakdown").lastElementChild.replaceChildren(...parts.filter(([, rows]) => rows.length)
+    .map(([key, rows]) => el("p", {}, el("b", { textContent: t(key) }), " ", rows.join(", "))));
+  const main = [], queries = [], crossings = [];
+  for (const item of items) {
+    if (item.rule === "service-beam-and-wall-query") crossings.push(item);
+    else if (item.kind === "coordination_query") queries.push(item);
+    else main.push(item);
+  }
+  list.append(el("b", { textContent: t("coordItems", { n: items.length }) }));
+  for (const item of main) list.append(coordCard(tab, item));
+  if (queries.length) list.append(el("b", { textContent: t("coord_coordination_query") }));
+  for (const item of queries) list.append(coordCard(tab, item));
+  if (crossings.length) {
+    const details = el("details", {}, el("summary", { textContent: t("coordBeam", { n: crossings.length }) }));
+    for (const item of crossings) details.append(coordCard(tab, item));
+    list.append(details);
+  }
+}
+
+function coordCard(tab, item) {
+  const { id, bbox, point } = item;
+  const check = el("input", { type: "checkbox", disabled: !bbox, ariaLabel: t("coordCloud", { id }) });
+  check.dataset.coordSelect = id;
+  const jump = el("button", { className: "jump-num", textContent: id, ariaLabel: t("coordJump", { id }), disabled: !bbox && !point });
+  jump.onclick = () => {
+    $("coord-list").querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", false);
+    jump.setAttribute("aria-pressed", true);
+    tab.coordPin = item;
+    setLayout(tab, "Model");
+    const [x, y] = point ?? [];
+    flyTo(tab, textChangeBox(tab.info, { bbox, x, y }));
+  };
+  const card = el("article", {},
+    el("header", {}, jump, el("span", { className: "kind", textContent: t(`coord_${item.kind}`) }), el("label", {}, check)),
+    el("p", { textContent: item.fact }));
+  if (item.missing_info.length) card.append(el("div", { className: "coord-missing" },
+    ...item.missing_info.map((textContent) => el("span", { textContent }))));
+  card.append(el("p", { textContent: item.question }));
+  if (item.consult_trades.length) card.append(el("small", {}, t("coordTrades"), " ",
+    item.consult_trades.map((trade) => t(`coord_${trade}`)).join(", ")));
+  for (const { authority, clause, effective_date } of item.citations) {
+    card.append(el("small", { textContent: [authority, clause, effective_date].filter(Boolean).join(" · ") }));
+  }
+  return card;
+}
+
+function updateCoordClouds() {
+  $("coord-revclouds").disabled = !canCadEdit(cur()) || !$("coord-list").querySelector("[data-coord-select]:checked:enabled");
+}
+
+function createCoordClouds() {
+  const editor = coordEditor;
+  const { tab } = editor;
+  const body = tab.coordQuery;
+  const ids = new Set([...$("coord-list").querySelectorAll("[data-coord-select]:checked")].map((node) => Number(node.dataset.coordSelect)));
+  const selected = tab.coord.items.filter((item) => item.bbox && ids.has(item.id)).map(({ id, fingerprint }) => ({ id, fingerprint }));
+  const send = async () => {
+    if (tab.coordQuery !== body || !canCadEdit(tab)) throw new Error(t("coordStale"));
+    const current = coordSnapshot(editor);
+    const query = new URLSearchParams({ tab: tab.id, layout: tab.layout, lang: getLang() });
+    let res;
+    try {
+      res = await apiJson(`/api/coord-revclouds?${query}`, postJson({ ...body, selected }));
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      if (tab.coordQuery === body) clearCoord();
+      throw new Error(t("coordStale"));
+    }
+    if (!current()) throw new Error(t("coordStale"));
+    if (res.applied > 0 && res.edit != null) await acceptEdit(tab, res.edit, res.info);
+  };
+  return (tab.editQueue = tab.editQueue.then(send, send));
+}
+
+async function exportCoord() {
+  const { tab } = coordEditor;
+  const current = coordSnapshot(coordEditor);
+  const res = await api(`/api/export?kind=coord_xlsx&${tabQuery(tab)}&lang=${getLang()}`, postJson(tab.coordQuery));
+  const workbook = await res.blob();
+  if (!current()) throw new Error(t("coordStale"));
+  download(workbook, `${stemOf(tab)}-coord.xlsx`);
+}
+
 // A drawing may be replaced under the same id. Edits advance editSeq before /info returns.
 function drawingSnapshot(tab) {
   const { info, editSeq } = tab;
@@ -3832,6 +4165,7 @@ function setLayout(tab, nextLayout, focusBox = null) {
   tab.viewportHandle = null;
   cadSnap = null;
   tab.layout = nextLayout;
+  updateCoordClouds();
   const cached = tab.cams.get(nextLayout);
   const home = cached?.cam ?? fitCam(spaceBbox(tab));
   tab.fitScale = cached?.fitScale ?? home.scale;
@@ -4094,6 +4428,7 @@ function applyWorkspace(next) {
     if (!next.tabs.some((tab) => tab.id === id)) {
       disposeDrawingModel(state);
       tabsMap.delete(id);
+      invalidateCoord(state);
     }
   }
   const onStart = showingStart || (!cur() && !cur3d());
@@ -4449,6 +4784,7 @@ function renderSide() {
     button.setAttribute("aria-pressed", !disabled && side === shown);
     $(`side-${side}`).hidden = side !== shown;
   }
+  syncCoord();
 }
 
 function refreshSide() {
@@ -4703,6 +5039,8 @@ function populateCadMenus() {
 
 function toggleLang() {
   setLang(getLang() === "ko" ? "en" : "ko");
+  clearCoord();
+  renderCoordLayers();
   track("app", `lang:${getLang()}`);
   syncThemeLabels();
   populateKinds();
@@ -5974,6 +6312,21 @@ async function byokTool(name, args) {
   if (name === "cad_create_2d") return create2dByok(args);
   if (name === "cad_create_3d") return create3dByok(args);
   const tab = await drawingNamed(args.file);
+  if (name === "cad_coord") {
+    const overlay = args.overlay_file == null ? null : await drawingNamed(args.overlay_file);
+    if (tab.info.diff_mode || overlay?.info.diff_mode) throw new Error(t("coordNeedDrawing"));
+    const overlay_tab = overlay?.id;
+    const { offset = 0, limit = 50, lang = getLang() } = args;
+    const page = new URLSearchParams({ tab: tab.id, paged: 1, offset, limit, max_bytes: 18000 });
+    if (args.mode === "layers") {
+      if (overlay_tab) page.set("overlay_tab", overlay_tab);
+      return { json: await apiJson(`/api/coord-layers?${page}`) };
+    }
+    page.set("lang", lang);
+    const { base_layers, overlay_layers, roles_confirmed, rules, align_tol_mm, size_tol_mm, match_radius_mm, cluster_radius_mm, premises } = args;
+    const options = { base_layers, overlay_layers, roles_confirmed, rules, align_tol_mm, size_tol_mm, match_radius_mm, cluster_radius_mm, premises };
+    return { json: await apiJson(`/api/coord?${page}`, postJson({ overlay_tab, options })) };
+  }
   if (name === "cad_extrude_3d") {
     const { file, ...options } = args;
     return { json: await extrudeDrawing(tab, options) };
@@ -6099,7 +6452,7 @@ async function sendByok(promptOverride, displayText) {
           const summary = String(ev.summary ?? "");
           // A tool that failed left no answer, and the one before it is not its own.
           const step = summary.startsWith("error:")
-            ? { tone: "warn", badge: t("stepBadgeError"), text: summary.slice(6).trim() || ev.name }
+            ? { tone: "warn", badge: t(ev.name === "cad_coord" ? "sideCoord" : "stepBadgeError"), text: summary.slice(6).trim() || ev.name }
             : safeFormatDone(lastStep?.name ?? ev.name, lastStep?.args, lastStep?.res);
           activeStepLi ??= $("byok-log").appendChild(el("li", { className: "is-step" }));
           endStep(activeStepLi, step);
@@ -6409,6 +6762,17 @@ $("attr-block").addEventListener("change", () => {
 $("attrs-export").addEventListener("click", () => run(() => exportFile("attrs_xlsx")));
 $("lint-export").addEventListener("click", () => run(() => exportFile("lint_xlsx")));
 $("lint-profile").addEventListener("change", (e) => run(() => updateLint(cur(), e.target.value)));
+$("show-lint").addEventListener("click", () => showCoord(false));
+$("show-coord").addEventListener("click", () => showCoord(true));
+$("coord-overlay-tab").addEventListener("change", () => syncCoord());
+$("coord-layers-box").addEventListener("toggle", renderCoordLayers);
+$("coord-roles-confirmed").addEventListener("change", clearCoord);
+$("coord-premises").addEventListener("input", clearCoord);
+$("coord-premises").addEventListener("submit", (e) => e.preventDefault());
+$("coord-run").addEventListener("click", () => run(runCoord));
+$("coord-list").addEventListener("change", updateCoordClouds);
+$("coord-revclouds").addEventListener("click", () => run(createCoordClouds));
+$("coord-export").addEventListener("click", () => run(exportCoord));
 $("sheets-pdf").addEventListener("click", () => run(() => exportFile("sheets_pdf")));
 $("sheets-xlsx").addEventListener("click", () => run(() => exportFile("sheets_xlsx")));
 $("tables-export").addEventListener("click", () => run(() => exportFile("tables_xlsx")));
