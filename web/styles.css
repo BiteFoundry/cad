@@ -549,6 +549,8 @@ input[type="checkbox"] { accent-color: var(--accent-signal); width: 13px; height
 }
 .defect-inline button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 500; }
 .defect-inline select { height: 26px; padding: 0 7px; font-size: 11.5px; border-radius: 6px; }
+#cad-bar { flex: 0 1 auto; flex-wrap: wrap; row-gap: 4px; }
+#cad-bar button { padding: 0 7px; font-family: var(--mono); }
 #view-3d {
   height: 28px;
   padding: 0 8px;
@@ -834,7 +836,7 @@ summary:hover { color: var(--text); }
   container-type: inline-size;
 }
 #stage { position: absolute; inset: 0; touch-action: none; user-select: none; cursor: default; }
-#stage[data-tool="measure"], #stage[data-tool="line"], #stage[data-tool="polygon"], #stage[data-tool="point"] { cursor: crosshair; }
+#stage[data-tool="measure"], #stage[data-tool="line"], #stage[data-tool="polygon"], #stage[data-tool="point"], #stage[data-tool="cad"] { cursor: crosshair; }
 #canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
 #grid, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
 #grid { pointer-events: none; }
@@ -1073,6 +1075,13 @@ summary:hover { color: var(--text); }
 .ruler { fill: none; stroke: var(--ruler); stroke-width: 1.75; }
 .ruler-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 5; paint-order: stroke; font-size: 13px; font-weight: 600; }
 .snap { fill: none; stroke: var(--ruler); stroke-width: 1.5; pointer-events: none; }
+/* CAD mode: the grips of what is selected, the Window and Crossing boxes, and the rubber band and polar guide of a point being given. */
+.cad-grip { fill: #0044CC; stroke: #ffffff; stroke-width: 1; cursor: move; }
+.cad-grip.is-hot { fill: #B45309; }
+.cad-box { fill: rgb(0 68 204 / 0.08); stroke: #0044CC; stroke-width: 1; pointer-events: none; }
+.cad-box.is-crossing { fill: rgb(21 128 61 / 0.08); stroke: #15803d; stroke-dasharray: 5 4; }
+.cad-rubber { fill: none; stroke: var(--accent-signal); stroke-width: 1.25; pointer-events: none; }
+.cad-guide { fill: none; stroke: #B45309; stroke-width: 1; stroke-dasharray: 2 5; pointer-events: none; }
 .snap-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 4; paint-order: stroke; font-size: 11px; font-weight: 600; pointer-events: none; }
 .measure3d-line { stroke: var(--ruler); stroke-width: 1.75; stroke-linecap: round; }
 .measure3d-label { fill: var(--ruler); stroke: var(--ground); stroke-width: 5; paint-order: stroke; font-size: 13px; font-weight: 600; }
@@ -1489,6 +1498,8 @@ body.is-wasm .http-only { display: none !important; }
   .workspace-shell { padding: 6px; gap: 6px; }
   .toolstrip { flex-wrap: wrap; row-gap: 5px; overflow-x: visible; padding: 5px 7px; }
   .tool-left, .tool-right { flex: 1 1 auto; }
+  .tool-left, #dock-2d { flex-wrap: wrap; row-gap: 5px; }
+  #dock-2d { flex: 0 1 auto; }
   .tool-right { justify-content: flex-end; }
   .start-grid { grid-template-columns: 1fr; gap: 20px; }
   .start-col { padding: 0; }

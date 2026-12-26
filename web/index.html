@@ -80,6 +80,10 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3z"/></svg>
           <span class="tool-label" data-i18n="dockMarkup">Markup</span>
         </button>
+        <button class="tool-btn" id="draft-toggle" aria-pressed="false" aria-label="Draft: draw and modify entities" title="Draft: draw and modify entities" data-i18n-aria="toolDraft" data-i18n-title="toolDraft">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 11.5 11.5 4.5M1.5 11.5h3v3h-3zM11.5 1.5h3v3h-3z"/></svg>
+          <span class="tool-label" data-i18n="dockDraft">Draft</span>
+        </button>
         <span class="tool-sep" aria-hidden="true"></span>
         <button class="tool-btn" id="grid-toggle" aria-pressed="true" aria-label="Grid (G)" title="Grid (G)" data-i18n-aria="toolGrid" data-i18n-title="toolGrid">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h11M2.5 10h11M6 2.5v11M10 2.5v11"/></svg>
@@ -108,6 +112,29 @@
         <button data-tool="point" data-i18n="defectPoint">Point</button>
         <select id="kind" aria-label="Defect type" data-i18n-aria="defectKindAria"></select>
         <button id="finish" class="primary" hidden data-i18n="finish">Done</button>
+      </div>
+      <div id="cad-bar" class="defect-inline" hidden>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button data-cad="L" title="Line" data-i18n-title="cadL">L</button>
+        <button data-cad="PL" title="Polyline" data-i18n-title="cadPL">PL</button>
+        <button data-cad="REC" title="Rectangle" data-i18n-title="cadREC">REC</button>
+        <button data-cad="C" title="Circle" data-i18n-title="cadC">C</button>
+        <button data-cad="A" title="Arc: center, start, end" data-i18n-title="cadA">A</button>
+        <button data-cad="T" title="Text" data-i18n-title="cadT">T</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button data-cad="M" title="Move" data-i18n-title="cadM">M</button>
+        <button data-cad="CO" title="Copy" data-i18n-title="cadCO">CO</button>
+        <button data-cad="RO" title="Rotate entities" data-i18n-title="cadRO">RO</button>
+        <button data-cad="SC" title="Scale" data-i18n-title="cadSC">SC</button>
+        <button data-cad="MI" title="Mirror" data-i18n-title="cadMI">MI</button>
+        <button data-cad="E" title="Erase" data-i18n-title="cadE">E</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button id="cad-undo" data-cad="U" title="Undo edit (Ctrl+Z)" data-i18n-title="cadU" data-i18n="cadUndo">Undo</button>
+        <button id="cad-redo" data-cad="REDO" title="Redo edit (Ctrl+Y)" data-i18n-title="cadREDO" data-i18n="cadRedo">Redo</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button id="cad-osnap" data-cad-toggle="F3" aria-pressed="true" title="Object snap (F3)" data-i18n-title="cadOsnap">F3 OSNAP</button>
+        <button id="cad-ortho" data-cad-toggle="F8" aria-pressed="false" title="Ortho (F8)" data-i18n-title="cadOrtho">F8 ORTHO</button>
+        <button id="cad-polar" data-cad-toggle="F10" aria-pressed="false" title="Polar tracking (F10): 15°, 30°, 45°, 90°" data-i18n-title="cadPolar">F10 POLAR</button>
       </div>
       <div id="dock-3d" class="tool-grp" hidden>
         <button class="tool-btn" data-tool="orbit" aria-pressed="true" aria-label="Orbit, Shift+drag pans" title="Orbit, Shift+drag pans" data-i18n-aria="toolOrbit" data-i18n-title="toolOrbit">
@@ -318,6 +345,10 @@
                 <span class="sa-title" data-i18n="emptyFolder">Open drawing folder</span>
                 <span class="sa-desc" data-i18n="startFolderDesc">Cross-sheet block attributes and text search</span>
               </button>
+              <button class="start-action" id="new-blank">
+                <span class="sa-title" data-i18n="startBlank">New blank drawing</span>
+                <span class="sa-desc" data-i18n="startBlankDesc">Draw with LINE, CIRCLE and object snap, then export DXF</span>
+              </button>
             </div>
             <div class="empty-note wasm-only">
               <span data-i18n="emptyNote">All files stay in your browser with zero server upload.</span>
@@ -394,6 +425,7 @@
   <button role="menuitem" data-kind="attrs_xlsx" data-i18n="expAttrsXlsx">Block Attributes Excel</button>
   <button role="menuitem" data-kind="tables_xlsx" data-i18n="expTablesXlsx">Tables Excel</button>
   <button role="menuitem" data-kind="drawing_pdf" data-i18n="expDrawingPdf">Vector Drawing PDF</button>
+  <button role="menuitem" data-kind="modified_dxf" data-i18n="expModifiedDxf">Modified DXF</button>
   <button role="menuitem" data-kind="lint_xlsx" data-i18n="expLintXlsx">Lint Report Excel</button>
   <button role="menuitem" data-kind="sheets_pdf" data-i18n="expSheetsPdf">Split Sheets PDF</button>
   <button role="menuitem" data-kind="sheets_xlsx" data-i18n="expSheetsXlsx">Sheet Register Excel</button>

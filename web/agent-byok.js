@@ -206,6 +206,67 @@ export const BYOK_TOOLS = [
       },
     },
   },
+  {
+    name: "cad_query",
+    description: "List the entities of an open drawing with the handles cad_edit takes. Filter by layer, kind (LINE, POLYLINE, CIRCLE, ARC, TEXT, MTEXT, INSERT, ...), text, and bbox [min_x, min_y, max_x, max_y] in drawing units; page with limit and offset while has_more is true. edit_handle is the top-level Model Space handle of an entity: the INSERT itself for anything inside a block.",
+    parameters: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        layer: { type: "string" },
+        kind: { type: "string" },
+        text: { type: "string" },
+        bbox: { type: "array", items: { type: "number" }, description: "[min_x, min_y, max_x, max_y]" },
+        limit: { type: "integer", minimum: 1 },
+        offset: { type: "integer", minimum: 0 },
+      },
+    },
+  },
+  {
+    name: "cad_edit",
+    description: "Draw into and modify the Model Space of an open drawing. operations run in order as one batch that applies entirely or not at all, and the user can undo it. Fields by op: add_line (x1,y1,x2,y2), add_polyline (points [[x,y],...], closed?), add_rect (x,y,w,h), add_circle (cx,cy,r), add_arc (cx,cy,r,start_deg,end_deg CCW), add_text (x,y,height,text,rotation_deg?), each with layer? (default 0, created when new); move and copy (handles,dx,dy), rotate (handles,cx,cy,angle_deg CCW), scale (handles,cx,cy,factor), mirror (handles,x1,y1,x2,y2,keep_source?), erase (handles), set_layer (handles,layer), edit_text (handle,text,height?), move_grip (handle,grip_index,x,y). handles are edit_handle values from cad_query. Send only the fields of each op.",
+    parameters: {
+      type: "object",
+      required: ["operations"],
+      properties: {
+        file: { type: "string" },
+        operations: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            required: ["op"],
+            properties: {
+              op: {
+                type: "string",
+                enum: [
+                  "add_line", "add_polyline", "add_rect", "add_circle", "add_arc", "add_text",
+                  "move", "copy", "rotate", "scale", "mirror", "erase", "set_layer", "edit_text", "move_grip",
+                ],
+              },
+              layer: { type: "string" },
+              x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" },
+              points: { type: "array", items: { type: "array", items: { type: "number" } }, description: "For add_polyline: [[x, y], ...]" },
+              closed: { type: "boolean" },
+              x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" },
+              cx: { type: "number" }, cy: { type: "number" }, r: { type: "number" },
+              start_deg: { type: "number" }, end_deg: { type: "number" },
+              height: { type: "number" },
+              rotation_deg: { type: "number" },
+              text: { type: "string" },
+              handles: { type: "array", items: { type: "string" }, description: "edit_handle values from cad_query" },
+              handle: { type: "string" },
+              dx: { type: "number" }, dy: { type: "number" },
+              angle_deg: { type: "number" },
+              factor: { type: "number" },
+              keep_source: { type: "boolean" },
+              grip_index: { type: "integer", minimum: 0 },
+            },
+          },
+        },
+      },
+    },
+  },
 ];
 
 const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer. The user has 2D drawings (DWG, DXF) and 3D models (STEP, IGES, STL) open as tabs, and you inspect them only through the tools.
@@ -217,6 +278,7 @@ const SYSTEM_PROMPT = `You are the CAD assistant inside a browser drawing viewer
 - cad_markup_add places a visible annotation (point, line, or polygon) directly onto a 2D drawing when the user asks you to mark, annotate, or record an issue: a defect kind (C, MC, SC, SP, DL, L, EF, RE) for field inspection, or RFI, RV or LN for a design question, a review comment or a drafting finding on an architectural or MEP drawing.
 - 3D models: you cannot see a model until you capture it. Call cad_focus with camera_3d and capture: true to receive a PNG of that view. To look all the way around, orbit 360 degrees by repeating it at several azimuths (for example 0, 90, 180 and 270 at elevation 25), then the top and bottom presets when they matter.
 - Zero-base creation: call cad_create_2d (2D DXF) or cad_create_3d (colored multi-part 3D assembly) even when no tabs are open. For intricate designs, build incrementally in 2–4 visible stages using append: true (foundation/frame → main structure → cables/details using cylinder from/to where helpful) so the user watches it construct live.
+- Editing an open drawing: call cad_query to find the entities and their edit_handle values, then cad_edit with one batch of operations (move, copy, rotate, scale, mirror, erase, set_layer, edit_text, move_grip, or add_line and the other add_ ops to draw). The batch applies entirely or not at all; when it fails, read the error and send a corrected batch.
 - Self-check: verify generated 2D with cad_lint/cad_info and generated 3D with cad_focus (camera_3d, capture: true), refining with the file name returned by the tool if needed.
 - A tool result of {"truncated": true, "preview": ...} was cut short: narrow the request with a file, a table index, offset and limit, a cad_diff section and offset, or a query.
 - Answer from what the tools returned, with their numbers and units. When a tool fails, say what failed. Reply briefly, in the user's language.`;

@@ -1,7 +1,7 @@
 import { drawCadv, parseCadv } from "./cadv.js";
 import {
-  adjustCadColor, cloudPath, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, rotatedWorldSize,
-  snapToSegments, toScreenPoint, toWorldPoint,
+  adjustCadColor, cloudPath, constrainPoint, fitCameraBox, formatMeasureArea, formatMeasureLength, gridStepForScale, normalizeRot, parseCadInput,
+  rotatedWorldSize, snapToSegments, toScreenPoint, toWorldPoint,
 } from "./geom2d.js";
 import { applyI18n, diffLabel, getLang, KIND_CODES, kindLabel, lintMessage, lintTitle, locale, setLang, t } from "./i18n.js";
 import { deleteStoredMarkup, loadStoredMarkup, saveStoredMarkup } from "./markup-store.js";
@@ -98,6 +98,16 @@ try {
 }
 /** Where and when the middle button last clicked. */
 let lastMidClick = null;
+/** The drafting command under way in CAD mode as `{ alias, pts, selecting }`, or null: see CAD. */
+let cadCmd = null;
+/** What /api/snap last answered, `{ x, y, kind }` or null, and the pointer place it is asked for next while a request is out. */
+let cadSnap = null;
+let snapBusy = false;
+let snapNext = null;
+/** F3 object snap, F8 Ortho, and the F10 polar tracking step in degrees (0 is off) of CAD mode. */
+let osnapOn = true;
+let orthoOn = false;
+let polarStep = 0;
 
 const viewer3d = createViewer3d({
   canvas: $("canvas3d"),
@@ -724,6 +734,7 @@ function paintOverlay() {
       svg("text", { x: x + 10, y: y + 18, class: "snap-label" }, snap.kind.toUpperCase()),
     );
   }
+  if (tab.tool === "cad" && inModel) nodes.push(...cadLayer(tab));
   if (replay2d?.tabId === tab.id && inModel) nodes.push(replayLayer());
   overlay.replaceChildren(...nodes);
 }
@@ -846,7 +857,7 @@ function finishRuler() {
 /** The world point that a pointer at `screenPt` means: an end or a middle of linework near it while measuring or drawing a defect. */
 function resolvePoint(tab, screenPt, suspendSnap) {
   const world = toWorld(screenPt);
-  const snaps = !suspendSnap && frame && lastCadv && tab.tool !== "select";
+  const snaps = !suspendSnap && frame && lastCadv && tab.tool !== "select" && tab.tool !== "cad";
   const hit = snaps ? snapToSegments(world, lastCadv, SNAP_PX / tab.cam.scale, SNAP_END_BIAS_PX / tab.cam.scale) : null;
   return hit ?? { point: world, kind: null };
 }
@@ -907,10 +918,11 @@ stage.addEventListener("pointerdown", (e) => {
     drag = null;
     return;
   }
-  const { vertex, id } = e.target.dataset;
-  // Alt with the left button turns the view, or without a move takes the point as it is, off any snap.
-  const mode = e.altKey && e.button === 0 ? "rotate" : "pan";
+  const { vertex, id, grip } = e.target.dataset;
+  // Alt with the left button turns the view, or without a move takes the point as it is, off any snap. In CAD mode the left button selects and gives points.
+  const mode = e.altKey && e.button === 0 ? "rotate" : tab.tool === "cad" && e.button === 0 ? "cad" : "pan";
   drag = { start: eventPoint(e), moved: false, mode, vertex: mode === "pan" && tab.tool === "select" && canEditMarkup(tab) ? vertex : undefined, id, button: e.button };
+  if (mode === "cad") drag.grip = gripUnder(tab, grip);
 });
 
 stage.addEventListener("pointermove", (e) => {
@@ -921,6 +933,7 @@ stage.addEventListener("pointermove", (e) => {
   const resolved = resolvePoint(tab, at, e.altKey);
   hover = resolved.point;
   snap = resolved.kind ? resolved : null;
+  if (tab.tool === "cad") cadMove(tab, at);
   showCoords(tab);
   const last = pointers.get(e.pointerId);
   if (!last) {
@@ -942,6 +955,8 @@ stage.addEventListener("pointermove", (e) => {
   if (drag.mode === "rotate") {
     const angle = ([x, y]) => Math.atan2(y - stage.clientHeight / 2, x - stage.clientWidth / 2);
     rotateBy(angle(at) - angle(last));
+  } else if (drag.mode === "cad") {
+    requestPaint();
   } else if (drag.vertex === undefined) {
     pan(at[0] - last[0], at[1] - last[1]);
   } else {
@@ -975,6 +990,10 @@ function endPointer(e) {
   const ended = drag;
   drag = null;
   if (!ended || e.type === "pointercancel") return;
+  if (ended.mode === "cad") {
+    run(() => cadPointerUp(tab, ended, eventPoint(e), e.shiftKey));
+    return;
+  }
   if (ended.moved) {
     if (ended.vertex !== undefined) renderInspector();
   } else if (ended.button === 0) {
@@ -1044,6 +1063,10 @@ stage.addEventListener("dblclick", () => {
   draft.pop();
   finishDraft();
 });
+stage.addEventListener("dblclick", (e) => {
+  const tab = cur();
+  if (tab?.tool === "cad" && !cadCmd) run(() => cadEditText(tab, eventPoint(e)));
+});
 
 function click(tab, at, defectId) {
   if (tab.tool === "select") {
@@ -1085,8 +1108,10 @@ function setTool(next) {
   const tab = cur();
   if (!tab) return;
   if (DEFECT_TOOLS.includes(next) && !canDrawMarkup(tab)) return;
+  if (next === "cad" && !canCadEdit(tab)) return;
   tab.pickSeq += 1;
   tab.tool = next;
+  cadCmd = null;
   draft = [];
   ruler = newRuler();
   snap = null;
@@ -1114,6 +1139,19 @@ function renderTools() {
   $("defect-bar").hidden = !tab || !inDefect;
   $("defect-toggle").setAttribute("aria-pressed", inDefect);
   $("defect-toggle").disabled = !canDrawMarkup(tab);
+  const inCad = Boolean(tab) && tool === "cad";
+  $("draft-toggle").setAttribute("aria-pressed", inCad);
+  $("draft-toggle").disabled = !canCadEdit(tab);
+  $("cad-bar").hidden = !inCad;
+  for (const button of $("cad-bar").querySelectorAll("[data-cad]")) button.setAttribute("aria-pressed", button.dataset.cad === cadCmd?.alias);
+  $("cad-undo").disabled = !tab?.canUndo;
+  $("cad-redo").disabled = !tab?.canRedo;
+  $("cad-osnap").setAttribute("aria-pressed", osnapOn);
+  $("cad-ortho").setAttribute("aria-pressed", orthoOn);
+  $("cad-polar").setAttribute("aria-pressed", polarStep > 0);
+  $("cad-polar").textContent = polarStep ? `F10 ${polarStep}°` : "F10 POLAR";
+  // The command bar asks for what the command under way needs next.
+  $("cmd-bar-input").placeholder = inCad && cadCmd ? `${CAD[cadCmd.alias].name}  ${t(`cadAsk${cadAsk()}`)}:` : t("cmdBarPlaceholder");
   $("wf-inspect").setAttribute("aria-pressed", Boolean(tab && inDefect));
   $("wf-inspect").disabled = !canDrawMarkup(tab);
   $("finish").hidden = !draft.length;
@@ -1167,6 +1205,12 @@ document.addEventListener("keydown", (e) => {
     toggleInspector();
     return;
   }
+  // F3, F8 and F10 of CAD mode, from the command bar as well.
+  if (cur()?.tool === "cad" && Object.hasOwn(CAD_TOGGLES, e.key)) {
+    e.preventDefault();
+    cadToggle(e.key);
+    return;
+  }
   if (e.target.closest("input, select, textarea") || $("cmd-palette").open) return;
   if (e.key === "[") {
     e.preventDefault();
@@ -1184,6 +1228,10 @@ document.addEventListener("keydown", (e) => {
   if ((!tab && !model) || document.querySelector(":popover-open")) return;
   // By the place of the key, which a Korean input method leaves alone.
   const key = e.ctrlKey || e.metaKey || e.altKey || e.repeat ? "" : e.code;
+  if (tab?.tool === "cad") {
+    cadKey(e, tab);
+    return;
+  }
   if (key === "KeyG" || key === "F7") {
     e.preventDefault();
     toggleGrid();
@@ -1234,6 +1282,364 @@ document.addEventListener("keydown", (e) => {
     }
   }
 });
+
+// ── CAD edit mode ───────────────────────────────────────────────────────────
+
+const canCadEdit = (tab) => Boolean(tab && tab.layout === "Model" && !tab.info.diff_mode);
+const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+const degOf = (a, b) => (Math.atan2(b[1] - a[1], b[0] - a[0]) / RAD + 360) % 360;
+/** 49 points of the arc about a center with radius `r`, counter-clockwise from `from` to `to` degrees: all the way round when they are the same. */
+const arcPoints = ([cx, cy], r, from, to) => Array.from({ length: 49 }, (_, i) => {
+  const a = (from + (((to - from + 360) % 360 || 360) * i) / 48) * RAD;
+  return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+});
+
+/**
+ * The drafting commands by their AutoCAD alias: the name shown in the prompt, the steps asked for in turn (the last
+ * one repeats), and `op`, the EditOp of /api/edit once the points given and the value typed are enough for it.
+ * A `modify` command works on the selected entities and asks for them first when there are none.
+ */
+const CAD = {
+  L: { name: "LINE", steps: ["First", "Next"], op: ([a, b]) => b && { op: "add_line", x1: a[0], y1: a[1], x2: b[0], y2: b[1] } },
+  // A polyline is sent by Enter: see cadEnter.
+  PL: { name: "PLINE", steps: ["First", "Next"] },
+  REC: {
+    name: "RECTANG", steps: ["Corner", "Other"],
+    op: ([a, b]) => b && { op: "add_rect", x: Math.min(a[0], b[0]), y: Math.min(a[1], b[1]), w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) },
+  },
+  C: { name: "CIRCLE", steps: ["Center", "Radius"], op: ([c, p], v) => (p || v) && { op: "add_circle", cx: c[0], cy: c[1], r: v ?? dist(c, p) } },
+  A: {
+    name: "ARC", steps: ["Center", "Start", "End"],
+    op: ([c, s, e]) => e && { op: "add_arc", cx: c[0], cy: c[1], r: dist(c, s), start_deg: degOf(c, s), end_deg: degOf(c, e) },
+  },
+  T: { name: "TEXT", steps: ["Insert", "Text"], op: ([p], v, { height }) => v != null && { op: "add_text", x: p[0], y: p[1], height, text: String(v) } },
+  M: { name: "MOVE", modify: true, steps: ["Base", "Second"], op: ([a, b], v, { handles }) => b && { op: "move", handles, dx: b[0] - a[0], dy: b[1] - a[1] } },
+  CO: { name: "COPY", modify: true, steps: ["Base", "Second"], op: ([a, b], v, { handles }) => b && { op: "copy", handles, dx: b[0] - a[0], dy: b[1] - a[1] } },
+  RO: {
+    name: "ROTATE", modify: true, steps: ["Base", "Angle"],
+    op: ([c, p], v, { handles }) => (p || v != null) && { op: "rotate", handles, cx: c[0], cy: c[1], angle_deg: v ?? degOf(c, p) },
+  },
+  SC: { name: "SCALE", modify: true, steps: ["Base", "Scale"], op: ([c], v, { handles }) => v > 0 && { op: "scale", handles, cx: c[0], cy: c[1], factor: v } },
+  // As in AutoCAD, the source stays unless it is erased afterwards.
+  MI: {
+    name: "MIRROR", modify: true, steps: ["Mirror1", "Mirror2"],
+    op: ([a, b], v, { handles }) => b && { op: "mirror", handles, x1: a[0], y1: a[1], x2: b[0], y2: b[1], keep_source: true },
+  },
+  E: { name: "ERASE", modify: true, steps: [], op: (pts, v, { handles }) => ({ op: "erase", handles }) },
+  ED: { name: "TEXTEDIT", modify: true, steps: ["Text"], op: (pts, v, { handles }) => v != null && { op: "edit_text", handle: handles[0], text: String(v) } },
+};
+/** Steps that only the command bar answers. */
+const CAD_TYPED = ["Text", "Scale"];
+const POLAR_STEPS = [0, 15, 30, 45, 90];
+const CAD_TOGGLES = {
+  F3: () => (osnapOn = !osnapOn),
+  F8: () => (orthoOn = !orthoOn),
+  F10: () => (polarStep = POLAR_STEPS[(POLAR_STEPS.indexOf(polarStep) + 1) % POLAR_STEPS.length]),
+};
+/** The AutoCAD snap glyphs about the snapped point, by the kind /api/snap answers. */
+const SNAP_GLYPHS = {
+  end: "M-6-6h12v12h-12z", mid: "M0-7 7 5h-14z", center: "M-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0", int: "M-6-6 6 6M6-6-6 6",
+  perp: "M-6-6v12h12M-6 0h6v6", quad: "M0-7 7 0 0 7-7 0z", node: "M-6 0a6 6 0 1 0 12 0a6 6 0 1 0-12 0M-4-4 4 4M4-4-4 4",
+  nearest: "M-6-6h12l-12 12h12z",
+};
+/** An empty AC1027 drawing in millimeters with layer 0, for a tab to draw in from nothing. */
+const BLANK_DXF = [
+  "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1027", "9", "$INSUNITS", "70", "4", "0", "ENDSEC",
+  "0", "SECTION", "2", "TABLES", "0", "TABLE", "2", "LAYER", "70", "1", "0", "LAYER", "2", "0", "70", "0", "62", "7", "6", "CONTINUOUS", "0", "ENDTAB", "0", "ENDSEC",
+  "0", "SECTION", "2", "ENTITIES", "0", "ENDSEC", "0", "EOF", "",
+].join("\n");
+
+/** The step of the command under way that is asked for now. */
+const cadAsk = () => (cadCmd.selecting ? "Select" : CAD[cadCmd.alias].steps[Math.min(cadCmd.pts.length, CAD[cadCmd.alias].steps.length - 1)]);
+/** Whether the pointer gives a point: to the command under way, or to the grip it drags. */
+const cadGiving = () => Boolean(drag?.grip || (cadCmd && !cadCmd.selecting));
+/** The point Ortho, polar tracking and a perpendicular snap start from: where the dragged grip was, or the last point given. */
+const cadBase = () => (drag?.grip ? [drag.grip.x, drag.grip.y] : cadCmd && !cadCmd.selecting ? cadCmd.pts.at(-1) ?? null : null);
+/** The query of /api/snap and /api/select-box: the layers shown, as /api/pick sees them. */
+function cadParams(tab, values) {
+  const params = visibilityParams(tab, values);
+  params.delete("mode");
+  return params;
+}
+const selectEntity = (tab, { handle, grips }) => tab.sel.set(handle, grips.map((grip) => ({ ...grip, handle })));
+const gripsOf = (tab, handle) => apiJson(`/api/grips?${new URLSearchParams({ tab: tab.id, handle })}`);
+async function cadHit(tab, at) {
+  const [x, y] = toWorld(at);
+  return (await apiJson(`/api/pick?${visibilityParams(tab, { x, y, tol: PICK_TOL_PX / tab.cam.scale })}`)).hit;
+}
+
+/** The grip of a selected entity that a pointer went down on, unless a command is taking points. */
+function gripUnder(tab, key) {
+  if (!key || (cadCmd && !cadCmd.selecting)) return undefined;
+  const [handle, i] = key.split(":");
+  return tab.sel.get(handle)?.[i];
+}
+function cadToggle(key) {
+  CAD_TOGGLES[key]();
+  renderTools();
+  requestPaint();
+}
+
+/** Where the pointer at `at` aims: the object snap near it, else the point that Ortho or polar tracking allows from `base`. */
+function cadAim(at, base) {
+  if (osnapOn && cadSnap && dist(toScreen([cadSnap.x, cadSnap.y]), at) <= 2 * SNAP_PX) {
+    return { point: [cadSnap.x, cadSnap.y], guideAngleDeg: null, kind: cadSnap.kind };
+  }
+  return constrainPoint(toWorld(at), base, { ortho: orthoOn, polarStepDeg: polarStep });
+}
+
+/** Ask /api/snap what is under `at`, one request at a time: the place asked for meanwhile goes next. */
+async function askSnap(tab, at) {
+  snapNext = at;
+  if (snapBusy) return;
+  snapBusy = true;
+  try {
+    while (snapNext && cur() === tab) {
+      const [x, y] = toWorld(snapNext);
+      snapNext = null;
+      const params = cadParams(tab, { x, y, tol: SNAP_PX / tab.cam.scale, modes: "end,mid,center,int,perp,quad,node,nearest" });
+      const base = cadBase();
+      if (base) {
+        params.set("last_x", base[0]);
+        params.set("last_y", base[1]);
+      }
+      cadSnap = await apiJson(`/api/snap?${params}`);
+      requestPaint();
+    }
+  } finally {
+    snapBusy = false;
+  }
+}
+
+/** The pointer moved in CAD mode: the status bar reads where it aims, and a snap is asked for while a point is being given. */
+function cadMove(tab, at) {
+  if (!cadGiving()) return;
+  hover = cadAim(at, cadBase()).point;
+  if (osnapOn) run(() => askSnap(tab, at));
+}
+
+/**
+ * Send one edit, undo or redo of `tab` after those sent before it, as folders are sent. What the page keeps of the
+ * drawing is then read again: its info, the layers the edit made, shown, and no image of an entity that may be gone.
+ */
+function editTab(tab, step, ops) {
+  const send = async () => {
+    const body = ops ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ops }) } : {};
+    const summary = await apiJson(`/api/edit${step}?${tabQuery(tab)}`, { method: "POST", ...body });
+    Object.assign(tab, { dirty: summary.dirty, canUndo: summary.can_undo, canRedo: summary.can_redo, generated: false, generatedBlob: null, picked: null });
+    tab.info = await apiJson(`/api/info?${tabQuery(tab)}`);
+    for (const layer of tab.info.layers) {
+      if (!tab.layers.some((l) => l.name === layer.name)) tab.layers.push({ ...layer, on: true });
+    }
+    tab.underlays.clear();
+    if (cur() === tab) {
+      renderActiveTab();
+      requestPaint();
+      refresh(tab);
+    } else {
+      renderTabs();
+    }
+    return summary;
+  };
+  return (tab.editQueue = tab.editQueue.then(send, send));
+}
+
+/** Give the command under way its next point or typed value. With all it needs its edit is sent: LINE goes on from its last point, and any other command ends. */
+async function cadStep(tab, pt, value) {
+  const { alias, pts, selecting } = cadCmd;
+  if (pt) pts.push(pt);
+  const given = { handles: [...tab.sel.keys()], height: Number((14 / tab.cam.scale).toPrecision(2)) };
+  const op = !selecting && CAD[alias].op?.(pts, value, given);
+  if (op) {
+    cadCmd = alias === "L" ? { alias, pts: [pts[1]] } : null;
+    if (CAD[alias].modify) tab.sel.clear();
+  }
+  renderTools();
+  requestPaint();
+  if (op) await editTab(tab, "", [op]);
+}
+
+/** Start the drafting command `alias`, in CAD mode. */
+function startCad(alias) {
+  const tab = cur();
+  if (tab.tool !== "cad") setTool("cad");
+  cadCmd = { alias, pts: [], selecting: Boolean(CAD[alias].modify) && !tab.sel.size };
+  run(() => cadStep(tab));
+}
+
+/** Ctrl+Z and Ctrl+Y of CAD mode: the last edit of the drawing undone, or done again. */
+async function cadHistory(tab, step) {
+  cadCmd = null;
+  tab.sel.clear();
+  await editTab(tab, `/${step}`);
+}
+
+/** Enter in CAD mode: the entities are chosen, the polyline is done, or the command ends. */
+function cadEnter(tab) {
+  if (!cadCmd) return;
+  if (cadCmd.selecting) {
+    if (!tab.sel.size) return;
+    cadCmd.selecting = false;
+    run(() => cadStep(tab));
+    return;
+  }
+  const points = cadCmd.alias === "PL" && cadCmd.pts.length > 1 ? cadCmd.pts : null;
+  cadCmd = null;
+  renderTools();
+  requestPaint();
+  if (points) run(() => editTab(tab, "", [{ op: "add_polyline", points }]));
+}
+
+/** Escape in CAD mode: the command under way goes first, then the selection, then the mode itself. */
+function cadEscape(tab) {
+  if (!cadCmd && !tab.sel.size) {
+    setTool("select");
+    return;
+  }
+  if (cadCmd) cadCmd = null;
+  else tab.sel.clear();
+  renderTools();
+  requestPaint();
+}
+
+/** What is typed into the command bar while a command runs: nothing for Enter, the text or the number of its step, or a point. False when it is none of them. */
+function cadTyped(tab, typed) {
+  if (!typed) {
+    cadEnter(tab);
+    return true;
+  }
+  const ask = cadAsk();
+  if (ask === "Select") return false;
+  const number = Number(typed);
+  const value = ask === "Text" ? typed : ["Radius", "Angle", "Scale"].includes(ask) && Number.isFinite(number) ? number : undefined;
+  const base = cadCmd.pts.at(-1);
+  const dir = base && hover ? [hover[0] - base[0], hover[1] - base[1]] : null;
+  const pt = value === undefined && !CAD_TYPED.includes(ask) ? parseCadInput(typed, base, dir) : null;
+  if (value === undefined && !pt) return false;
+  run(() => cadStep(tab, pt, value));
+  return true;
+}
+
+/** A left click or drag of CAD mode ended at `at`: a point of the command under way, a grip moved, a box of entities, or the entity under the click. */
+async function cadPointerUp(tab, ended, at, shift) {
+  requestPaint();
+  if (cadCmd && !cadCmd.selecting) {
+    if (!CAD_TYPED.includes(cadAsk())) await cadStep(tab, cadAim(at, cadCmd.pts.at(-1) ?? null).point);
+    return;
+  }
+  const { grip } = ended;
+  if (grip) {
+    if (!ended.moved) return;
+    const [x, y] = cadAim(at, [grip.x, grip.y]).point;
+    await editTab(tab, "", [{ op: "move_grip", handle: grip.handle, grip_index: grip.index, x, y }]);
+    selectEntity(tab, await gripsOf(tab, grip.handle));
+  } else if (ended.moved) {
+    // The box on screen as the box of the world around it, whichever way the view is turned.
+    const [x0, y0] = ended.start;
+    const corners = [[x0, y0], [at[0], y0], at, [x0, at[1]]].map(toWorld);
+    const [xs, ys] = [corners.map((p) => p[0]), corners.map((p) => p[1])];
+    const box = { min_x: Math.min(...xs), min_y: Math.min(...ys), max_x: Math.max(...xs), max_y: Math.max(...ys), crossing: at[0] < x0 ? 1 : 0 };
+    const { handles, grips } = await apiJson(`/api/select-box?${cadParams(tab, box)}`);
+    if (!shift && !cadCmd) tab.sel.clear();
+    for (const handle of handles) selectEntity(tab, { handle, grips: grips[handle] ?? [] });
+  } else {
+    const hit = await cadHit(tab, at);
+    const handle = hit && (hit.edit_handle ?? hit.handle);
+    if (!shift && !cadCmd) tab.sel.clear();
+    if (handle && shift && tab.sel.has(handle)) tab.sel.delete(handle);
+    else if (handle) selectEntity(tab, await gripsOf(tab, handle));
+  }
+  requestPaint();
+}
+
+/** A double click on a text in CAD mode: its new text is asked for in the command bar, which starts with the old one. */
+async function cadEditText(tab, at) {
+  const hit = await cadHit(tab, at);
+  if (!hit || !/^M?TEXT$/.test(hit.type)) return;
+  const entity = await gripsOf(tab, hit.edit_handle ?? hit.handle);
+  tab.sel.clear();
+  selectEntity(tab, entity);
+  startCad("ED");
+  const input = $("cmd-bar-input");
+  input.value = hit.text ?? "";
+  input.focus();
+  input.select();
+}
+
+/** The keys of CAD mode, which takes them all: what is typed goes to the command bar, and Ctrl+Z, Ctrl+Y, Delete, Enter and Escape act on the edit. */
+function cadKey(e, tab) {
+  const letter = (e.ctrlKey || e.metaKey) && !e.altKey ? e.key.toLowerCase() : "";
+  if (letter === "z" || letter === "y") {
+    e.preventDefault();
+    run(() => cadHistory(tab, letter === "y" || e.shiftKey ? "redo" : "undo"));
+  } else if (e.key === "Enter" && !e.target.closest("button")) {
+    cadEnter(tab);
+  } else if (e.key === "Delete" && tab.sel.size) {
+    startCad("E");
+  } else if (e.key === "Escape") {
+    cadEscape(tab);
+  } else if (e.key === "F7") {
+    e.preventDefault();
+    toggleGrid();
+  } else if (!letter && !e.altKey && e.key.length === 1 && e.key !== " ") {
+    $("cmd-bar-input").focus();
+  }
+}
+
+/** What CAD mode draws over the drawing: the selection box, the grips of what is selected, and the rubber band, polar guide and snap glyph of a point being given. */
+function cadLayer(tab) {
+  const nodes = [];
+  const at = lastPointer?.at;
+  const line = (points, name) => nodes.push(svg("polyline", { points: points.map((p) => toScreen(p).join(",")).join(" "), class: name }));
+  const dragged = drag?.moved ? drag.grip : null;
+  const base = cadBase();
+  const aim = at && (dragged || (cadCmd && !cadCmd.selecting)) ? cadAim(at, base) : null;
+  const hot = aim ? dragged : null;
+  if (drag?.mode === "cad" && drag.moved && !drag.grip && !aim && at) {
+    // Left to right takes what is inside, and right to left what the box crosses as well.
+    const [x0, y0] = drag.start;
+    const box = { x: Math.min(x0, at[0]), y: Math.min(y0, at[1]), width: Math.abs(at[0] - x0), height: Math.abs(at[1] - y0) };
+    nodes.push(svg("rect", { ...box, class: at[0] < x0 ? "cad-box is-crossing" : "cad-box" }));
+  }
+  for (const [handle, grips] of tab.sel) {
+    grips.forEach((grip, i) => {
+      const [x, y] = toScreen(grip === hot ? aim.point : [grip.x, grip.y]);
+      nodes.push(svg("rect", { x: x - 4.5, y: y - 4.5, width: 9, height: 9, class: grip === hot ? "cad-grip is-hot" : "cad-grip", "data-grip": `${handle}:${i}` }));
+    });
+  }
+  if (!aim) return nodes;
+  const p = aim.point;
+  const [c, s] = hot ? [] : cadCmd.pts;
+  const { alias } = hot ? {} : cadCmd;
+  line(hot ? [base, p]
+    : alias === "REC" && c ? [c, [p[0], c[1]], p, [c[0], p[1]], c]
+    : alias === "C" && c ? arcPoints(c, dist(c, p), 0, 360)
+    : alias === "A" && s ? arcPoints(c, dist(c, s), degOf(c, s), degOf(c, p))
+    : [...cadCmd.pts, p], "cad-rubber");
+  if (aim.guideAngleDeg !== null && base) {
+    const far = (stage.clientWidth + stage.clientHeight) / tab.cam.scale;
+    const angle = aim.guideAngleDeg * RAD;
+    line([base, [base[0] + far * Math.cos(angle), base[1] + far * Math.sin(angle)]], "cad-guide");
+  }
+  if (aim.kind) {
+    const [x, y] = toScreen(p);
+    nodes.push(
+      svg("path", { d: SNAP_GLYPHS[aim.kind], transform: `translate(${x} ${y})`, class: "snap" }),
+      svg("text", { x: x + 10, y: y + 18, class: "snap-label" }, aim.kind.toUpperCase()),
+    );
+  }
+  return nodes;
+}
+
+/** A tab with an empty drawing, in CAD mode over an A3 sheet. */
+async function newBlank() {
+  const name = uniqueFileName("drawing.dxf", allTabs().map((tab) => tab.file));
+  const tab = await openFiles([{ file: new File([BLANK_DXF], name), path: name }]);
+  Object.assign(tab.cam, fitCam({ min_x: 0, min_y: 0, max_x: 420, max_y: 297 }));
+  tab.fitScale = tab.cam.scale;
+  cameraChanged();
+  setTool("cad");
+}
 
 // ── Defects ─────────────────────────────────────────────────────────────────
 
@@ -1326,7 +1732,7 @@ function updateSaveButton(tab) {
     $("save").hidden = !dirty;
     $("save").disabled = !canEditMarkup(tab) || !dirty;
   }
-  $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab));
+  $(`tab-${tab.id}`)?.classList.toggle("is-dirty", unsaved(tab) || tab.dirty);
 }
 
 /** Fill in the quantity that the drawn shape determines. */
@@ -1588,7 +1994,7 @@ const EXPORTS = {
   diff_pdf: "-diff.pdf", diff_xlsx: "-diff.xlsx", takeoff_xlsx: "-takeoff.xlsx", attrs_xlsx: "-attrs.xlsx",
   drawing_pdf: ".pdf", report_docx: "-report.docx", report_pdf: "-report.pdf",
   lint_xlsx: "-lint.xlsx", sheets_pdf: "-sheets.pdf", sheets_xlsx: "-sheets.xlsx",
-  tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx",
+  tables_xlsx: "-tables.xlsx", diff_docx: "-diff.docx", modified_dxf: "-modified.dxf",
 };
 
 async function exportFile(kind) {
@@ -2278,6 +2684,12 @@ function createTabState(id, info) {
     /** The decoded raster images of the drawing by their id in `info.images`: see underlay. */
     underlays: new Map(),
     pickSeq: 0,
+    /** CAD mode: the grips of the selected entities by their handle, the edits sent one after another, and what the last one answered. */
+    sel: new Map(),
+    editQueue: Promise.resolve(),
+    dirty: false,
+    canUndo: false,
+    canRedo: false,
   };
 }
 
@@ -2330,6 +2742,7 @@ function activateTab(id, fitInitial = false) {
   pointers.clear();
   drag = null;
   lastPointer = null;
+  cadCmd = null;
   draft = [];
   ruler = newRuler();
   hover = null;
@@ -2407,7 +2820,8 @@ function setLayout(tab, nextLayout, focusBox = null) {
   tab.selectedId = null;
   tab.searchHit = null;
   tab.pickSeq += 1;
-  if (DEFECT_TOOLS.includes(tab.tool)) tab.tool = "select";
+  if (DEFECT_TOOLS.includes(tab.tool) || tab.tool === "cad") tab.tool = "select";
+  cadCmd = null;
   tab.layout = nextLayout;
   const cached = tab.cams.get(nextLayout);
   const home = cached?.cam ?? fitCam(spaceBbox(tab));
@@ -2555,7 +2969,7 @@ function renderTabs() {
     const tag = kind === "3d" ? "3D" : diff_mode ? t("tabDiffTag") : null;
     const state = tabsMap.get(id);
     const busy = closingTabs.has(id) || Boolean(state?.locked);
-    const classes = ["tab", !onStart && id === activeTabId && "is-active", state && unsaved(state) && "is-dirty"];
+    const classes = ["tab", !onStart && id === activeTabId && "is-active", state && (unsaved(state) || state.dirty) && "is-dirty"];
     return el("div", { id: `tab-${id}`, className: classes.filter(Boolean).join(" ") },
       el("button", { className: "tab-open", disabled: busy, title: old_file ? `${old_file} → ${file}` : file, onclick: () => run(() => openTab(id)) },
         el("span", { className: "dirty", title: t("tabDirtyTitle") }),
@@ -2603,6 +3017,7 @@ async function closeTab(id) {
   const tab = tabsMap.get(id);
   if (closingTabs.has(id) || tab?.locked) return;
   if (tab && unsettled(tab) && !confirm(t("unsaved"))) return;
+  if (tab?.dirty && !confirm(t("cadUnsaved"))) return;
   closingTabs.add(id);
   if (tab) {
     tab.locked = true;
@@ -2697,6 +3112,11 @@ async function openFiles(items, asFolder = false, folderName, sampleId = null) {
     wantedScope = "folder";
   }
   applyWorkspace(next);
+  // One drawing that came with its plot style, fonts or images is opened from the folder they made.
+  if (folder && !asFolder && cad.length === 1) {
+    await openFolderFile(next.folder.files[0]);
+    return cur();
+  }
   if (opened) {
     await openTab(opened);
     showSide(tabsMap.get(opened).info.diff_mode ? "compare" : "layers");
@@ -3253,10 +3673,15 @@ const COMMANDS = [
   { alias: "LANG", labelKey: "cmdLANG", mode: "any", run: toggleLang },
   { alias: "FEEDBACK", labelKey: "cmdFEEDBACK", mode: "any", wasmOnly: true, run: openFeedback },
   { alias: "EXPORT", labelKey: "cmdEXPORT", mode: "any", anyData: true, run: () => $("export-menu").showPopover() },
+  // The drafting commands of CAD mode. R stays the turn of the view: entities turn with RO.
+  ...Object.keys(CAD).map((alias) => ({ alias, labelKey: `cad${alias}`, mode: "cad", run: () => startCad(alias) })),
+  { alias: "U", labelKey: "cadU", mode: "cad", run: () => run(() => cadHistory(cur(), "undo")) },
+  { alias: "REDO", labelKey: "cadREDO", mode: "cad", run: () => run(() => cadHistory(cur(), "redo")) },
 ];
 const COMMAND_READY = {
   any: () => true, "2d": cur, "3d": cur3d, doc: activeDoc, not3d: () => !cur3d(),
   model: () => Boolean(cur()?.info.world_bbox), layout: () => Boolean(cur()?.info.layouts?.length),
+  cad: () => canCadEdit(cur()),
 };
 let chosen = 0;
 
@@ -3318,7 +3743,7 @@ function renderAgentBtn() {
 
 const AGENT_GLIDE_MS = 280;
 const AGENT_QUEUE_MAX = 8;
-const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize"]);
+const AGENT_MUTATE_TOOLS = new Set(["cad_markup_add", "cad_export", "cad_sanitize", "cad_edit"]);
 const isMutationEvent = (event) => Boolean(event?.mutated || event?.reload_markup || AGENT_MUTATE_TOOLS.has(event?.tool));
 /** What a step of the agent means, as its colour: a look, a change, findings, or a clean audit. A step that names none is a look or a change. */
 const AGENT_TONES = ["inspect", "edit", "warn", "pass"];
@@ -3813,6 +4238,7 @@ function safeFormatStart(name, args) {
     cad_create_2d: ["stepStartDraft", args?.file],
     cad_lint: ["stepStartLint", args?.file],
     cad_markup_add: ["stepStartMarkup", args?.kind],
+    cad_edit: ["stepStartEdit", args?.file],
     cad_focus: ["stepStartView", focusText(args)],
   };
   const [key, detail] = Object.hasOwn(steps, name) ? steps[name] : ["stepStartInspect", [name, args?.file || args?.query].filter(Boolean).join(" · ")];
@@ -3837,6 +4263,11 @@ function safeFormatDone(name, args, res) {
   }
   if (name === "cad_markup_add") {
     return { tone: "edit", badge: t("stepBadgeEdit"), text: [json?.code ?? args?.kind, args?.note].filter(Boolean).join(" · ") };
+  }
+  if (name === "cad_edit") {
+    const count = (key) => json?.[key]?.length ?? 0;
+    const text = t("stepEditDone", { created: count("created_handles"), modified: count("modified_handles"), removed: count("removed_handles") });
+    return { tone: "edit", badge: t("stepBadgeEdit"), text };
   }
   if (name === "cad_focus") {
     return { tone: "inspect", badge: t("stepBadgeView"), text: [focusText(args), res?.pngBase64 && t("stepCaptured")].filter(Boolean).join(" · ") };
@@ -4103,6 +4534,22 @@ async function byokTool(name, args) {
     await syncRead(hitBox, args.query);
     return { json: res };
   }
+  if (name === "cad_query") {
+    const page = new URLSearchParams({ tab: tab.id });
+    for (const key of ["layer", "kind", "text", "limit", "offset"]) if (args[key] != null) page.set(key, args[key]);
+    if (args.bbox) page.set("bbox", args.bbox.join(","));
+    const res = await apiJson(`/api/query?${page}`);
+    const [min_x, min_y, max_x, max_y] = res.entities[0]?.bbox ?? [];
+    await syncRead(res.entities.length ? { min_x, min_y, max_x, max_y } : undefined, `${res.total_matched} entities`);
+    return { json: res };
+  }
+  if (name === "cad_edit") {
+    // The same edit as one made by hand: it waits for those before it, and Ctrl+Z takes it back.
+    const summary = await editTab(tab, "", args.operations);
+    const text = `${tab.info.file} (${args.operations.length} operations)`;
+    await heardAgent([{ tool: name, file: tab.info.file, tab_id: tab.id, layout: "Model", bbox: summary.bbox ?? undefined, summary: text, mutated: true }]);
+    return { json: summary };
+  }
   if (name === "cad_tables") {
     if (args.table == null) {
       await syncRead(tables[0]?.bbox, `${tables.length} tables`);
@@ -4222,6 +4669,14 @@ $("defect-toggle").addEventListener("click", () => {
   if (!canDrawMarkup(tab)) return;
   setTool(DEFECT_TOOLS.includes(tab.tool) ? "select" : "line");
 });
+$("draft-toggle").addEventListener("click", () => setTool(cur().tool === "cad" ? "select" : "cad"));
+$("cad-bar").addEventListener("click", (e) => {
+  const { cad: alias, cadToggle: key } = e.target.closest("button")?.dataset ?? {};
+  if (key) cadToggle(key);
+  else if (alias === "U" || alias === "REDO") run(() => cadHistory(cur(), alias === "U" ? "undo" : "redo"));
+  else if (alias) startCad(alias);
+});
+$("new-blank").addEventListener("click", () => run(newBlank));
 $("toggle-sidebar").addEventListener("click", toggleSidebar);
 $("finish").addEventListener("click", finishDraft);
 $("fit").addEventListener("click", fitView);
@@ -4316,11 +4771,23 @@ function openWorkflow(side) {
 let lastCmd = "";
 function submitCmdBar(raw) {
   const typed = raw.trim();
+  // A command of CAD mode takes what is typed first: a point, its value, or a bare Enter.
+  const live = cur()?.tool === "cad" && cadCmd;
+  if (live && cadTyped(cur(), typed)) {
+    $("cmd-bar-input").value = "";
+    return;
+  }
   if (!typed) return;
   const upper = typed.toUpperCase();
   const visible = COMMANDS.filter((c) => (!c.wasmOnly || transport.mode === "wasm") && (c.mode !== "3d" || cur3d()));
   const isReady = (c) => COMMAND_READY[c.mode]() && (!c.anyData || Boolean(cur3d()?.generatedBlob) || (!cur3d() && (cur() || workspace.folder)));
   const exact = visible.find((c) => c.alias.toUpperCase() === upper && isReady(c));
+  // Mid-command the bar keeps the keys: only another command takes its place, never the palette.
+  if (live && !exact) {
+    $("cmd-bar-input").value = "";
+    toast(t("cadBadInput"));
+    return;
+  }
   const partial = exact ? [exact] : visible.filter((c) => isReady(c) && `${c.alias} ${t(c.labelKey)}`.toLowerCase().includes(typed.toLowerCase()));
   if (exact || partial.length === 1) {
     const cmd = exact ?? partial[0];
@@ -4329,6 +4796,8 @@ function submitCmdBar(raw) {
     $("cmd-bar-input").value = "";
     $("cmd-bar-input").blur();
     cmd.run();
+    // A drafting command goes on taking its points and values here.
+    if (cadCmd) $("cmd-bar-input").focus();
     return;
   }
   $("cmd-bar-input").value = "";
@@ -4365,6 +4834,7 @@ $("cmd-bar-input").addEventListener("keydown", (e) => {
     e.preventDefault();
     e.currentTarget.value = "";
     e.currentTarget.blur();
+    if (cur()?.tool === "cad") cadEscape(cur());
   } else if (e.key === "ArrowUp" && lastCmd && !e.currentTarget.value) {
     e.preventDefault();
     e.currentTarget.value = lastCmd;
@@ -4407,7 +4877,7 @@ $("export-menu").addEventListener("beforetoggle", (e) => {
     const { kind } = item.dataset;
     item.disabled = !(kind.startsWith("diff_") ? tab?.info.diff_mode
       : kind === "attrs_xlsx" ? hasAttrs : kind.startsWith("sheets_") ? sheetCount
-      : kind === "tables_xlsx" ? tab?.info.tables?.length : tab);
+      : kind === "tables_xlsx" ? tab?.info.tables?.length : kind === "modified_dxf" ? tab?.dirty : tab);
     if (kind === "sheets_pdf") item.textContent = t("expSheetsPdf") + (sheetCount ? ` (${num(sheetCount, 0)})` : "");
   }
   const editable = canEditMarkup(tab);
@@ -4602,6 +5072,6 @@ new ResizeObserver(() => {
   else if (cur3d()) viewer3d.resize();
 }).observe(stage.parentElement);
 window.addEventListener("beforeunload", (e) => {
-  if ([...tabsMap.values()].some(unsettled)) e.preventDefault();
+  if ([...tabsMap.values()].some((tab) => unsettled(tab) || tab.dirty)) e.preventDefault();
 });
 run(start);
