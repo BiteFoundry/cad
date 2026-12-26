@@ -3,9 +3,11 @@ pub mod attrs;
 pub mod batch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cad_gen;
+pub mod clash;
 pub(crate) mod clip_poly;
 pub mod diff;
 pub mod edit;
+pub mod extrude3d;
 pub mod fonts;
 pub mod geom;
 pub mod grep;

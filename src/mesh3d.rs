@@ -473,7 +473,7 @@ fn bridge(mut outer: Vec<P>, holes: &[Vec<P>]) -> Option<Vec<P>> {
     Some(outer)
 }
 
-fn pieces(mut rings: Vec<Vec<P>>) -> Vec<Vec<P>> {
+pub(crate) fn pieces(mut rings: Vec<Vec<P>>) -> Vec<Vec<P>> {
     for ring in &mut rings {
         ring.dedup();
         if ring.len() > 1 && ring[0].dist(*ring.last().unwrap()) < 1e-10 {
