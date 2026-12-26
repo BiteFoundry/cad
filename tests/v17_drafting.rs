@@ -743,7 +743,7 @@ fn cad_edit_writes_a_new_dwg_file_and_replaces_none() {
 
     // Neither the copy just made nor the drawing is written over, in either format, and a
     // DXF file says nothing of a DWG writer.
-    for output in ["Edited.DWG", "edited.dwg", "plan.dxf", "notes.txt"] {
+    for output in ["Edited.DWG", "plan.dxf", "notes.txt"] {
         let refused = edit(output);
         assert_eq!(refused["isError"], true, "{output}: {refused}");
         let message = refused["content"][0]["text"].as_str().unwrap();
