@@ -313,7 +313,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cad"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "acadrust",
  "anyhow",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "cad-wasm"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "cad",
