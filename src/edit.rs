@@ -1311,7 +1311,9 @@ fn leaf_prims(leaf: &VisitedLeaf<'_>, chord_err: f64, out: &mut Vec<Prim>) {
                 out.push(Prim::Arc { c, r, start, sweep });
             }
         }
-        EntityKind::Text { pos, .. } => out.push(Prim::Node(m.apply(*pos))),
+        EntityKind::Text { pos, .. } | EntityKind::Point { pos, .. } => {
+            out.push(Prim::Node(m.apply(*pos)));
+        }
         _ => {}
     }
 }

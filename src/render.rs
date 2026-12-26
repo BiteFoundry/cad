@@ -27,7 +27,8 @@ use crate::linetype::{
     LinetypeDef, polyline_ribbon_polygons, stroke_dashed_polyline, transform_ribbon_polygons,
 };
 use crate::model::{
-    Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba,
+    CadEntity, Drawing, EffectiveStyle, EmbeddedImage, EntityKind, InfiniteLine, LayoutSpace,
+    ResolvedLineType, Rgba,
 };
 use crate::plot_style::{PlotStyleSpec, apply_plot_style};
 use crate::shx;
@@ -165,19 +166,28 @@ impl Default for PngOptions {
 /// Render an indexed drawing (or cropped `bbox` with optional defect overlays) to PNG bytes.
 pub fn render_drawing_png(drawing: &Drawing, opts: &PngOptions) -> Result<Vec<u8>> {
     let mut canvas = Canvas::new(opts, drawing.world_bbox)?;
-    let mut shapes = Vec::new();
-    spatial::walk_viewport(drawing, canvas.world_view(), 0.0, &mut |leaf| {
+    let view = canvas.world_view();
+    let points = PointStyle::new(drawing, view.height());
+    let shape = |kind, xform, style: &EffectiveStyle| {
+        // A plotted color is final: the theme does not adjust it again.
+        let (style, is_plot_styled) = apply_plot_style(style, &opts.plot_style, Rgba::WHITE);
+        let shape = if is_plot_styled {
+            Shape::plain(kind, xform, &style)
+        } else {
+            Shape::themed(kind, xform, &style, opts.theme)
+        };
+        let shape = shape.with_shx(drawing).with_linetype(drawing, &style);
+        shape.with_points(points)
+    };
+    // XLINEs and RAYs reach the edges of the image, under everything else.
+    let lines = infinite_lines(drawing, &drawing.entities, &drawing.infinite_entities, view);
+    let lines = lines.iter().filter(|(_, style)| style.visible);
+    let mut shapes: Vec<Shape> =
+        (lines.map(|(kind, style)| shape(kind, Affine2d::IDENTITY, style))).collect();
+    spatial::walk_viewport(drawing, view, 0.0, &mut |leaf| {
         if leaf.style.visible {
-            let (kind, xform) = (&leaf.entity.kind, leaf.xform);
-            // A plotted color is final: the theme does not adjust it again.
-            let (style, is_plot_styled) =
-                apply_plot_style(&leaf.style, &opts.plot_style, Rgba::WHITE);
-            let shape = if is_plot_styled {
-                Shape::plain(kind, xform, &style)
-            } else {
-                Shape::themed(kind, xform, &style, opts.theme)
-            };
-            shapes.push(shape.with_shx(drawing).with_linetype(drawing, &style));
+            let parts = leaf.entity.kind.drawn().iter();
+            shapes.extend(parts.map(|kind| shape(kind, leaf.xform, &leaf.style)));
         }
     });
     canvas.draw_shapes(&shapes, Some(drawing));
@@ -205,14 +215,24 @@ pub fn write_drawing_svg(drawing: &Drawing, theme: RenderTheme, w: impl Write) -
 
     let mut bbox = Aabb::EMPTY;
     let mut layers: BTreeMap<SmolStr, Vec<Shape>> = BTreeMap::new();
+    let points = PointStyle::new(drawing, drawing.world_bbox.map_or(0.0, Aabb::height));
     spatial::walk_all_leaves(drawing, &mut |leaf| {
         if leaf.style.visible {
             bbox = bbox.union(leaf.world_bbox);
-            let shape = Shape::themed(&leaf.entity.kind, leaf.xform, &leaf.style, theme);
-            let shape = shape.with_shx(drawing).with_linetype(drawing, &leaf.style);
-            layers.entry(shape.layer.clone()).or_default().push(shape);
+            for kind in leaf.entity.kind.drawn() {
+                let shape = Shape::themed(kind, leaf.xform, &leaf.style, theme);
+                let shape = shape.with_shx(drawing).with_linetype(drawing, &leaf.style);
+                let layer = layers.entry(shape.layer.clone()).or_default();
+                layer.push(shape.with_points(points));
+            }
         }
     });
+    // XLINEs and RAYs are drawn as far as the rest of the drawing reaches.
+    let lines = infinite_lines(drawing, &drawing.entities, &drawing.infinite_entities, bbox);
+    for (kind, style) in lines.iter().filter(|(_, style)| style.visible) {
+        let shape = Shape::themed(kind, Affine2d::IDENTITY, style, theme);
+        layers.entry(shape.layer.clone()).or_default().push(shape);
+    }
     let scale = match bbox.max_side() {
         0.0 => 1.0,
         side => LONG_SIDE / side,
@@ -354,18 +374,29 @@ pub fn pack_drawing_viewport_cadv(drawing: &Drawing, query: &ViewportQuery) -> V
     packer.wipeout_frame = drawing.wipeout_frame != 0;
     packer.ordered = drawing.has_draworder;
     let (view, min_extent) = (packer.view, packer.min_extent());
+    // XLINEs and RAYs reach the edges of what is sent, the overscan included.
+    let lines = infinite_lines(drawing, &drawing.entities, &drawing.infinite_entities, view);
+    for (kind, style) in lines.iter().filter(|(_, style)| query.shows(style)) {
+        packer.add(&query.plotted(drawing, kind, Affine2d::IDENTITY, style), 0);
+    }
     spatial::walk_viewport(drawing, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
-            let shape = query.plotted(drawing, &leaf.entity.kind, leaf.xform, &leaf.style);
-            let flags = if is_truecolor_solid_hatch(&leaf.entity.kind, &leaf.style) {
-                STYLE_LITERAL_COLOR
-            } else {
-                0
-            };
-            packer.add(&shape, flags);
+            for kind in leaf.entity.kind.drawn() {
+                let shape = query.plotted(drawing, kind, leaf.xform, &leaf.style);
+                packer.add(&shape, literal_flag(kind, &leaf.style));
+            }
         }
     });
     packer.finish(query.plot_flag())
+}
+
+/// [`STYLE_LITERAL_COLOR`] for a leaf that keeps its color on paper.
+fn literal_flag(kind: &EntityKind, style: &EffectiveStyle) -> u8 {
+    if is_truecolor_solid_hatch(kind, style) {
+        STYLE_LITERAL_COLOR
+    } else {
+        0
+    }
 }
 
 /// Pack a Paper Space `layout` into a `CADV` v1 payload as [`pack_drawing_viewport_cadv`] packs
@@ -385,16 +416,27 @@ pub fn pack_layout_viewport_cadv(
         let seen = spatial::intersect_aabb(vp.clip_rect, view).filter(|_| vp.active);
         if let Some(model_view) = seen.and_then(|seen| spatial::view_in(to_paper, seen)) {
             let model_extent = min_extent / to_paper.max_abs_row_sum();
+            let is_seen =
+                |style: &EffectiveStyle| query.shows(style) && !vp.is_layer_frozen(&style.layer);
+            // XLINEs and RAYs reach the frame of the viewport.
+            let (model, lines) = (&drawing.entities, &drawing.infinite_entities);
+            for (kind, style) in &infinite_lines(drawing, model, lines, model_view) {
+                if is_seen(style) {
+                    let shape = query.plotted(drawing, kind, to_paper, style);
+                    packer.add_clipped(&shape, 0, Some(vp.clip_rect));
+                }
+            }
             spatial::walk_viewport(drawing, model_view, model_extent, &mut |leaf| {
-                if query.shows(&leaf.style) && !vp.is_layer_frozen(&leaf.style.layer) {
+                for kind in leaf
+                    .entity
+                    .kind
+                    .drawn()
+                    .iter()
+                    .filter(|_| is_seen(&leaf.style))
+                {
                     let on_paper = leaf.xform.then(to_paper);
-                    let shape = query.plotted(drawing, &leaf.entity.kind, on_paper, &leaf.style);
-                    let flags = if is_truecolor_solid_hatch(&leaf.entity.kind, &leaf.style) {
-                        STYLE_LITERAL_COLOR
-                    } else {
-                        0
-                    };
-                    packer.add_clipped(&shape, flags, Some(vp.clip_rect));
+                    let shape = query.plotted(drawing, kind, on_paper, &leaf.style);
+                    packer.add_clipped(&shape, literal_flag(kind, &leaf.style), Some(vp.clip_rect));
                 }
             });
             packer.next_layer();
@@ -416,15 +458,16 @@ pub fn pack_layout_viewport_cadv(
         }
     }
     packer.begin_paper_space();
+    let lines = infinite_lines(drawing, &layout.entities, &layout.infinite_entities, view);
+    for (kind, style) in lines.iter().filter(|(_, style)| query.shows(style)) {
+        packer.add(&query.plotted(drawing, kind, Affine2d::IDENTITY, style), 0);
+    }
     spatial::walk_layout_viewport(drawing, layout, view, min_extent, &mut |leaf| {
         if query.shows(&leaf.style) {
-            let shape = query.plotted(drawing, &leaf.entity.kind, leaf.xform, &leaf.style);
-            let flags = if is_truecolor_solid_hatch(&leaf.entity.kind, &leaf.style) {
-                STYLE_LITERAL_COLOR
-            } else {
-                0
-            };
-            packer.add(&shape, flags);
+            for kind in leaf.entity.kind.drawn() {
+                let shape = query.plotted(drawing, kind, leaf.xform, &leaf.style);
+                packer.add(&shape, literal_flag(kind, &leaf.style));
+            }
         }
     });
     packer.finish(query.plot_flag())
@@ -446,7 +489,7 @@ pub fn pack_diff_viewport_cadv(report: &DiffReport, query: &ViewportQuery) -> Ve
         let is_shown = |leaf: &DiffLeaf| {
             query.shows(&leaf.style)
                 && leaf.world_bbox.intersects(view)
-                && leaf.world_bbox.max_side() >= min_extent
+                && !spatial::is_too_small(leaf.world_bbox, min_extent)
         };
         for shape in diff_shapes(report, pass, is_shown) {
             packer.add(&shape, state);
@@ -473,7 +516,8 @@ impl ViewportQuery {
     ) -> Shape<'a> {
         let (style, _) = apply_plot_style(style, &self.plot_style, Rgba::WHITE);
         let shape = Shape::plain(kind, xform, &style).with_shx(drawing);
-        shape.with_linetype(drawing, &style)
+        let points = PointStyle::new(drawing, self.view.height());
+        shape.with_linetype(drawing, &style).with_points(points)
     }
 
     fn plot_flag(&self) -> u16 {
@@ -534,6 +578,103 @@ struct Shape<'a> {
     /// The dash pattern of its custom linetype and the scale of it. They are drawn as strokes of
     /// a solid pen.
     linetype: Option<(&'a LinetypeDef, f64)>,
+    /// How a point is drawn; a dot unless [`Shape::with_points`] says otherwise.
+    points: PointStyle,
+}
+
+/// The XLINEs and RAYs of a space of `drawing`, its `lines` and those of the blocks its
+/// `entities` insert, as the lines they are inside the world rectangle `view`, each with its
+/// effective style.
+pub(crate) fn infinite_lines(
+    drawing: &Drawing,
+    entities: &[CadEntity],
+    lines: &[InfiniteLine],
+    view: Aabb,
+) -> Vec<(EntityKind, EffectiveStyle)> {
+    let mut out = Vec::new();
+    spatial::walk_infinite_lines(drawing, entities, lines, &mut |line| {
+        let seen = geom::clip_infinite(line.origin, line.dir, line.infinite_both, view);
+        out.extend(seen.map(|(a, b)| (EntityKind::Line { a, b }, line.style)));
+    });
+    out
+}
+
+/// How the points of a drawing are drawn in one view.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PointStyle {
+    /// `$PDMODE`.
+    mode: i16,
+    /// A positive `$PDSIZE`, in the units of whatever the point is in; 0 without one.
+    size: f64,
+    /// The size a `$PDSIZE` of 0 or less stands for, a share of the height of the view.
+    view_size: f64,
+}
+
+impl PointStyle {
+    /// As `drawing` sets it, in a view `view_height` high.
+    pub(crate) fn new(drawing: &Drawing, view_height: f64) -> Self {
+        let size = drawing.point_display_size;
+        Self {
+            mode: drawing.point_display_mode,
+            size: size.max(0.0),
+            view_size: view_height * if size < 0.0 { -size / 100.0 } else { 0.05 },
+        }
+    }
+
+    /// The strokes of the figure of a point at `pos`, turned by `rotation` and placed by
+    /// `xform`, in the space `to_out` maps world points to: a dot, a cross, an X, or a tick,
+    /// inside a circle, a square, or both. A dot is one pixel long.
+    fn figure(
+        self,
+        (pos, rotation): (Point, f64),
+        xform: Affine2d,
+        to_out: Affine2d,
+        flatness: f64,
+        px: f64,
+    ) -> Vec<(Point, Point)> {
+        let at = xform.apply(pos);
+        let size = if self.size > 0.0 {
+            self.size * xform.det().abs().sqrt()
+        } else {
+            self.view_size
+        };
+        let turn = rotation + xform.c.atan2(xform.a);
+        let place = Affine2d::from_insert(at, Point::ZERO, size, size, turn).then(to_out);
+        // In units of the size, as AutoCAD draws them: the cross and the X reach twice as far
+        // as the circle and the square.
+        let figure: &[[(f64, f64); 2]] = match self.mode & 7 {
+            2 => &[[(-1.0, 0.0), (1.0, 0.0)], [(0.0, -1.0), (0.0, 1.0)]],
+            3 => &[[(-1.0, -1.0), (1.0, 1.0)], [(-1.0, 1.0), (1.0, -1.0)]],
+            4 => &[[(0.0, 0.0), (0.0, 0.5)]],
+            _ => &[],
+        };
+        let corners = [
+            (-0.5, -0.5),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+            (-0.5, -0.5),
+        ];
+        let square = corners.windows(2).map(|side| [side[0], side[1]]);
+        let square = square.filter(|_| self.mode & 64 != 0);
+        let mapped = figure.iter().copied().chain(square);
+        let on_place = |(x, y): (f64, f64)| place.apply(Point::new(x, y));
+        let mut lines: Vec<(Point, Point)> =
+            mapped.map(|[a, b]| (on_place(a), on_place(b))).collect();
+        if self.mode & 7 == 0 {
+            let dot = to_out.apply(at);
+            lines.push((
+                Point::new(dot.x - px / 2.0, dot.y),
+                Point::new(dot.x + px / 2.0, dot.y),
+            ));
+        }
+        if self.mode & 32 != 0 {
+            let full = std::f64::consts::TAU;
+            let circle = geom::flatten_arc(Point::ZERO, 0.5, 0.0, full, place, flatness);
+            lines.extend(circle.windows(2).map(|side| (side[0], side[1])));
+        }
+        lines
+    }
 }
 
 impl<'a> Shape<'a> {
@@ -564,7 +705,13 @@ impl<'a> Shape<'a> {
             fill: with_alpha(fill, (f32::from(fill.a) * opacity).round() as u8),
             strokes: None,
             linetype: None,
+            points: PointStyle::default(),
         }
+    }
+
+    fn with_points(mut self, points: PointStyle) -> Self {
+        self.points = points;
+        self
     }
 
     /// In the dash pattern `style` has in `drawing`, which replaces the built-in dashes. The
@@ -591,8 +738,8 @@ impl<'a> Shape<'a> {
         flatness: f64,
         px: f64,
     ) -> Option<Detail> {
-        let (kind, linetype) = (self.kind, self.linetype);
-        leaf_detail(kind, self.xform, linetype, to_out, clip_world, flatness, px)
+        let (kind, style) = (self.kind, (self.linetype, self.points));
+        leaf_detail(kind, self.xform, style, to_out, clip_world, flatness, px)
     }
 
     /// A hatch whose pattern lines are drawn in place of its tint.
@@ -796,6 +943,7 @@ pub(crate) fn is_linework(kind: &EntityKind, is_shx_text: bool) -> bool {
             | EntityKind::Arc { .. }
             | EntityKind::Ellipse { .. }
             | EntityKind::Spline { .. }
+            | EntityKind::Point { .. }
     );
     is_shx_text || (is_curve && !kind.is_wide_polyline())
 }
@@ -857,11 +1005,17 @@ pub(crate) fn flatten_curve(
         EntityKind::Spline {
             sampled, closed, ..
         } => (sampled.iter().map(|&p| xform.apply(p)).collect(), *closed),
+        // A point is drawn as its figure, and the others as their parts: see `leaf_detail`
+        // and `EntityKind::drawn`.
         EntityKind::Hatch { .. }
         | EntityKind::Text { .. }
         | EntityKind::Wipeout { .. }
         | EntityKind::RasterImage { .. }
-        | EntityKind::Insert { .. } => return None,
+        | EntityKind::Insert { .. }
+        | EntityKind::MultiLeader { .. }
+        | EntityKind::MLine { .. }
+        | EntityKind::Tolerance { .. }
+        | EntityKind::Point { .. } => return None,
     })
 }
 
@@ -869,28 +1023,33 @@ pub(crate) fn flatten_curve(
 pub(crate) enum Detail {
     /// The outline of a wide polyline, to fill by the nonzero rule. Its centerline is not drawn.
     Ribbon(Vec<Vec<Point>>),
-    /// Strokes of a solid pen: the lines of a hatch pattern, drawn in place of its tint, or the
-    /// dashes of a custom linetype, drawn in place of the outline. A dot is one pixel long.
+    /// Strokes of a solid pen: the lines of a hatch pattern, drawn in place of its tint, the
+    /// dashes of a custom linetype, drawn in place of the outline, or the figure of a point. A
+    /// dot is one pixel long.
     Strokes(Vec<(Point, Point)>),
 }
 
 /// The [`Detail`] of the leaf `kind` placed by `xform` and drawn in the dash pattern and scale
-/// `linetype`, in the space `to_out` maps world points to. `None` for a leaf that is drawn as
-/// its plain outline: any without a width, a pattern, or a dash pattern, and one whose dash
-/// pattern repeats within a pixel, which shows as a continuous line.
+/// `linetype`, a point as `points` has it, in the space `to_out` maps world points to. `None`
+/// for a leaf that is drawn as its plain outline: any without a width, a pattern, or a dash
+/// pattern, and one whose dash pattern repeats within a pixel, which shows as a continuous line.
 ///
 /// Pattern lines and dashes are generated inside `clip_world` only, where there is one, at the
 /// phase they have in the whole. `flatness` and `px`, the size of a pixel, are in output units.
 pub(crate) fn leaf_detail(
     kind: &EntityKind,
     xform: Affine2d,
-    linetype: Option<(&LinetypeDef, f64)>,
+    (linetype, points): (Option<(&LinetypeDef, f64)>, PointStyle),
     to_out: Affine2d,
     clip_world: Option<Aabb>,
     flatness: f64,
     px: f64,
 ) -> Option<Detail> {
     let place = xform.then(to_out);
+    if let EntityKind::Point { pos, rotation } = kind {
+        let figure = points.figure((*pos, *rotation), xform, to_out, flatness, px);
+        return Some(Detail::Strokes(figure));
+    }
     if let Some((verts, closed)) = geom::wide_vertices(kind) {
         let mut outlines = Vec::new();
         let chord_err = flatness / place.max_abs_row_sum();
@@ -1018,16 +1177,12 @@ fn diff_shapes(
     items
         .filter_map(|item| if use_old { &item.old } else { &item.new }.as_ref())
         .filter(|leaf| is_shown(leaf))
-        .map(|leaf| Shape {
-            fill,
-            ..Shape::new(
-                &leaf.kind,
-                leaf.xform,
-                &leaf.style,
-                rgba,
+        .flat_map(|leaf| {
+            let shape = |kind| Shape::new(kind, leaf.xform, &leaf.style, rgba, fill, width_factor);
+            (leaf.kind.drawn().iter()).map(move |kind| Shape {
                 fill,
-                width_factor,
-            )
+                ..shape(kind)
+            })
         })
         .collect()
 }

@@ -131,7 +131,10 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
         if path.any(|(insert, ..)| annotations.contains(insert)) {
             return;
         }
-        let kind = &leaf.entity.kind;
+        // A multiline is measured as its path; a multileader without text is no quantity.
+        let Some(kind) = leaf.entity.kind.logical() else {
+            return;
+        };
         // Masks and images are not quantities.
         if matches!(
             kind,
@@ -144,16 +147,14 @@ pub fn compute_takeoff(drawing: &Drawing, opts: TakeoffOptions) -> TakeoffReport
             let layer = hatched.entry(leaf.style.layer.clone()).or_default();
             layer.extend(hatch_outlines);
         }
-        leaves.push((leaf, keys));
+        leaves.push((leaf, kind, keys));
     });
 
     // Each row with the unhatched shapes of its layer.
     type Closed<'a> = Vec<(&'a EntityKind, Affine2d)>;
     let mut by_layer: BTreeMap<SmolStr, (LayerTakeoffRow, Closed)> = BTreeMap::new();
     let mut seen = HashSet::new();
-    for (leaf, keys) in leaves {
-        let entity = leaf.entity;
-        let kind = &entity.kind;
+    for (leaf, kind, keys) in leaves {
         let is_hatch = matches!(kind, EntityKind::Hatch { .. });
         let fills_again = !is_hatch
             && (hatched.get(&leaf.style.layer))
@@ -379,7 +380,11 @@ pub(crate) fn outline_keys(
         EntityKind::Text { .. }
         | EntityKind::Wipeout { .. }
         | EntityKind::RasterImage { .. }
-        | EntityKind::Insert { .. } => (Vec::new(), Vec::new()),
+        | EntityKind::Insert { .. }
+        | EntityKind::MultiLeader { .. }
+        | EntityKind::MLine { .. }
+        | EntityKind::Tolerance { .. }
+        | EntityKind::Point { .. } => (Vec::new(), Vec::new()),
     }
 }
 

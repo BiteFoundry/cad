@@ -8,8 +8,8 @@ use smol_str::SmolStr;
 
 use crate::geom;
 use crate::model::{
-    BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace,
-    LeafKey, LineTypeSpec, LineWeightSpec, RawStyle, Rgba,
+    BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, InfiniteLine, LayerDef,
+    LayoutSpace, LeafKey, LineTypeSpec, LineWeightSpec, PlotStyleBinding, RawStyle, Rgba,
 };
 
 /// 2D point in model-space `f64` coordinates (`+Y` up).
@@ -287,7 +287,13 @@ impl<'a> Sub<'a> {
         for &i in items.iter() {
             let b = boxes[i as usize];
             bbox = bbox.union(b);
-            max_extent = max_extent.max(b.max_side());
+            // A point is never too small to see.
+            let is_point = b.max_side() == 0.0 && !b.is_empty();
+            max_extent = max_extent.max(if is_point {
+                f64::INFINITY
+            } else {
+                b.max_side()
+            });
         }
         let (node, nodes) = nodes.split_first_mut().expect("a node per subtree");
         *node = BvhNode {
@@ -512,6 +518,12 @@ pub(crate) fn view_in(xform: Affine2d, view: Aabb) -> Option<Aabb> {
     Some(inv.apply_aabb(view).expand(pad))
 }
 
+/// True for a box too small to draw at the level of detail `min_extent`. A box without a size is
+/// a point, which is drawn however far the view is zoomed out.
+pub(crate) fn is_too_small(bbox: Aabb, min_extent: f64) -> bool {
+    0.0 < bbox.max_side() && bbox.max_side() < min_extent
+}
+
 /// What `a` and `b` share, or `None` when they are apart.
 pub(crate) fn intersect_aabb(a: Aabb, b: Aabb) -> Option<Aabb> {
     let shared = Aabb::new(
@@ -541,6 +553,14 @@ pub fn index_drawing(drawing: &mut Drawing) {
     }
     drawing.blocks = indexer.blocks;
     drawing.skipped_cycles = indexer.cycles;
+    // A block shows the XLINEs and RAYs of the blocks it inserts.
+    let blocks = &mut drawing.blocks;
+    (blocks.iter_mut()).for_each(|b| b.has_infinite = !b.infinite_entities.is_empty());
+    while let Some(i) = (0..blocks.len()).find(|&i| {
+        !blocks[i].has_infinite && (blocks[i].entities.iter()).any(|e| inserts_infinite(e, blocks))
+    }) {
+        blocks[i].has_infinite = true;
+    }
     drawing.entity_bboxes = root_bboxes(&drawing.entities, &drawing.blocks);
     drawing.world_bbox = union_all(&drawing.entity_bboxes);
     drawing.bvh = FlatBvh::build(&drawing.entity_bboxes);
@@ -552,6 +572,11 @@ pub fn index_drawing(drawing: &mut Drawing) {
             Some(bbox.map_or(frame, |b| b.union(frame)))
         });
     }
+}
+
+/// True for an INSERT of a block with XLINEs or RAYs somewhere under it.
+fn inserts_infinite(entity: &CadEntity, blocks: &[BlockDef]) -> bool {
+    matches!(entity.kind, EntityKind::Insert { block_idx, .. } if blocks[block_idx as usize].has_infinite)
 }
 
 /// Bounds of Model Space or layout entities over already indexed `blocks`.
@@ -678,6 +703,11 @@ pub fn resolve_effective_style(
         linetype,
         linetype_id,
         linetype_scale: raw.linetype_scale,
+        plot_style: match &raw.plot_style {
+            PlotStyleBinding::Named(name) => Some(name.clone()),
+            PlotStyleBinding::ByLayer => def.and_then(|l| l.plot_style.clone()),
+            PlotStyleBinding::ByBlock => parent.and_then(|p| p.plot_style.clone()),
+        },
         visible: def.is_none_or(LayerDef::is_visible) && parent.is_none_or(|p| p.visible),
     }
 }
@@ -717,7 +747,7 @@ impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
 
     fn is_culled(&self, world_bbox: Aabb) -> bool {
         self.view
-            .is_some_and(|v| !world_bbox.intersects(v) || world_bbox.max_side() < self.min_extent)
+            .is_some_and(|v| !world_bbox.intersects(v) || is_too_small(world_bbox, self.min_extent))
     }
 
     /// Visit one entity list placed by `xform`, in drawing order.
@@ -782,8 +812,8 @@ impl<'a, F: FnMut(VisitedLeaf<'a>)> Walker<'a, '_, F> {
             return;
         };
         // Every cell has the same size, so one too small for the viewport rules out the array.
-        let cell_side = grid.cell_xform(0, 0).apply_aabb(block_bbox).max_side();
-        if self.ancestors.contains(&grid.block_idx) || cell_side < self.min_extent {
+        let cell = grid.cell_xform(0, 0).apply_aabb(block_bbox);
+        if self.ancestors.contains(&grid.block_idx) || is_too_small(cell, self.min_extent) {
             return;
         }
         let style = resolve_effective_style(self.drawing, &insert.style, parent);
@@ -886,6 +916,79 @@ pub fn walk_layout_viewport<'a>(
         &layout.bvh,
         Affine2d::IDENTITY,
         None,
+    );
+}
+
+/// An XLINE or a RAY as a space shows it: placed by the INSERTs above it, in its effective style.
+#[derive(Debug, Clone)]
+pub struct VisitedInfinite {
+    pub handle: u64,
+    pub origin: Point,
+    pub dir: Point,
+    pub infinite_both: bool,
+    pub style: EffectiveStyle,
+}
+
+/// Visit the visible XLINEs and RAYs of a space, `lines`, and those of the blocks its `entities`
+/// insert, in drawing order. No view rules one out: each reaches every view, wherever the
+/// INSERT that places it is. Requires [`index_drawing`].
+pub fn walk_infinite_lines(
+    drawing: &Drawing,
+    entities: &[CadEntity],
+    lines: &[InfiniteLine],
+    on_line: &mut impl FnMut(VisitedInfinite),
+) {
+    fn visit(
+        drawing: &Drawing,
+        (entities, lines): (&[CadEntity], &[InfiniteLine]),
+        xform: Affine2d,
+        parent: Option<&EffectiveStyle>,
+        ancestors: &mut Vec<u32>,
+        on_line: &mut impl FnMut(VisitedInfinite),
+    ) {
+        let end = xform.apply(Point::ZERO);
+        for line in lines.iter().filter(|line| line.visible) {
+            let dir = xform.apply(line.dir);
+            on_line(VisitedInfinite {
+                handle: line.handle,
+                origin: xform.apply(line.origin),
+                dir: Point::new(dir.x - end.x, dir.y - end.y),
+                infinite_both: line.infinite_both,
+                style: resolve_effective_style(drawing, &line.style, parent),
+            });
+        }
+        let inserts = entities
+            .iter()
+            .filter(|e| e.visible && inserts_infinite(e, &drawing.blocks));
+        for insert in inserts {
+            let Some(grid) = InsertGrid::new(&insert.kind, &drawing.blocks, xform) else {
+                continue;
+            };
+            if ancestors.contains(&grid.block_idx) {
+                continue;
+            }
+            let block = &drawing.blocks[grid.block_idx as usize];
+            let style = resolve_effective_style(drawing, &insert.style, parent);
+            ancestors.push(grid.block_idx);
+            for (col, row) in
+                (0..grid.rows).flat_map(|row| (0..grid.cols).map(move |col| (col, row)))
+            {
+                let space = (&block.entities[..], &block.infinite_entities[..]);
+                let cell = grid.cell_xform(col, row);
+                visit(drawing, space, cell, Some(&style), ancestors, on_line);
+            }
+            ancestors.pop();
+        }
+    }
+
+    let (id, mut ancestors) = (Affine2d::IDENTITY, Vec::new());
+    visit(
+        drawing,
+        (entities, lines),
+        id,
+        None,
+        &mut ancestors,
+        on_line,
     );
 }
 

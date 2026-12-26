@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use cad::diff::{DiffCluster, DiffItem, DiffLeaf, DiffReport, DiffStatus, DiffSummary};
 use cad::load::load_drawing;
 use cad::model::{
-    CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchLoop, HatchStyle, LeafKey,
-    RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
+    CadEntity, ColorSpec, Drawing, EffectiveStyle, EntityKind, HatchLoop, HatchStyle, InfiniteLine,
+    LeafKey, RawStyle, ResolvedLineType, Rgba, TextAlign, Unit,
 };
 use cad::pdf::{
     Orientation, PageFit, PaperSize, PdfOptions, diff_pdf_bytes, drawing_pdf_bytes,
@@ -281,6 +281,52 @@ fn drawing_is_scaled_uniformly_with_y_up() {
 }
 
 #[test]
+fn xlines_and_rays_end_at_the_bounds_of_what_is_printed() {
+    // A corner from (0, 0) to (100, 100), an XLINE along y = 25, and a RAY up from (50, 50).
+    let mut drawing = drawing_of(vec![
+        line(0.0, 0.0, 100.0, 0.0),
+        line(100.0, 0.0, 100.0, 100.0),
+    ]);
+    let infinite = |handle, origin: (f64, f64), dir: (f64, f64), infinite_both| InfiniteLine {
+        handle,
+        style: RawStyle::default(),
+        visible: true,
+        origin: Point::new(origin.0, origin.1),
+        dir: Point::new(dir.0, dir.1),
+        infinite_both,
+    };
+    drawing.infinite_entities = vec![
+        infinite(8, (30.0, 25.0), (1.0, 0.0), true),
+        infinite(9, (50.0, 50.0), (0.0, 1.0), false),
+    ];
+    index_drawing(&mut drawing);
+    assert_eq!(drawing.world_bbox, Some(Aabb::new(0.0, 0.0, 100.0, 100.0)));
+    let tokens = page_tokens(&export_drawing("infinite", &drawing));
+    let pts: Vec<(f64, f64)> = tokens
+        .windows(3)
+        .filter(|w| w[2] == "m" || w[2] == "l")
+        .map(|w| (w[0].parse().unwrap(), w[1].parse().unwrap()))
+        .collect();
+    // They are drawn first, below everything else, and the corner after them.
+    let [left, right, from, to, origin, _, _, top, ..] = pts[..] else {
+        panic!("expected 4 lines, got {pts:?}");
+    };
+    let is_near =
+        |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+    let (width, height) = (top.0 - origin.0, origin.1 - top.1);
+    let y25 = origin.1 - 0.25 * height;
+    assert!(
+        is_near(left, (origin.0, y25)) && is_near(right, (top.0, y25)),
+        "{pts:?}"
+    );
+    let middle = (origin.0 + 0.5 * width, origin.1 - 0.5 * height);
+    assert!(
+        is_near(from, middle) && is_near(to, (middle.0, top.1)),
+        "{pts:?}"
+    );
+}
+
+#[test]
 fn white_prints_as_dark_ink_on_paper() {
     let mut drawing = drawing_of(vec![line(0.0, 0.0, 100.0, 50.0), line(0.0, 9.0, 9.0, 9.0)]);
     drawing.entities[1].style.color = ColorSpec::Fixed(Rgba::rgb(255, 0, 0));
@@ -388,6 +434,7 @@ fn leaf(kind: EntityKind, linetype: ResolvedLineType) -> DiffLeaf {
             visible: true,
             linetype_id: None,
             linetype_scale: 1.0,
+            plot_style: None,
         },
         world_bbox,
     }

@@ -25,12 +25,13 @@ use crate::diff::{DiffCluster, DiffLeaf, DiffReport, DiffStatus};
 use crate::geom;
 use crate::linetype::LinetypeDef;
 use crate::model::{
-    Drawing, EffectiveStyle, EmbeddedImage, EntityKind, LayoutSpace, ResolvedLineType, Rgba, Unit,
+    CadEntity, Drawing, EffectiveStyle, EmbeddedImage, EntityKind, InfiniteLine, LayoutSpace,
+    ResolvedLineType, Rgba, Unit,
 };
 use crate::plot_style::{PlotStyleSpec, apply_plot_style};
 use crate::render::{
-    Detail, flatten_curve, image_to_world, is_linework, is_truecolor_solid_hatch, leaf_detail,
-    paper_ink, shx_strokes,
+    Detail, PointStyle, flatten_curve, image_to_world, infinite_lines, is_linework,
+    is_truecolor_solid_hatch, leaf_detail, paper_ink, shx_strokes,
 };
 use crate::report::ReportLang;
 use crate::sheets::DetectedSheet;
@@ -192,13 +193,16 @@ pub fn drawing_pdf_bytes(drawing: &Drawing, opts: &PdfOptions) -> Result<Vec<u8>
 fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
     let mut bbox = Aabb::EMPTY;
     let mut shapes = Vec::new();
+    let points = PointStyle::new(drawing, drawing.world_bbox.map_or(0.0, Aabb::height));
     spatial::walk_all_leaves(drawing, &mut |leaf| {
         if !leaf.style.visible {
             return;
         }
         bbox = bbox.union(leaf.world_bbox);
-        shapes.push(leaf_shape(drawing, &leaf, leaf.xform, &opts.plot_style));
+        let view = (leaf.xform, points);
+        shapes.extend(leaf_shapes(drawing, &leaf, view, &opts.plot_style));
     });
+    let space = (&drawing.entities[..], &drawing.infinite_entities[..]);
     let file = file_name(&drawing.source_path);
     let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
     Sheet {
@@ -221,6 +225,7 @@ fn drawing_sheet<'a>(drawing: &'a Drawing, opts: &PdfOptions) -> Sheet<'a> {
         passes: vec![Pass {
             clip: None,
             clip_pad_pt: 0.0,
+            rays: rays(drawing, space, bbox, Affine2d::IDENTITY, &opts.plot_style),
             shapes,
             frame: None,
         }],
@@ -239,11 +244,14 @@ pub(crate) fn clipped_model_sheet<'a>(
     opts: &PdfOptions,
 ) -> Sheet<'a> {
     let mut shapes = Vec::new();
+    let points = PointStyle::new(drawing, clip.height());
     spatial::walk_viewport(drawing, clip, 0.0, &mut |leaf| {
         if leaf.style.visible {
-            shapes.push(leaf_shape(drawing, &leaf, leaf.xform, &opts.plot_style));
+            let view = (leaf.xform, points);
+            shapes.extend(leaf_shapes(drawing, &leaf, view, &opts.plot_style));
         }
     });
+    let space = (&drawing.entities[..], &drawing.infinite_entities[..]);
     let t = |en: &'static str, ko: &'static str| opts.lang.pick(en, ko);
     let heading = format!("{} {}", sheet.sheet_no, sheet.title);
     Sheet {
@@ -262,6 +270,7 @@ pub(crate) fn clipped_model_sheet<'a>(
             clip: Some(clip),
             // The border stroke is centered on the frame: its outer half stays.
             clip_pad_pt: 0.5,
+            rays: rays(drawing, space, clip, Affine2d::IDENTITY, &opts.plot_style),
             shapes,
             frame: None,
         }],
@@ -282,27 +291,61 @@ fn plot_pen(style: &EffectiveStyle, plot_style: &PlotStyleSpec) -> Pen {
     Pen::new(&style, rgba, 1.0)
 }
 
-/// A leaf of `drawing` placed by `xform`, in the ink it prints with.
+/// The XLINEs and RAYs of the `space` of `drawing`, its entities and its own lines, up to the
+/// edges of the rectangle `bounds` of that space, as `to_sheet` places them on the sheet.
+fn rays(
+    drawing: &Drawing,
+    (entities, lines): (&[CadEntity], &[InfiniteLine]),
+    bounds: Aabb,
+    to_sheet: Affine2d,
+    plot_style: &PlotStyleSpec,
+) -> Vec<((Point, Point), Pen)> {
+    let lines = infinite_lines(drawing, entities, lines, bounds);
+    let seen = lines.iter().filter(|(_, style)| style.visible);
+    seen.filter_map(|(kind, style)| match kind {
+        EntityKind::Line { a, b } => Some((
+            (to_sheet.apply(*a), to_sheet.apply(*b)),
+            plot_pen(style, plot_style),
+        )),
+        _ => None,
+    })
+    .collect()
+}
+
+/// What a leaf of `drawing` draws, placed by the transform of `view`, where points are drawn as
+/// its [`PointStyle`] has them, each part in the ink it prints with.
+fn leaf_shapes<'a, 'v>(
+    drawing: &'a Drawing,
+    leaf: &'v VisitedLeaf<'a>,
+    view: (Affine2d, PointStyle),
+    plot_style: &'v PlotStyleSpec,
+) -> impl Iterator<Item = Shape<'a>> + 'v {
+    let parts = leaf.entity.kind.drawn().iter();
+    parts.map(move |kind| leaf_shape(drawing, kind, &leaf.style, view, plot_style))
+}
+
 fn leaf_shape<'a>(
     drawing: &'a Drawing,
-    leaf: &VisitedLeaf<'a>,
-    xform: Affine2d,
+    kind: &'a EntityKind,
+    style: &EffectiveStyle,
+    (xform, points): (Affine2d, PointStyle),
     plot_style: &PlotStyleSpec,
 ) -> Shape<'a> {
-    let kind = &leaf.entity.kind;
     // Pattern hatches print as a tint so the linework and text under them stay legible.
     let is_pattern = matches!(kind, EntityKind::Hatch { solid: false, .. });
     let image = match kind {
         EntityKind::RasterImage { image_id, .. } => drawing.images.get(*image_id as usize),
         _ => None,
     };
-    let mut pen = if is_truecolor_solid_hatch(kind, &leaf.style) {
-        Pen::new(&leaf.style, leaf.style.rgba, 1.0)
+    // A TrueColor fill prints as it is, unless a named plot style gives it another color.
+    let (_, is_plot_styled) = apply_plot_style(style, plot_style, Rgba::WHITE);
+    let mut pen = if is_truecolor_solid_hatch(kind, style) && !is_plot_styled {
+        Pen::new(style, style.rgba, 1.0)
     } else {
-        plot_pen(&leaf.style, plot_style)
+        plot_pen(style, plot_style)
     };
     // The dashes of a custom linetype are strokes of a solid pen. A wipeout frame has none.
-    let (id, scale) = (leaf.style.linetype_id, leaf.style.linetype_scale);
+    let (id, scale) = (style.linetype_id, style.linetype_scale);
     let linetype = id
         .and_then(|id| drawing.linetypes.get(id as usize))
         .filter(|_| !matches!(kind, EntityKind::Wipeout { .. }));
@@ -318,6 +361,7 @@ fn leaf_shape<'a>(
         image,
         mask_frame: drawing.wipeout_frame == 1,
         linetype: linetype.map(|def| (def, scale)),
+        points,
     }
 }
 
@@ -349,39 +393,52 @@ pub(crate) fn layout_sheet<'a>(
     let mut passes = Vec::new();
     for vp in &layout.viewports {
         let model_view = spatial::view_in(vp.model_to_paper, vp.clip_rect);
-        let shapes = if let Some(model_view) = model_view.filter(|_| vp.active) {
-            let mut shapes = Vec::new();
+        let (mut shapes, mut model_rays) = (Vec::new(), Vec::new());
+        if let Some(model_view) = model_view.filter(|_| vp.active) {
+            let points = PointStyle::new(drawing, vp.clip_rect.height());
             spatial::walk_viewport(drawing, model_view, 0.0, &mut |leaf| {
                 if leaf.style.visible && !vp.is_layer_frozen(&leaf.style.layer) {
-                    let on_paper = leaf.xform.then(vp.model_to_paper);
-                    shapes.push(leaf_shape(drawing, &leaf, on_paper, &opts.plot_style));
+                    let view = (leaf.xform.then(vp.model_to_paper), points);
+                    shapes.extend(leaf_shapes(drawing, &leaf, view, &opts.plot_style));
                 }
             });
-            shapes
-        } else {
-            Vec::new()
-        };
+            // Its XLINEs and RAYs reach the frame of the viewport, which the pass is cut at.
+            let space = (&drawing.entities[..], &drawing.infinite_entities[..]);
+            model_rays = rays(
+                drawing,
+                space,
+                model_view,
+                vp.model_to_paper,
+                &opts.plot_style,
+            );
+        }
         let style = spatial::resolve_effective_style(drawing, &vp.style, None);
         let frame = (vp.visible && style.visible)
             .then(|| (vp.clip_rect, plot_pen(&style, &opts.plot_style)));
-        if !shapes.is_empty() || frame.is_some() {
+        if !shapes.is_empty() || !model_rays.is_empty() || frame.is_some() {
             passes.push(Pass {
                 clip: vp.active.then_some(vp.clip_rect),
                 clip_pad_pt: 0.0,
+                rays: model_rays,
                 shapes,
                 frame,
             });
         }
     }
     let mut shapes = Vec::new();
+    let bounds = layout.bbox.unwrap_or(Aabb::EMPTY);
+    let points = PointStyle::new(drawing, bounds.height());
     spatial::walk_layout_leaves(drawing, layout, &mut |leaf| {
         if leaf.style.visible {
-            shapes.push(leaf_shape(drawing, &leaf, leaf.xform, &opts.plot_style));
+            let view = (leaf.xform, points);
+            shapes.extend(leaf_shapes(drawing, &leaf, view, &opts.plot_style));
         }
     });
+    let space = (&layout.entities[..], &layout.infinite_entities[..]);
     passes.push(Pass {
         clip: None,
         clip_pad_pt: 0.0,
+        rays: rays(drawing, space, bounds, Affine2d::IDENTITY, &opts.plot_style),
         shapes,
         frame: None,
     });
@@ -431,10 +488,10 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
                 }
             })
             .filter(|leaf| leaf.style.visible)
-            .map(|leaf: &DiffLeaf| {
+            .flat_map(|leaf: &DiffLeaf| {
                 bbox = bbox.union(leaf.world_bbox);
-                Shape {
-                    kind: &leaf.kind,
+                (leaf.kind.drawn().iter()).map(move |kind| Shape {
+                    kind,
                     xform: leaf.xform,
                     pen: Pen::new(&leaf.style, rgba, width_factor),
                     fill_opacity: 0.25,
@@ -442,12 +499,14 @@ fn diff_sheet<'a>(report: &'a DiffReport, opts: &PdfOptions) -> Sheet<'a> {
                     image: None,
                     mask_frame: false,
                     linetype: None,
-                }
+                    points: PointStyle::default(),
+                })
             })
             .collect::<Vec<_>>();
         Pass {
             clip: None,
             clip_pad_pt: 0.0,
+            rays: Vec::new(),
             shapes,
             frame: None,
         }
@@ -634,6 +693,7 @@ struct Shape<'a> {
     mask_frame: bool,
     /// The dash pattern of its custom linetype and the scale of it, drawn with a solid `pen`.
     linetype: Option<(&'a LinetypeDef, f64)>,
+    points: PointStyle,
 }
 
 struct Field {
@@ -659,6 +719,8 @@ struct Pass<'a> {
     clip: Option<Aabb>,
     /// Widens `clip` on the page, in points.
     clip_pad_pt: f64,
+    /// The XLINEs and RAYs of the pass, cut where they are printed up to, under its `shapes`.
+    rays: Vec<((Point, Point), Pen)>,
     shapes: Vec<Shape<'a>>,
     frame: Option<(Aabb, Pen)>,
 }
@@ -732,18 +794,25 @@ impl Sheet<'_> {
         if let Some(to_page) = to_page {
             for pass in &self.passes {
                 // Fills, strokes, and text alike stop at the clip rectangle.
-                if !pass.shapes.is_empty() {
+                if !pass.shapes.is_empty() || !pass.rays.is_empty() {
                     let on_page = |clip| to_page.apply_aabb(clip).expand(pass.clip_pad_pt);
                     let view = View {
                         to_page,
                         clip: pass.clip,
                         ordered: self.ordered,
                     };
+                    let mut draw = |surface: &mut Surface| {
+                        for &((a, b), pen) in &pass.rays {
+                            let ends = [to_page.apply(a), to_page.apply(b)];
+                            stroke_points(surface, &ends, false, pen.stroke());
+                        }
+                        draw_shapes(surface, text, &pass.shapes, view);
+                    };
                     match pass.clip.map(|clip| rect_path(on_page(clip))) {
-                        None => draw_shapes(&mut surface, text, &pass.shapes, view),
+                        None => draw(&mut surface),
                         Some(Some(clip)) => {
                             surface.push_clip_path(&clip, &FillRule::NonZero);
-                            draw_shapes(&mut surface, text, &pass.shapes, view);
+                            draw(&mut surface);
                             surface.pop();
                         }
                         Some(None) => {}
@@ -1036,7 +1105,7 @@ fn draw_run(s: &mut Surface, text: &mut TextEngine, shapes: &[Shape], view: View
         let detail = leaf_detail(
             kind,
             shape.xform,
-            linetype,
+            (linetype, shape.points),
             to_page,
             view.clip,
             FLATNESS_PT,

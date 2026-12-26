@@ -12,10 +12,11 @@ use acadrust::entities::mtext_format::parse_mtext;
 use acadrust::entities::{
     AttachmentPoint, AttributeEntity, BoundaryEdge, BoundaryPath, ClipType, DimensionBase,
     EntityCommon, Hatch, HatchStyleType, HooklineDirection, HorizontalAlignment, Insert, Leader,
-    MText, RasterImage, Spline, Table, Text, TextHorizontalAlignment, TextVerticalAlignment,
-    VerticalAlignment, Viewport, Wipeout, WipeoutClipType,
+    LeaderLinePropertyOverrideFlags, MLine, MLineFlags, MLineJustification, MText, MultiLeader,
+    MultiLeaderPathType, RasterImage, Spline, Table, Text, TextHorizontalAlignment,
+    TextVerticalAlignment, Tolerance, VerticalAlignment, Viewport, Wipeout, WipeoutClipType,
 };
-use acadrust::objects::{ObjectType, SortEntitiesTable};
+use acadrust::objects::{BlockEvalValue, ObjectType, SortEntitiesTable};
 use acadrust::tables::DimStyle;
 use acadrust::types::{Color, Handle, LineWeight, Matrix3, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReadOptions, DwgReader, DxfReader, Entity, EntityType};
@@ -27,9 +28,10 @@ use crate::hatch_pat::HatchPatternLineDef;
 use crate::linetype::{LinetypeDef, effective_ltscale};
 use crate::model::{
     AttrInstance, BlockDef, CadEntity, ColorSpec, Drawing, EffectiveStyle, EmbeddedImage,
-    EntityKind, HatchEdge, HatchLoop, HatchStyle, LayerDef, LayoutSpace, LayoutViewport,
-    LineTypeSpec, LineWeightSpec, LinetypeId, NativeTable, RawStyle, ResolvedLineType, Rgba,
-    TableCell, TableMerge, TextAlign, TextStyleDef, Unit, UnresolvedXref,
+    EntityKind, HatchEdge, HatchLoop, HatchStyle, InfiniteLine, LayerDef, LayoutSpace,
+    LayoutViewport, LineTypeSpec, LineWeightSpec, LinetypeId, NativeTable, PlotStyleBinding,
+    RawStyle, ResolvedLineType, Rgba, TableCell, TableMerge, TextAlign, TextStyleDef, Unit,
+    UnresolvedXref,
 };
 use crate::spatial::{Aabb, Affine2d, InsertGrid, Point, resolve_effective_style};
 
@@ -100,6 +102,8 @@ pub fn translate_document(
     drawing.version = SmolStr::new(format!("{:?}", doc.version));
     drawing.code_page = SmolStr::new(&doc.header.code_page);
     drawing.wipeout_frame = doc.wipeout_frame();
+    drawing.point_display_mode = doc.header.point_display_mode;
+    drawing.point_display_size = doc.header.point_display_size;
 
     let mut host = Host {
         resolve,
@@ -115,19 +119,23 @@ pub fn translate_document(
         unresolved_xrefs: Vec::new(),
         unresolved_images: Vec::new(),
         skipped: BTreeMap::new(),
+        dynamic_props: BTreeMap::new(),
     };
     let block_index = host.add_document(doc, "");
-    let sort_tables = sort_tables(doc);
+    let (sort_tables, plot_styles) = (sort_tables(doc), plot_style_names(doc));
     let mut translator = Translator {
         doc,
         block_index: &block_index,
         sort_tables: &sort_tables,
+        plot_styles: &plot_styles,
         prefix: "",
         host: &mut host,
     };
-    let (entities, model_attrs, has_draworder) = translator.block_entities(MODEL_SPACE);
-    drawing.entities = entities;
-    drawing.has_draworder = has_draworder;
+    let model = translator.block_entities(MODEL_SPACE);
+    let model_attrs = model.attrs;
+    drawing.entities = model.entities;
+    drawing.infinite_entities = model.infinite;
+    drawing.has_draworder = model.has_draworder;
     native_tables("Model", doc.model_space_entities(), &mut drawing.tables);
     // Reported for Model Space and blocks only, so layout viewports do not count as skipped.
     drawing.skipped_types = std::mem::take(&mut translator.host.skipped);
@@ -154,7 +162,7 @@ pub fn translate_document(
             let name = SmolStr::new(tab.map_or(&b.name, |l| &l.name));
             let tab_order = tab.map_or(i16::MAX, |l| l.tab_order);
             let sheet = tab.map(|l| l.plot_style_sheet.as_str());
-            let (entities, attrs, has_draworder) = translator.block_entities(&b.name);
+            let space = translator.block_entities(&b.name);
             native_tables(&name, doc.entities_in_block(&b.name), &mut drawing.tables);
             let viewports = doc
                 .entities_in_block(&b.name)
@@ -166,13 +174,14 @@ pub fn translate_document(
             let layout = LayoutSpace {
                 name,
                 tab_order,
-                entities,
+                entities: space.entities,
                 viewports,
                 plot_style_sheet: sheet.filter(|s| !s.is_empty()).map(SmolStr::new),
-                has_draworder,
+                has_draworder: space.has_draworder,
+                infinite_entities: space.infinite,
                 ..LayoutSpace::default()
             };
-            (layout, attrs)
+            (layout, space.attrs)
         })
         .collect();
     layouts.sort_by_key(|(layout, _)| layout.tab_order);
@@ -213,6 +222,7 @@ pub fn translate_document(
     drawing.images = host.images;
     drawing.unresolved_xrefs = host.unresolved_xrefs;
     drawing.unresolved_images = host.unresolved_images;
+    drawing.dynamic_props = host.dynamic_props;
     let block_attrs = host.block_attrs;
 
     let mut attrs = Vec::new();
@@ -296,6 +306,8 @@ struct Host<'r> {
     unresolved_xrefs: Vec<UnresolvedXref>,
     unresolved_images: Vec<SmolStr>,
     skipped: BTreeMap<SmolStr, usize>,
+    /// [`Drawing::dynamic_props`].
+    dynamic_props: BTreeMap<u64, Box<[(SmolStr, SmolStr)]>>,
 }
 
 /// A file name as cycles are told by: lowercase, with `/` between folders.
@@ -335,9 +347,12 @@ impl Host<'_> {
                 self.linetypes.len() as u32 - 1
             });
         }
+        let plot_styles = plot_style_names(doc);
         for l in doc.layers.iter() {
             let name = scoped_layer(prefix, &l.name);
             let linetype_id = self.linetype_id(prefix, &l.line_type);
+            let (named, default) = &plot_styles;
+            let plot_style = named.get(&l.plotstyle_handle).or(default.as_ref());
             self.layers.entry(name.clone()).or_insert_with(|| LayerDef {
                 name,
                 color: rgba(l.color).unwrap_or(Rgba::WHITE),
@@ -348,6 +363,7 @@ impl Host<'_> {
                 },
                 linetype: resolve_linetype(&l.line_type),
                 linetype_id,
+                plot_style: plot_style.cloned(),
                 on: !l.flags.off,
                 frozen: l.flags.frozen,
             });
@@ -389,13 +405,12 @@ impl Host<'_> {
                 doc,
                 block_index: &block_index,
                 sort_tables: &sort_tables,
+                plot_styles: &plot_styles,
                 prefix,
                 host: self,
             };
-            let (entities, attrs, has_draworder) = translator.block_entities(&b.name);
-            self.blocks[idx].entities = entities;
-            self.blocks[idx].has_draworder = has_draworder;
-            self.block_attrs[idx] = attrs;
+            let space = translator.block_entities(&b.name);
+            self.fill_block(idx, space);
         }
         block_index
     }
@@ -419,22 +434,29 @@ impl Host<'_> {
         self.open.insert(key.clone());
         let prefix = format!("{block}|");
         let block_index = self.add_document(&doc, &prefix);
-        let sort_tables = sort_tables(&doc);
+        let (sort_tables, plot_styles) = (sort_tables(&doc), plot_style_names(&doc));
         let mut translator = Translator {
             doc: &doc,
             block_index: &block_index,
             sort_tables: &sort_tables,
+            plot_styles: &plot_styles,
             prefix: &prefix,
             host: self,
         };
-        let (entities, attrs, has_draworder) = translator.block_entities(MODEL_SPACE);
+        let space = translator.block_entities(MODEL_SPACE);
         self.open.remove(&key);
         // An XREF is placed by the base point of its drawing (`$INSBASE`).
         self.blocks[idx].base_point = xy(doc.header.model_space_insertion_base);
-        self.blocks[idx].entities = entities;
-        self.blocks[idx].has_draworder = has_draworder;
-        self.block_attrs[idx] = attrs;
+        self.fill_block(idx, space);
         true
+    }
+
+    fn fill_block(&mut self, idx: usize, space: Space) {
+        let block = &mut self.blocks[idx];
+        block.entities = space.entities;
+        block.infinite_entities = space.infinite;
+        block.has_draworder = space.has_draworder;
+        self.block_attrs[idx] = space.attrs;
     }
 
     /// Index in `images` of the PNG or JPEG file a raster image names by `path`, kept once
@@ -732,12 +754,42 @@ fn sort_tables(doc: &CadDocument) -> HashMap<Handle, &SortEntitiesTable> {
     tables.collect()
 }
 
+/// The named plot styles of a document by handle, and the one of them that stands for any other.
+type PlotStyleNames = (HashMap<Handle, SmolStr>, Option<SmolStr>);
+
+/// The `ACAD_PLOTSTYLENAME` dictionary of `doc`; nothing for a drawing without one.
+fn plot_style_names(doc: &CadDocument) -> PlotStyleNames {
+    let dict = doc.get_subdictionary("ACAD_PLOTSTYLENAME");
+    let Some(ObjectType::DictionaryWithDefault(dict)) = dict.and_then(|h| doc.objects.get(&h))
+    else {
+        return PlotStyleNames::default();
+    };
+    let names = dict
+        .entries
+        .iter()
+        .map(|(name, h)| (*h, SmolStr::new(name)));
+    let names: HashMap<Handle, SmolStr> = names.collect();
+    let default = names.get(&dict.default_handle).cloned();
+    (names, default)
+}
+
+/// What [`Translator::block_entities`] makes of one block, Model Space, or layout.
+struct Space {
+    entities: Vec<CadEntity>,
+    attrs: Vec<RawAttr>,
+    /// Its XLINEs and RAYs, which are kept apart from `entities`.
+    infinite: Vec<InfiniteLine>,
+    has_draworder: bool,
+}
+
 struct Translator<'a, 'r> {
     doc: &'a CadDocument,
     /// Index in `Host::blocks` of each block of `doc`.
     block_index: &'a HashMap<SmolStr, u32>,
     /// [`sort_tables`] of `doc`.
     sort_tables: &'a HashMap<Handle, &'a SortEntitiesTable>,
+    /// [`plot_style_names`] of `doc`.
+    plot_styles: &'a PlotStyleNames,
     /// `"{xref}|"` for the document of an XREF; empty for the drawing's own.
     prefix: &'a str,
     host: &'a mut Host<'r>,
@@ -748,7 +800,7 @@ impl Translator<'_, '_> {
     /// `SORTENTSTABLE` set it: each by its sort handle, which is its own handle unless the table
     /// gives it another, and those of one sort handle as the file has them. The order is set
     /// before the entities are translated, so every INSERT keeps its attributes.
-    fn block_entities(&mut self, name: &str) -> (Vec<CadEntity>, Vec<RawAttr>, bool) {
+    fn block_entities(&mut self, name: &str) -> Space {
         let doc = self.doc;
         let mut source: Vec<&EntityType> = doc.entities_in_block(name).collect();
         let record = doc.block_records.get(name);
@@ -756,17 +808,35 @@ impl Translator<'_, '_> {
         if let Some(table) = table {
             source.sort_by_key(|e| table.effective_sort_handle(e.common().handle).value());
         }
-        let (entities, attrs) = self.entities(source.into_iter());
-        (entities, attrs, table.is_some())
+        Space {
+            has_draworder: table.is_some(),
+            ..self.entities(source.into_iter())
+        }
     }
 
-    fn entities<'e>(
-        &mut self,
-        source: impl Iterator<Item = &'e EntityType>,
-    ) -> (Vec<CadEntity>, Vec<RawAttr>) {
+    fn entities<'e>(&mut self, source: impl Iterator<Item = &'e EntityType>) -> Space {
         let mut out = Vec::new();
         let mut attrs = Vec::new();
+        let mut infinite = Vec::new();
+        // Whether each block an INSERT names is a dynamic one, which is slow to find out.
+        let mut dynamic: HashMap<Handle, bool> = HashMap::new();
         for e in source {
+            let line = match e {
+                EntityType::XLine(l) => Some((l.base_point, l.direction, true)),
+                EntityType::Ray(l) => Some((l.base_point, l.direction, false)),
+                _ => None,
+            };
+            if let Some((origin, dir, infinite_both)) = line {
+                infinite.push(InfiniteLine {
+                    handle: e.common().handle.value(),
+                    style: self.style(e.common()),
+                    visible: !e.common().invisible,
+                    origin: xy(origin),
+                    dir: xy(dir),
+                    infinite_both,
+                });
+                continue;
+            }
             let entity_idx = match self.kind(e) {
                 Some(kind) => {
                     let idx = out.len();
@@ -786,6 +856,7 @@ impl Translator<'_, '_> {
             };
             // Attribute values hang off their INSERT, outside the entity stream.
             let EntityType::Insert(i) = e else { continue };
+            self.dynamic_props(i.common.handle, &mut dynamic);
             out.extend(i.attributes.iter().map(|a| CadEntity {
                 handle: a.common.handle.value(),
                 style: self.style(&a.common),
@@ -812,7 +883,53 @@ impl Translator<'_, '_> {
                 });
             }
         }
-        (out, attrs)
+        Space {
+            entities: out,
+            attrs,
+            infinite,
+            has_draworder: false,
+        }
+    }
+
+    /// Keep the properties that the dynamic block of the INSERT `handle` shows, as that INSERT
+    /// has them saved. One whose block is not dynamic, or cannot be read, has none; so has one
+    /// of an XREF, whose handles are those of another document.
+    fn dynamic_props(&mut self, handle: Handle, dynamic: &mut HashMap<Handle, bool>) {
+        let doc = self.doc;
+        let definition = doc.dynamic_definition_for_insert(handle);
+        let Some(definition) = definition.filter(|_| self.prefix.is_empty()) else {
+            return;
+        };
+        let is_dynamic = dynamic.entry(definition);
+        if !*is_dynamic.or_insert_with(|| doc.is_dynamic_block(definition)) {
+            return;
+        }
+        let props = doc.dynamic_block_properties(definition, Some(handle));
+        let shown: Box<[_]> = (props.iter().flatten())
+            .filter(|p| p.show && p.visible)
+            .map(|p| {
+                let number = |v: f64| {
+                    format!("{v:.4}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned()
+                };
+                let value = match &p.value {
+                    // Units 1 are an angle, which is kept in radians.
+                    BlockEvalValue::Real(v) if p.units == 1 => number(v.to_degrees()) + "°",
+                    BlockEvalValue::Real(v) => number(*v),
+                    BlockEvalValue::Point([x, y]) => format!("{}, {}", number(*x), number(*y)),
+                    BlockEvalValue::Text(text) => text.clone(),
+                    BlockEvalValue::Long(v) => v.to_string(),
+                    BlockEvalValue::Short(v) => v.to_string(),
+                    BlockEvalValue::None | BlockEvalValue::Handle(_) => String::new(),
+                };
+                (SmolStr::new(&p.name), SmolStr::new(value))
+            })
+            .collect();
+        if !shown.is_empty() {
+            self.host.dynamic_props.insert(handle.value(), shown);
+        }
     }
 
     /// A Model Space window of a layout. `None` for the layout's own camera (`id == 1`) and for
@@ -901,6 +1018,17 @@ impl Translator<'_, '_> {
             linetype,
             linetype_id,
             linetype_scale: effective_ltscale(self.host.ltscale, common.linetype_scale),
+            plot_style: match (common.plotstyle_flags, common.plotstyle_handle) {
+                (1, _) => PlotStyleBinding::ByBlock,
+                (3, Some(handle)) => {
+                    let (named, default) = self.plot_styles;
+                    let name = named.get(&handle).or(default.as_ref());
+                    name.map_or(PlotStyleBinding::ByLayer, |n| {
+                        PlotStyleBinding::Named(n.clone())
+                    })
+                }
+                _ => PlotStyleBinding::ByLayer,
+            },
         }
     }
 
@@ -1064,17 +1192,13 @@ impl Translator<'_, '_> {
                 self.block_at(name, xy(t.insertion_point), dir.y.atan2(dir.x), m)?
             }
             EntityType::Leader(l) if l.vertices.len() >= 2 => self.leader_kind(l),
-            EntityType::MultiLeader(m) if m.context.has_text_contents => EntityKind::Text {
-                pos: xy(m.context.text_location),
-                height: m.context.text_height,
-                rotation: m.context.text_rotation,
-                align: TextAlign {
-                    h_align: 0,
-                    v_align: 3,
-                },
-                content: SmolStr::new(parse_mtext(&m.context.text_string, true).to_plain_text()),
-                is_mtext: true,
-                text_style: None,
+            EntityType::MultiLeader(m) => self.multileader_kind(e, m)?,
+            EntityType::MLine(m) => self.mline_kind(m)?,
+            EntityType::Tolerance(t) => self.tolerance_kind(t)?,
+            // The figure is turned clockwise by the angle of the UCS it was drawn in.
+            EntityType::Point(p) => EntityKind::Point {
+                pos: xy(p.location),
+                rotation: -p.x_axis_angle,
             },
             // A filled face. Corners are stored in bow-tie order.
             EntityType::Solid(s) => EntityKind::Hatch {
@@ -1222,6 +1346,411 @@ impl Translator<'_, '_> {
             col_spacing: i.column_spacing,
             row_spacing: i.row_spacing,
         })
+    }
+
+    /// A multileader as one entity: its leader lines, landings, arrowheads, and block are drawn
+    /// with its text, which alone is searched and compared. `None` for one that shows nothing.
+    fn multileader_kind(&mut self, e: &EntityType, m: &MultiLeader) -> Option<EntityKind> {
+        let ctx = &m.context;
+        let mut parts = Vec::new();
+        // The lines, and the arrowheads no block draws; the text is placed here, once.
+        for part in e.flatten() {
+            match part {
+                EntityType::Line(l) => parts.push(EntityKind::Line {
+                    a: xy(l.start),
+                    b: xy(l.end),
+                }),
+                EntityType::Spline(s) => parts.push(spline_kind(&s)),
+                // A filled arrowhead is a line that widens from its tip.
+                EntityType::Solid(s) => {
+                    let (left, right) = (xy(s.second_corner), xy(s.third_corner));
+                    let base = Point::new((left.x + right.x) / 2.0, (left.y + right.y) / 2.0);
+                    parts.push(EntityKind::Polyline {
+                        verts: [(xy(s.first_corner), 0.0), (base, 0.0)].into(),
+                        closed: false,
+                        plinegen: false,
+                        constant_width: 0.0,
+                        widths: [(0.0, left.dist(right)), (0.0, 0.0)].into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let is_drawn = m.path_type != MultiLeaderPathType::Invisible;
+        for root in ctx.leader_roots.iter().filter(|_| is_drawn) {
+            for line in &root.lines {
+                use LeaderLinePropertyOverrideFlags as Own;
+                let own = line.override_flags;
+                let (block, size) = (
+                    if own.contains(Own::ARROWHEAD) {
+                        line.arrowhead_handle
+                    } else {
+                        m.arrowhead_handle
+                    },
+                    if own.contains(Own::ARROWHEAD_SIZE) {
+                        line.arrowhead_size
+                    } else {
+                        ctx.arrowhead_size
+                    },
+                );
+                let Some((block, tip)) = block.zip(line.points.first().map(|p| xy(*p))) else {
+                    continue;
+                };
+                // An arrowhead block is drawn one unit long, its tip at the origin, pointing +X.
+                let next = line.points.get(1).unwrap_or(&root.connection_point);
+                let turn = (tip.y - next.y).atan2(tip.x - next.x);
+                let place = Affine2d::from_insert(tip, Point::ZERO, size, size, turn);
+                self.place_block(block, place, &mut parts);
+            }
+        }
+        if let Some(block) = ctx.block_content_handle.filter(|_| ctx.has_block_contents) {
+            let (at, scale) = (xy(ctx.block_content_location), ctx.block_content_scale.x);
+            let place = Affine2d::from_insert(at, Point::ZERO, scale, scale, ctx.block_rotation);
+            self.place_block(block, place, &mut parts);
+            // Each attribute of the block shows the value this multileader has for it.
+            for attr in &m.block_attributes {
+                let def = attr.attribute_definition_handle;
+                if let Some(EntityType::AttributeDefinition(def)) =
+                    def.and_then(|h| self.doc.get_entity(h))
+                {
+                    let shown = AttributeEntity::from_definition(def, Some(attr.text.clone()));
+                    parts.extend(placed(attribute_kind(&shown), place));
+                }
+            }
+        }
+        let text = ctx.has_text_contents.then(|| EntityKind::Text {
+            pos: xy(ctx.text_location),
+            height: ctx.text_height,
+            rotation: ctx.text_rotation,
+            align: TextAlign {
+                h_align: 0,
+                v_align: 3,
+            },
+            content: SmolStr::new(parse_mtext(&ctx.text_string, true).to_plain_text()),
+            is_mtext: true,
+            text_style: None,
+        });
+        parts.extend(text.clone());
+        (!parts.is_empty()).then(|| EntityKind::MultiLeader {
+            text: text.map(Box::new),
+            parts: parts.into(),
+        })
+    }
+
+    /// Add what the block record `handle` draws, as the similarity `place` puts it, to `parts`.
+    fn place_block(&mut self, handle: Handle, place: Affine2d, parts: &mut Vec<EntityKind>) {
+        let doc = self.doc;
+        let Some(block) = doc.block_records.iter().find(|b| b.handle == handle) else {
+            return;
+        };
+        // A multileader in the block of a multileader could be one that is drawn with it.
+        let drawn = doc.entities_in_block(&block.name);
+        for e in drawn.filter(|e| !matches!(e, EntityType::MultiLeader(_))) {
+            parts.extend(self.kind(e).and_then(|kind| placed(kind, place)));
+        }
+    }
+
+    /// A multiline as one entity: measured as the path through its vertices, and drawn as the
+    /// lines of its style with their breaks, joints, and caps. `None` for less than two vertices.
+    fn mline_kind(&self, m: &MLine) -> Option<EntityKind> {
+        let (verts, n) = (&m.vertices, m.vertices.len());
+        if n < 2 {
+            return None;
+        }
+        let style = match m.style_handle.and_then(|h| self.doc.objects.get(&h)) {
+            Some(ObjectType::MLineStyle(style)) => Some(style),
+            _ => self.doc.objects.values().find_map(|o| match o {
+                ObjectType::MLineStyle(s) if s.name.eq_ignore_ascii_case(&m.style_name) => Some(s),
+                _ => None,
+            }),
+        };
+        // Without its style, a multiline is drawn as Standard: a line half a unit to each side.
+        let offsets: Vec<f64> = match style {
+            Some(style) if !style.elements.is_empty() => {
+                style.elements.iter().map(|e| e.offset).collect()
+            }
+            _ => vec![0.5, -0.5],
+        };
+        // The lines from the leftmost of the path to the rightmost.
+        let mut order: Vec<usize> = (0..offsets.len()).collect();
+        order.sort_by(|&a, &b| offsets[b].total_cmp(&offsets[a]));
+        let (top, bottom) = (order[0], order[order.len() - 1]);
+        let shift = match m.justification {
+            MLineJustification::Top => -offsets[top],
+            MLineJustification::Zero => 0.0,
+            MLineJustification::Bottom => -offsets[bottom],
+        };
+        // Where the line `e` passes the vertex `i`: along the miter, as far as the file says, or
+        // as far as takes it to its offset from the path.
+        let at = |i: usize, e: usize| {
+            let v = &verts[i];
+            let (pos, miter, dir) = (xy(v.position), xy(v.miter), xy(v.direction));
+            let stored = v.segments.get(e).and_then(|s| s.parameters.first());
+            let along = stored.copied().unwrap_or_else(|| {
+                let across = miter.y * dir.x - miter.x * dir.y;
+                let across = if across.abs() > 1e-9 { across } else { 1.0 };
+                (offsets[e] + shift) * m.scale_factor / across
+            });
+            Point::new(pos.x + miter.x * along, pos.y + miter.y * along)
+        };
+        let is_closed = m.flags.contains(MLineFlags::CLOSED);
+        let mut parts = Vec::new();
+        for e in 0..offsets.len() {
+            for (i, vert) in verts
+                .iter()
+                .enumerate()
+                .take(if is_closed { n } else { n - 1 })
+            {
+                let (a, b) = (at(i, e), at((i + 1) % n, e));
+                let len = a.dist(b);
+                let on =
+                    |t: f64| Point::new(a.x + (b.x - a.x) * t / len, a.y + (b.y - a.y) * t / len);
+                // After the miter come the lengths at which the line starts and stops in turn.
+                let cuts = vert.segments.get(e).and_then(|s| s.parameters.get(1..));
+                let cuts = cuts.filter(|cuts| !cuts.is_empty()).unwrap_or(&[0.0]);
+                for cut in cuts.chunks(2).filter(|_| len > 0.0) {
+                    let (from, to) = (cut[0], cut.get(1).map_or(len, |to| to.min(len)));
+                    if to > from {
+                        parts.push(EntityKind::Line {
+                            a: on(from),
+                            b: on(to),
+                        });
+                    }
+                }
+            }
+        }
+        let across = |i: usize| EntityKind::Line {
+            a: at(i, top),
+            b: at(i, bottom),
+        };
+        // An arc from the left of the path to its right bulges backwards when it turns left.
+        let arc = |i: usize, (left, right): (usize, usize), bulge: f64| {
+            EntityKind::polyline([(at(i, left), bulge), (at(i, right), 0.0)], false)
+        };
+        if let Some(flags) = style.map(|style| &style.flags) {
+            if flags.display_joints {
+                let joints = if is_closed { 0..n } else { 1..n - 1 };
+                parts.extend(joints.map(across));
+            }
+            let inner = (1..order.len() / 2).map(|k| (order[k], order[order.len() - 1 - k]));
+            let ends = [
+                (
+                    0,
+                    MLineFlags::NO_START_CAPS,
+                    1.0,
+                    flags.start_square_cap,
+                    flags.start_round_cap,
+                    flags.start_inner_arcs_cap,
+                ),
+                (
+                    n - 1,
+                    MLineFlags::NO_END_CAPS,
+                    -1.0,
+                    flags.end_square_cap,
+                    flags.end_round_cap,
+                    flags.end_inner_arcs_cap,
+                ),
+            ];
+            for (i, suppressed, bulge, square, round, inner_arcs) in ends {
+                if is_closed || m.flags.contains(suppressed) {
+                    continue;
+                }
+                parts.extend(square.then(|| across(i)));
+                parts.extend(round.then(|| arc(i, (top, bottom), bulge)));
+                parts.extend(
+                    inner
+                        .clone()
+                        .filter(|_| inner_arcs)
+                        .map(|pair| arc(i, pair, bulge)),
+                );
+            }
+        }
+        let path = verts.iter().map(|v| (xy(v.position), 0.0));
+        Some(EntityKind::MLine {
+            path: Box::new(EntityKind::polyline(path.collect::<Vec<_>>(), is_closed)),
+            parts: parts.into(),
+        })
+    }
+
+    /// A feature control frame as one entity: a box and a text for each cell of each row, and
+    /// one text of them all to search and compare. Its dimension style, which DXF names and DWG
+    /// refers to by handle, sets the text height and the gap around it. `None` for an empty one.
+    fn tolerance_kind(&self, t: &Tolerance) -> Option<EntityKind> {
+        let styles = &self.doc.dim_styles;
+        let style = (t.dimension_style_handle)
+            .and_then(|h| styles.iter().find(|s| s.handle == h))
+            .or_else(|| styles.get(&t.dimension_style_name));
+        let scale = style.map_or(1.0, |s| if s.dimscale > 0.0 { s.dimscale } else { 1.0 });
+        let height = style.map_or(t.text_height, |s| s.dimtxt) * scale;
+        let gap = style.map_or(t.dimension_gap, |s| s.dimgap.abs()) * scale;
+        let turn = t.direction.y.atan2(t.direction.x);
+        let place = Affine2d::from_insert(xy(t.insertion_point), Point::ZERO, 1.0, 1.0, turn);
+        let text = |pos: Point, h_align: u8, content: &str| EntityKind::Text {
+            pos: place.apply(pos),
+            height,
+            rotation: turn,
+            align: TextAlign {
+                h_align,
+                v_align: 2,
+            },
+            content: SmolStr::new(content),
+            is_mtext: false,
+            text_style: None,
+        };
+        // `^J` ends a row and `%%v` a cell; a cell left empty has no box.
+        let rows = t.text.split("^J").map(|row| {
+            let cells = row.split("%%v").map(decode_tolerance_cell);
+            cells.filter(|cell| !cell.is_empty()).collect::<Vec<_>>()
+        });
+        let rows: Vec<Vec<String>> = rows.filter(|row| !row.is_empty()).collect();
+        let row_height = height + 2.0 * gap;
+        let mut parts = Vec::new();
+        for (row, cells) in rows.iter().enumerate() {
+            let (top, mut left) = (row_height * (0.5 - row as f64), 0.0);
+            for cell in cells {
+                // A letter is about 0.8 of the text height wide, and a symbol 1.4.
+                let wide = cell.chars().map(|c| if c.is_ascii() { 0.8 } else { 1.4 });
+                let right = left + wide.sum::<f64>() * height + 2.0 * gap;
+                let corners = [
+                    (left, top),
+                    (right, top),
+                    (right, top - row_height),
+                    (left, top - row_height),
+                ];
+                let frame = corners.map(|(x, y)| (place.apply(Point::new(x, y)), 0.0));
+                parts.push(EntityKind::polyline(frame, true));
+                let middle = Point::new((left + right) / 2.0, top - row_height / 2.0);
+                parts.push(text(middle, 1, cell));
+                left = right;
+            }
+        }
+        let content: Vec<String> = rows.iter().map(|cells| cells.join(" ")).collect();
+        (!parts.is_empty()).then(|| EntityKind::Tolerance {
+            text: Box::new(text(Point::ZERO, 0, &content.join("\n"))),
+            parts: parts.into(),
+        })
+    }
+}
+
+/// `kind` as the similarity `m` places it, for the block of an arrowhead or of a multileader.
+/// `None` for what such a block is not drawn with: an INSERT, an image, a hatch with curved edges.
+fn placed(kind: EntityKind, m: Affine2d) -> Option<EntityKind> {
+    let (scale, turn) = (det(m).abs().sqrt(), m.c.atan2(m.a));
+    Some(match kind {
+        EntityKind::Line { a, b } => EntityKind::Line {
+            a: m.apply(a),
+            b: m.apply(b),
+        },
+        EntityKind::Polyline {
+            verts,
+            closed,
+            plinegen,
+            constant_width,
+            widths,
+        } => EntityKind::Polyline {
+            verts: verts
+                .iter()
+                .map(|&(p, bulge)| (m.apply(p), bulge))
+                .collect(),
+            closed,
+            plinegen,
+            constant_width: constant_width * scale,
+            widths: widths
+                .iter()
+                .map(|&(a, b)| (a * scale, b * scale))
+                .collect(),
+        },
+        EntityKind::Circle { center, radius } => EntityKind::Circle {
+            center: m.apply(center),
+            radius: radius * scale,
+        },
+        EntityKind::Arc {
+            center,
+            radius,
+            start_rad,
+            end_rad,
+        } => {
+            let (start_rad, end_rad) = ascending(start_rad + turn, end_rad + turn);
+            EntityKind::Arc {
+                center: m.apply(center),
+                radius: radius * scale,
+                start_rad,
+                end_rad,
+            }
+        }
+        EntityKind::Text {
+            pos,
+            height,
+            rotation,
+            align,
+            content,
+            is_mtext,
+            text_style,
+        } => EntityKind::Text {
+            pos: m.apply(pos),
+            height: height * scale,
+            rotation: rotation + turn,
+            align,
+            content,
+            is_mtext,
+            text_style,
+        },
+        EntityKind::Hatch {
+            style,
+            loops,
+            solid: true,
+            pattern,
+            ..
+        } if loops.iter().all(|l| l.edges.is_empty()) => {
+            let outline = |l: &HatchLoop| HatchLoop {
+                polyline: (l.polyline.as_ref()).map(|verts| {
+                    verts
+                        .iter()
+                        .map(|&(p, bulge)| (m.apply(p), bulge))
+                        .collect()
+                }),
+                ..l.clone()
+            };
+            EntityKind::Hatch {
+                style,
+                loops: loops.iter().map(outline).collect(),
+                solid: true,
+                pattern,
+                acadrust_area: None,
+                pattern_lines: Box::default(),
+                ocs: Affine2d::IDENTITY,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The text of one cell of a tolerance: each letter of a `{\Fgdt;...}` run as the symbol that
+/// the GDT font draws for it, and the rest as `TEXT` has it.
+fn decode_tolerance_cell(raw: &str) -> String {
+    const RUN: &str = "{\\fgdt;";
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.to_ascii_lowercase().find(RUN) {
+        out.push_str(&decode_cad_text(&rest[..start]));
+        let run = &rest[start + RUN.len()..];
+        let end = run.find('}').unwrap_or(run.len());
+        out.extend(run[..end].chars().map(gdt_symbol));
+        rest = run.get(end + 1..).unwrap_or("");
+    }
+    out.push_str(&decode_cad_text(rest));
+    out.trim().to_owned()
+}
+
+/// The symbol the GDT font has at a letter; any other character stays.
+fn gdt_symbol(letter: char) -> char {
+    const SYMBOLS: [char; 26] = [
+        '∠', '⊥', '⏥', '⌓', '○', '∥', '⌭', '↗', '⌯', '⌖', '⌒', 'Ⓛ', 'Ⓜ', '⌀', '□', 'Ⓟ', '℄', '◎',
+        'Ⓢ', '⌰', '⏤', '⌴', '⌵', '↧', '⌲', '⌳',
+    ];
+    match letter.to_ascii_lowercase() {
+        c @ 'a'..='z' => SYMBOLS[c as usize - 'a' as usize],
+        _ => letter,
     }
 }
 

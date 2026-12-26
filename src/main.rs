@@ -11,7 +11,7 @@ use cad::lint::{LintOptions, Severity, lint_drawing, load_lint_rules, write_lint
 use cad::markup::{load_markup, sidecar_path_for};
 use cad::model::{Drawing, Unit};
 use cad::pdf::{PageFit, PdfOptions, write_diff_pdf, write_drawing_pdf};
-use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
+use cad::plot_style::{PlotStyleSpec, load_plot_style_bytes};
 use cad::render::{PngOptions, RenderTheme, render_drawing_png, write_drawing_svg};
 use cad::report::{ReportOptions, write_diff_docx, write_inspection_docx, write_inspection_pdf};
 use cad::sanitize::{SanitizeOptions, write_sanitized};
@@ -103,7 +103,7 @@ enum Command {
         /// Page size for PDF export (a4|a3|letter[:landscape|:portrait]|WxHmm).
         #[arg(long, default_value = "a3", value_parser = parse_page_fit)]
         fit: PageFit,
-        /// Plot style: monochrome, grayscale, or the path of a .ctb table.
+        /// Plot style: monochrome, grayscale, or the path of a .ctb or .stb table.
         #[arg(long)]
         ctb: Option<String>,
     },
@@ -129,7 +129,7 @@ enum Command {
         #[arg(long, value_parser = parse_unit)]
         input_unit: Option<Unit>,
         /// Plot style of the PNG, on white paper: monochrome, grayscale, or the path of a .ctb
-        /// table.
+        /// or .stb table.
         #[arg(long)]
         ctb: Option<String>,
     },
@@ -180,7 +180,8 @@ enum Command {
         /// cad_export replaces a file of the same extension inside --root; cad_edit writes a new .dxf or .dwg.
         #[arg(long)]
         mcp_allow_write: bool,
-        /// Plot style the viewer starts with: monochrome, grayscale, or the path of a .ctb table.
+        /// Plot style the viewer starts with: monochrome, grayscale, or the path of a .ctb or .stb
+        /// table.
         #[arg(long)]
         ctb: Option<String>,
     },
@@ -537,8 +538,8 @@ fn main() -> Result<()> {
     }
 }
 
-/// What `--ctb` names: `monochrome`, `grayscale`, or the `.ctb` table at a path, under its file
-/// name.
+/// What `--ctb` names: `monochrome`, `grayscale`, or the `.ctb` or `.stb` table at a path, under
+/// its file name.
 fn cli_plot_style(ctb: &str) -> Result<(String, PlotStyleSpec)> {
     let builtin = match ctb {
         "monochrome" => Some(PlotStyleSpec::Monochrome),
@@ -551,7 +552,7 @@ fn cli_plot_style(ctb: &str) -> Result<(String, PlotStyleSpec)> {
     let bytes = std::fs::read(ctb).with_context(|| format!("cannot read {ctb}"))?;
     let name = Path::new(ctb).file_name().unwrap_or_default();
     let name = name.to_string_lossy().into_owned();
-    let table = load_ctb_bytes(&name, &bytes)?;
+    let table = load_plot_style_bytes(&name, &bytes)?;
     Ok((name, table))
 }
 

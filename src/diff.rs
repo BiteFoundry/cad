@@ -237,9 +237,13 @@ fn collect_leaves(
     let to_unit = Affine2d::from_insert(Point::ZERO, Point::ZERO, scale, scale, 0.0);
     let mut out = Vec::new();
     walk_all_leaves(drawing, &mut |v| {
-        // Masks and images are not drawn geometry: they never count as a change.
+        // Masks and images are not drawn geometry: they never count as a change. Neither does a
+        // multileader without text, which has nothing to be compared by.
+        let Some(logical) = v.entity.kind.logical() else {
+            return;
+        };
         if matches!(
-            v.entity.kind,
+            logical,
             EntityKind::Wipeout { .. } | EntityKind::RasterImage { .. }
         ) {
             return;
@@ -253,7 +257,7 @@ fn collect_leaves(
         };
         let next_layer = layers.len() as u32;
         out.push(Leaf {
-            shape: Shape::new(&v.entity.kind, xform, joint),
+            shape: Shape::new(logical, xform, joint),
             layer: *layers.entry(v.style.layer.clone()).or_insert(next_layer),
             leaf: DiffLeaf {
                 key: v.key,
@@ -475,13 +479,13 @@ struct TextLeaf<'a> {
 impl<'a> TextLeaf<'a> {
     /// `None` for other entities. `dimensions` are the `*D` inserts of the leaf's drawing.
     fn new(leaf: &'a DiffLeaf, dimensions: &HashSet<u64>) -> Option<Self> {
-        let EntityKind::Text {
+        let Some(EntityKind::Text {
             pos,
             height,
             content,
             is_mtext,
             ..
-        } = &leaf.kind
+        }) = leaf.kind.logical()
         else {
             return None;
         };
@@ -709,7 +713,13 @@ impl Shape {
                     content: content.into(),
                 })
             }
+            EntityKind::Point { pos, .. } => Self::Line(xform.apply(*pos), xform.apply(*pos)),
             EntityKind::Insert { .. } => unreachable!("walk_all_leaves expands inserts"),
+            EntityKind::MultiLeader { .. }
+            | EntityKind::MLine { .. }
+            | EntityKind::Tolerance { .. } => {
+                unreachable!("compared as the text or the path they stand for")
+            }
             EntityKind::Wipeout { .. } | EntityKind::RasterImage { .. } => {
                 unreachable!("masks and images are left out of the leaves")
             }

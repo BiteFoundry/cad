@@ -253,7 +253,8 @@ impl<'a> Space<'a, '_> {
         }
         let from_title_block = path.iter().any(|(h, _, _)| self.title_inserts.contains(h));
         let world = |p: &Point| leaf.xform.apply(*p);
-        match &leaf.entity.kind {
+        // A multileader and a tolerance are read as their text.
+        match leaf.entity.kind.logical().unwrap_or(&leaf.entity.kind) {
             EntityKind::Text {
                 pos,
                 height,

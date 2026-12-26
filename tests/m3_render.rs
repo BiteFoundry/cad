@@ -96,6 +96,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
             on,
             frozen: false,
             linetype_id: None,
+            plot_style: None,
         };
         d.layers.insert(name, def);
     }
@@ -112,6 +113,7 @@ fn drawing_of(layers: &[(&str, bool)], entities: Vec<(&str, Rgba, EntityKind)>) 
                 linetype: LineTypeSpec::Resolved(ResolvedLineType::Solid),
                 linetype_id: None,
                 linetype_scale: 1.0,
+                ..RawStyle::default()
             },
             visible: true,
             kind,
@@ -139,6 +141,7 @@ fn diff_leaf(layer: &str, kind: EntityKind) -> DiffLeaf {
             visible: true,
             linetype_id: None,
             linetype_scale: 1.0,
+            plot_style: None,
         },
     }
 }

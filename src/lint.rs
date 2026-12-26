@@ -297,7 +297,7 @@ fn check_text(
     leaf: &VisitedLeaf,
     is_attrib: bool,
 ) {
-    let EntityKind::Text { content, .. } = &leaf.entity.kind else {
+    let Some(EntityKind::Text { content, .. }) = leaf.entity.kind.logical() else {
         return;
     };
     let shown = content.trim();

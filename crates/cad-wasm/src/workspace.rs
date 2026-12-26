@@ -18,7 +18,7 @@ use cad::markup::{
     validate_relative_photo_path,
 };
 use cad::model::{FileError, Unit};
-use cad::plot_style::{PlotStyleSpec, load_ctb_bytes};
+use cad::plot_style::{PlotStyleSpec, load_plot_style_bytes};
 use cad::report::{ReportLang, ReportOptions};
 use cad::spatial::{Aabb, Point};
 use cad::workspace::{
@@ -124,7 +124,7 @@ pub struct MemWorkspace {
     markups: HashMap<String, Vec<u8>>,
     /// The stored JPEG of each field photo, by `(storage_key, file name)`.
     photos: HashMap<(String, String), Vec<u8>>,
-    /// The `.ctb` tables by file name: registered, or sent with a folder.
+    /// The `.ctb` and `.stb` tables by file name: registered, or sent with a folder.
     plot_styles: HashMap<String, PlotStyleSpec>,
 }
 
@@ -258,11 +258,12 @@ impl MemWorkspace {
         cad::fonts::register_font_bytes(bytes).map_err(bad_request)
     }
 
-    /// `POST /api/plot-style`: keep a `.ctb` table under its file name, which `plot_style` then
+    /// `POST /api/plot-style`: keep a `.ctb` or `.stb` table under its file name, which `plot_style` then
     /// names for a viewport or an export.
     pub fn register_plot_style(&mut self, name: &str, bytes: &[u8]) -> MemResult<Value> {
         let name = sanitize_name(name, "plot.ctb");
-        let table = load_ctb_bytes(&name, bytes).map_err(|e| bad_request(format!("{e:#}")))?;
+        let table =
+            load_plot_style_bytes(&name, bytes).map_err(|e| bad_request(format!("{e:#}")))?;
         self.plot_styles.insert(name.clone(), table);
         let mut names: Vec<&String> = self.plot_styles.keys().collect();
         names.sort_unstable();

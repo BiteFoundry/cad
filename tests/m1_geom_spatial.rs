@@ -90,6 +90,7 @@ fn layer(d: &mut Drawing, name: &str, color: Rgba, on: bool) {
         on,
         frozen: false,
         linetype_id: None,
+        plot_style: None,
     };
     d.layers.insert(name.into(), def);
 }
@@ -751,6 +752,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
         linetype: LineTypeSpec::ByBlock,
         linetype_id: None,
         linetype_scale: 1.0,
+        plot_style: PlotStyleBinding::ByBlock,
     };
     let seg = |handle, style: RawStyle| CadEntity {
         handle,
@@ -798,6 +800,7 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
                     linetype: LineTypeSpec::Resolved(ResolvedLineType::Hidden),
                     linetype_id: None,
                     linetype_scale: 1.0,
+                    plot_style: PlotStyleBinding::Named("Heavy".into()),
                 },
                 visible: true,
                 kind: insert(1, Point::ZERO),
@@ -808,42 +811,54 @@ fn layer_zero_and_by_block_inherit_through_two_blocks() {
     layer(&mut d, "WALL", green, true);
     layer(&mut d, "PIPE", Rgba::BLACK, false);
     d.layers.get_mut("WALL").unwrap().aci = Some(3);
+    d.layers.get_mut("WALL").unwrap().plot_style = Some("Thin".into());
     // The color index goes where the color goes: ByBlock from the INSERT, ByLayer from the layer.
-    let style = |layer: &str, (rgba, aci), lineweight_mm, linetype, visible| EffectiveStyle {
-        layer: layer.into(),
-        rgba,
-        aci,
-        lineweight_mm,
-        linetype,
-        visible,
-        linetype_id: None,
-        linetype_scale: 1.0,
-    };
+    // So does the named plot style, which a top-level ByBlock and a layer without one leave out.
+    let style =
+        |layer: &str, (rgba, aci), lineweight_mm, linetype, (visible, plot): (_, Option<&str>)| {
+            EffectiveStyle {
+                layer: layer.into(),
+                rgba,
+                aci,
+                lineweight_mm,
+                linetype,
+                visible,
+                linetype_id: None,
+                linetype_scale: 1.0,
+                plot_style: plot.map(Into::into),
+            }
+        };
     let styles: Vec<_> = all_leaves(&d).into_iter().map(|l| l.style).collect();
     assert_eq!(
         styles,
         [
-            style("WALL", (red, Some(1)), 0.7, ResolvedLineType::Hidden, true),
+            style(
+                "WALL",
+                (red, Some(1)),
+                0.7,
+                ResolvedLineType::Hidden,
+                (true, Some("Heavy"))
+            ),
             style(
                 "WALL",
                 (green, Some(3)),
                 0.5,
                 ResolvedLineType::Center,
-                true
+                (true, Some("Thin"))
             ),
             style(
                 "PIPE",
                 (Rgba::BLACK, None),
                 0.5,
                 ResolvedLineType::Center,
-                false
+                (false, None)
             ),
             style(
                 "0",
                 (Rgba::WHITE, Some(7)),
                 0.25,
                 ResolvedLineType::Solid,
-                true
+                (true, None)
             ),
         ]
     );

@@ -25,7 +25,7 @@ use crate::model::{
     Drawing, EffectiveStyle, EntityKind, LayerDef, LayoutSpace, ResolvedLineType, Unit,
 };
 use crate::pdf::{PdfOptions, diff_pdf_bytes, drawing_pdf_bytes, layout_pdf_bytes};
-use crate::plot_style::{PlotStyleSpec, load_ctb_bytes};
+use crate::plot_style::{PlotStyleSpec, load_plot_style_bytes};
 use crate::render::{
     ViewportQuery, pack_diff_viewport_cadv, pack_drawing_viewport_cadv, pack_layout_viewport_cadv,
 };
@@ -65,7 +65,7 @@ pub struct Visibility {
 }
 
 /// The plot style a request names: none when left out, empty, or `none`; `monochrome`;
-/// `grayscale`; or one of the `uploaded` `.ctb` tables by its file name.
+/// `grayscale`; or one of the `uploaded` `.ctb` or `.stb` tables by its file name.
 pub fn resolve_plot_style(
     param: Option<&str>,
     uploaded: &HashMap<String, PlotStyleSpec>,
@@ -388,7 +388,9 @@ pub fn info_json(
         "layers": layers.collect::<Vec<_>>(),
         "linetypes": linetype_names(None),
         "takeoff": takeoff,
-        "default_ctb": default_ctb(drawing),
+        // Both name the table, a `.ctb` or a `.stb`: `default_ctb` is the key before v0.18.
+        "default_ctb": default_plot_style(drawing),
+        "default_plot_style": default_plot_style(drawing),
         "unresolved_xrefs": drawing.unresolved_xrefs.iter().map(|xref| {
             json!({ "block": xref.block, "path": xref.path })
         }).collect::<Vec<_>>(),
@@ -410,15 +412,19 @@ pub fn info_json(
     info
 }
 
-/// The `.ctb` table that the first layout to name one plots with.
-fn default_ctb(drawing: &Drawing) -> Option<&SmolStr> {
+/// The `.ctb` or `.stb` table that the first layout to name one plots with.
+fn default_plot_style(drawing: &Drawing) -> Option<&SmolStr> {
     let sheets = drawing
         .layouts
         .iter()
         .filter_map(|l| l.plot_style_sheet.as_ref());
-    sheets
-        .into_iter()
-        .find(|sheet| sheet.to_ascii_lowercase().ends_with(".ctb"))
+    sheets.into_iter().find(|sheet| is_plot_style_name(sheet))
+}
+
+/// True for the name of a color-based (`.ctb`) or a named (`.stb`) plot style table.
+fn is_plot_style_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ctb") || lower.ends_with(".stb")
 }
 
 /// Where Model Space shows each raster image, through the INSERTs around it: `id` is what
@@ -560,6 +566,8 @@ struct Hit<'a> {
     status: Option<DiffStatus>,
     /// What [`edit_pick_handle`] makes of a leaf of the drawing itself.
     edit_handle: Option<u64>,
+    /// The INSERTs a leaf of the drawing itself is under, outermost first.
+    instance_path: Vec<(u64, u16, u16)>,
 }
 
 impl<'a> Hit<'a> {
@@ -588,6 +596,7 @@ impl<'a> Hit<'a> {
             layer: leaf.style.layer,
             bbox,
             status: None,
+            instance_path: leaf.key.instance_path,
         }
     }
 }
@@ -651,6 +660,7 @@ pub fn pick_entity(
                         bbox: leaf.world_bbox,
                         status: Some(item.status),
                         edit_handle: None,
+                        instance_path: Vec::new(),
                     });
                 }
             }
@@ -675,7 +685,7 @@ pub fn pick_entity(
         "distance": hit.distance,
         "bbox": bbox_json(hit.bbox),
     });
-    if let EntityKind::Text { content, .. } = hit.kind {
+    if let Some(EntityKind::Text { content, .. }) = hit.kind.logical() {
         json["text"] = json!(content);
     }
     if let Some(status) = hit.status {
@@ -684,6 +694,15 @@ pub fn pick_entity(
     // In Model Space, where the hit can be edited: a hit inside a block names its INSERT.
     if let Some(handle) = hit.edit_handle.filter(|_| layout.is_none()) {
         json["edit_handle"] = json!(format!("{handle:X}"));
+    }
+    // What the dynamic block shows for the INSERT the hit is under: the outermost one, whose
+    // handle is the drawing's own even where the hit is inside an XREF.
+    let owner = hit.instance_path.first().map(|(insert, ..)| insert);
+    if let Some(props) = owner.and_then(|insert| tab.drawing.dynamic_props.get(insert)) {
+        let props = props
+            .iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }));
+        json["dynamic_props"] = props.collect();
     }
     // In drawing units; a hatch has no length and an open curve no area.
     let length = geom::entity_length(hit.kind, hit.xform);
@@ -869,8 +888,8 @@ pub fn query_entities(drawing: &Drawing, filter: &EntityQuery) -> Value {
     let mut entities = Vec::new();
     let mut visit = |leaf: VisitedLeaf| {
         let kind = &leaf.entity.kind;
-        let text = match kind {
-            EntityKind::Text { content, .. } => Some(content),
+        let text = match kind.logical() {
+            Some(EntityKind::Text { content, .. }) => Some(content),
             _ => None,
         };
         let on_layer = |layer: &String| leaf.style.layer.eq_ignore_ascii_case(layer);
@@ -1046,7 +1065,7 @@ pub fn sanitize_name(raw: &str, fallback: &str) -> String {
 /// A plot style table, an SHX font, or an image that a folder holds beside its drawings.
 pub fn is_sidecar_name(name: &str) -> bool {
     let extension = Path::new(name).extension().and_then(|e| e.to_str());
-    let sidecars = ["ctb", "shx", "png", "jpg", "jpeg"];
+    let sidecars = ["ctb", "stb", "shx", "png", "jpg", "jpeg"];
     extension.is_some_and(|e| {
         sidecars
             .iter()
@@ -1154,8 +1173,8 @@ pub fn load_drawing_in_scope(
     crate::load::load_drawing_bytes_with_resolver(&name, &bytes, input_unit, &mut resolve)
 }
 
-/// Take up the sidecar `name` of a folder: an `.shx` font is registered, and a `.ctb` table is
-/// returned with its file name. `None` for any other file, and for one that is not what its
+/// Take up the sidecar `name` of a folder: an `.shx` font is registered, and a `.ctb` or `.stb`
+/// table is returned with its file name. `None` for any other file, and for one that is not what its
 /// extension says.
 pub fn register_sidecar(name: &str, bytes: &[u8]) -> Option<(String, PlotStyleSpec)> {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -1164,27 +1183,24 @@ pub fn register_sidecar(name: &str, bytes: &[u8]) -> Option<(String, PlotStyleSp
         // A file that is no font is passed over, as a text without its font is drawn anyway.
         let _ = crate::shx::register_shx_bytes(leaf, bytes);
     }
-    let table = lower
-        .ends_with(".ctb")
-        .then(|| load_ctb_bytes(leaf, bytes).ok());
+    let table = is_plot_style_name(leaf).then(|| load_plot_style_bytes(leaf, bytes).ok());
     Some((leaf.to_owned(), table??))
 }
 
-/// [`register_sidecar`] for the `.shx` and `.ctb` files in `dir`.
+/// [`register_sidecar`] for the `.shx`, `.ctb`, and `.stb` files in `dir`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_dir_sidecars(dir: &Path) -> Vec<(String, PlotStyleSpec)> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     let tables = files.filter_map(|file| {
         let name = file.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
-        let is_sidecar = lower.ends_with(".shx") || lower.ends_with(".ctb");
+        let is_sidecar = name.to_ascii_lowercase().ends_with(".shx") || is_plot_style_name(&name);
         let bytes = is_sidecar.then(|| std::fs::read(file.path()).ok())??;
         register_sidecar(&name, &bytes)
     });
     tables.collect()
 }
 
-/// Name the `.ctb` tables of a workspace as `plot_styles` and the registered SHX fonts as
+/// Name the plot style tables of a workspace as `plot_styles` and the registered SHX fonts as
 /// `shx_fonts` in its `/api/workspace` answer. Each is left out while there is none, so that a
 /// workspace without them answers as it did before v0.15.
 pub fn add_sidecar_lists(workspace: &mut Value, plot_styles: &HashMap<String, PlotStyleSpec>) {

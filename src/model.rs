@@ -134,6 +134,15 @@ pub enum LineTypeSpec {
     Resolved(ResolvedLineType),
 }
 
+/// The named plot style an entity is plotted with, which a `.stb` table is looked up by.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PlotStyleBinding {
+    #[default]
+    ByLayer,
+    ByBlock,
+    Named(SmolStr),
+}
+
 /// Raw style attributes on an entity before `Layer 0` / `ByBlock` inheritance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawStyle {
@@ -147,6 +156,7 @@ pub struct RawStyle {
     pub linetype_id: LinetypeId,
     /// `$LTSCALE` times the linetype scale of the entity.
     pub linetype_scale: f64,
+    pub plot_style: PlotStyleBinding,
 }
 
 impl Default for RawStyle {
@@ -159,6 +169,7 @@ impl Default for RawStyle {
             linetype: LineTypeSpec::ByLayer,
             linetype_id: None,
             linetype_scale: 1.0,
+            plot_style: PlotStyleBinding::ByLayer,
         }
     }
 }
@@ -176,6 +187,8 @@ pub struct EffectiveStyle {
     /// The dash pattern that is drawn in place of `linetype`, at `linetype_scale`.
     pub linetype_id: LinetypeId,
     pub linetype_scale: f64,
+    /// The named plot style a `.stb` table is looked up by; `None` in a drawing without any.
+    pub plot_style: Option<SmolStr>,
     pub visible: bool,
 }
 
@@ -188,6 +201,8 @@ pub struct LayerDef {
     pub lineweight_mm: f32,
     pub linetype: ResolvedLineType,
     pub linetype_id: LinetypeId,
+    /// The named plot style of the layer.
+    pub plot_style: Option<SmolStr>,
     pub on: bool,
     pub frozen: bool,
 }
@@ -347,9 +362,69 @@ pub enum EntityKind {
         col_spacing: f64,
         row_spacing: f64,
     },
+    /// One multileader. It is searched and compared as `text`, a `Text`, when it has one, and
+    /// drawn as `parts`: its leader lines, arrowheads, landings, block, and that text.
+    MultiLeader {
+        text: Option<Box<EntityKind>>,
+        parts: Box<[EntityKind]>,
+    },
+    /// One multiline. It is measured and compared as `path`, the `Polyline` through its
+    /// vertices, and drawn as `parts`: the lines of its style, its joints, and its caps.
+    MLine {
+        path: Box<EntityKind>,
+        parts: Box<[EntityKind]>,
+    },
+    /// One feature control frame. It is searched and compared as `text`, a `Text` of its rows
+    /// with a space between cells, and drawn as `parts`: its frame and the text of each cell.
+    Tolerance {
+        text: Box<EntityKind>,
+        parts: Box<[EntityKind]>,
+    },
+    /// A point, drawn as the `$PDMODE` figure of the drawing turned by `rotation`. It has no
+    /// length or area, and is seen however far the view is zoomed out.
+    Point {
+        pos: Point,
+        rotation: f64,
+    },
+}
+
+/// An `XLINE` or a `RAY`: `origin + t * dir` for every `t`, or for `t >= 0`. It is drawn up to the
+/// edge of whatever shows it, and is no part of the bounds, the quantities, a search, or a Diff.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InfiniteLine {
+    pub handle: u64,
+    pub style: RawStyle,
+    pub visible: bool,
+    pub origin: Point,
+    pub dir: Point,
+    pub infinite_both: bool,
 }
 
 impl EntityKind {
+    /// What it is searched, measured, and compared as: itself, but for a multileader, a
+    /// multiline, and a tolerance, which stand for one text or one path whatever they draw.
+    /// `None` for a multileader without text.
+    pub fn logical(&self) -> Option<&Self> {
+        match self {
+            Self::MultiLeader { text, .. } => text.as_deref(),
+            Self::MLine { path: logical, .. } | Self::Tolerance { text: logical, .. } => {
+                Some(logical)
+            }
+            _ => Some(self),
+        }
+    }
+
+    /// What is drawn for it: itself, but for the parts of a multileader, a multiline, and a
+    /// tolerance.
+    pub fn drawn(&self) -> &[Self] {
+        match self {
+            Self::MultiLeader { parts, .. }
+            | Self::MLine { parts, .. }
+            | Self::Tolerance { parts, .. } => parts,
+            _ => std::slice::from_ref(self),
+        }
+    }
+
     /// A polyline of plain `verts`: no width, and a dash pattern that restarts at each vertex.
     pub fn polyline(verts: impl Into<Box<[(Point, f64)]>>, closed: bool) -> Self {
         Self::Polyline {
@@ -383,6 +458,10 @@ impl EntityKind {
             Self::Wipeout { .. } => "WIPEOUT",
             Self::RasterImage { .. } => "IMAGE",
             Self::Insert { .. } => "INSERT",
+            Self::MultiLeader { .. } => "MULTILEADER",
+            Self::MLine { .. } => "MLINE",
+            Self::Tolerance { .. } => "TOLERANCE",
+            Self::Point { .. } => "POINT",
         }
     }
 }
@@ -405,6 +484,10 @@ pub struct BlockDef {
     pub bvh: FlatBvh,
     /// True when `entities` are in the order of a `SORTENTSTABLE`, here or in a block it inserts.
     pub has_draworder: bool,
+    /// The XLINEs and RAYs of the block, in drawing order.
+    pub infinite_entities: Vec<InfiniteLine>,
+    /// True when the block has XLINEs or RAYs, or inserts a block that does.
+    pub has_infinite: bool,
 }
 
 /// Attribute values of one `INSERT` placed directly in Model Space or a Paper Space layout.
@@ -514,6 +597,8 @@ pub struct LayoutSpace {
     pub plot_style_sheet: Option<SmolStr>,
     /// As [`BlockDef::has_draworder`].
     pub has_draworder: bool,
+    /// As [`BlockDef::infinite_entities`].
+    pub infinite_entities: Vec<InfiniteLine>,
 }
 
 impl LayoutSpace {
@@ -553,6 +638,16 @@ pub struct Drawing {
     pub linetypes: Vec<LinetypeDef>,
     /// As [`BlockDef::has_draworder`], for Model Space.
     pub has_draworder: bool,
+    /// As [`BlockDef::infinite_entities`], for Model Space.
+    pub infinite_entities: Vec<InfiniteLine>,
+    /// `$PDMODE`: the figure a point is drawn as.
+    pub point_display_mode: i16,
+    /// `$PDSIZE`: the size of that figure in drawing units; 0 for 5 % of the height of the view,
+    /// and a negative size for that percentage of it.
+    pub point_display_size: f64,
+    /// The properties a dynamic block shows for each INSERT of it, by the handle of the INSERT,
+    /// as `(name, value)`. The INSERTs of an XREF are left out.
+    pub dynamic_props: BTreeMap<u64, Box<[(SmolStr, SmolStr)]>>,
 }
 
 impl Drawing {
@@ -582,6 +677,10 @@ impl Drawing {
             unresolved_images: Vec::new(),
             linetypes: Vec::new(),
             has_draworder: false,
+            infinite_entities: Vec::new(),
+            point_display_mode: 0,
+            point_display_size: 0.0,
+            dynamic_props: BTreeMap::new(),
         }
     }
 

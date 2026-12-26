@@ -648,6 +648,12 @@ fn text_corners(
 
 /// Visit the transformed boundary of a leaf entity; `Insert` has none.
 fn for_each_seg(kind: &EntityKind, xform: Affine2d, visit: &mut impl FnMut(Seg)) {
+    // A multileader, a multiline, and a tolerance are bounded and picked by what they draw.
+    if let [first, ..] = kind.drawn()
+        && !std::ptr::eq(first, kind)
+    {
+        return (kind.drawn().iter()).for_each(|part| for_each_seg(part, xform, visit));
+    }
     let mut emit = |s: Seg| visit(s.transform(xform));
     match kind {
         EntityKind::Line { a, b } => emit(Seg::Line(*a, *b)),
@@ -733,7 +739,11 @@ fn for_each_seg(kind: &EntityKind, xform: Affine2d, visit: &mut impl FnMut(Seg))
                 closed_ring(&frame).for_each(emit);
             }
         },
-        EntityKind::Insert { .. } => {}
+        EntityKind::Point { pos, .. } => emit(Seg::Line(*pos, *pos)),
+        EntityKind::Insert { .. }
+        | EntityKind::MultiLeader { .. }
+        | EntityKind::MLine { .. }
+        | EntityKind::Tolerance { .. } => {}
     }
 }
 
@@ -809,15 +819,19 @@ pub fn ellipse_arc_length(major_axis: Point, ratio: f64, start_param: f64, end_p
     ArcSeg::ellipse(Point::ZERO, major_axis, ratio, start_param, sweep).length()
 }
 
-/// World length of a transformed curve; 0 for `Hatch`, `Text`, `Wipeout`, `RasterImage`, and
-/// `Insert`.
+/// World length of a transformed curve; 0 for `Hatch`, `Text`, `Wipeout`, `RasterImage`,
+/// `Point`, and `Insert`. A multiline has the length of its path, not of the lines it draws.
 pub fn entity_length(kind: &EntityKind, xform: Affine2d) -> f64 {
+    let Some(kind) = kind.logical() else {
+        return 0.0;
+    };
     let is_curve = !matches!(
         kind,
         EntityKind::Hatch { .. }
             | EntityKind::Text { .. }
             | EntityKind::Wipeout { .. }
             | EntityKind::RasterImage { .. }
+            | EntityKind::Point { .. }
     );
     let mut total = 0.0;
     if is_curve {
@@ -1190,10 +1204,8 @@ pub fn select_hatch_loops(style: HatchStyle, loops: &[HatchLoop]) -> Vec<usize> 
         .collect()
 }
 
-/// Part of the segment `a`-`b` inside `r` (Liang-Barsky).
-pub(crate) fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)> {
-    let d = Point::new(b.x - a.x, b.y - a.y);
-    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+/// The parameters between `from` and `to` at which `a + t * d` is inside `r` (Liang-Barsky).
+fn clip_params(a: Point, d: Point, mut from: f64, mut to: f64, r: Aabb) -> Option<(f64, f64)> {
     for (d, lo, hi) in [
         (d.x, r.min_x - a.x, r.max_x - a.x),
         (d.y, r.min_y - a.y, r.max_y - a.y),
@@ -1211,13 +1223,37 @@ pub(crate) fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)
         };
         (from, to) = (from.max(enter), to.min(leave));
     }
+    (from <= to).then_some((from, to))
+}
+
+/// Part of the segment `a`-`b` inside `r`.
+pub(crate) fn clip_segment(a: Point, b: Point, r: Aabb) -> Option<(Point, Point)> {
+    let d = Point::new(b.x - a.x, b.y - a.y);
+    let (from, to) = clip_params(a, d, 0.0, 1.0, r)?;
     let at = |t: f64| Point::new(a.x + t * d.x, a.y + t * d.y);
-    (from <= to).then(|| {
-        (
-            if from > 0.0 { at(from) } else { a },
-            if to < 1.0 { at(to) } else { b },
-        )
-    })
+    Some((
+        if from > 0.0 { at(from) } else { a },
+        if to < 1.0 { at(to) } else { b },
+    ))
+}
+
+/// Part of an `XLINE` or a `RAY` inside the finite `r`: of `origin + t * dir` for every `t`
+/// when `infinite_both`, and for `t >= 0` otherwise. `None` for one that misses `r` or has no
+/// direction.
+pub fn clip_infinite(
+    origin: Point,
+    dir: Point,
+    infinite_both: bool,
+    r: Aabb,
+) -> Option<(Point, Point)> {
+    let from = if infinite_both {
+        f64::NEG_INFINITY
+    } else {
+        0.0
+    };
+    let (from, to) = clip_params(origin, dir, from, f64::INFINITY, r)?;
+    let at = |t: f64| Point::new(origin.x + t * dir.x, origin.y + t * dir.y);
+    (from.is_finite() && to.is_finite()).then(|| (at(from), at(to)))
 }
 
 /// True when the center of `bbox` lies inside (or on the boundary of) `clip`.

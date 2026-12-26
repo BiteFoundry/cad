@@ -91,7 +91,7 @@ pub fn grep_drawing(file_label: &str, drawing: &Drawing, query: &str) -> GrepRep
 fn drawing_texts(file_label: &str, drawing: &Drawing, needle: &str) -> Vec<GrepMatch> {
     let mut found = Vec::new();
     let mut visit = |layout: &SmolStr, leaf: VisitedLeaf| {
-        if let EntityKind::Text { pos, content, .. } = &leaf.entity.kind
+        if let Some(EntityKind::Text { pos, content, .. }) = leaf.entity.kind.logical()
             && content.to_lowercase().contains(needle)
         {
             let at = leaf.xform.apply(*pos);

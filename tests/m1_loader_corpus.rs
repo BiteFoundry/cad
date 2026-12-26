@@ -16,15 +16,15 @@ use serde_json::json;
 /// `(fixture, model-space entities loaded, block definitions)`.
 const CORPUS: [(&str, usize, usize); 19] = [
     ("local/sample-bridge-pier.dxf", 135, 0),
-    ("open/acadsharp-mit/sample_AC1015.dwg", 144, 23),
-    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 144, 23),
-    ("open/acadsharp-mit/sample_AC1018.dwg", 144, 23),
-    ("open/acadsharp-mit/sample_AC1021.dwg", 144, 23),
-    ("open/acadsharp-mit/sample_AC1024.dwg", 144, 23),
-    ("open/acadsharp-mit/sample_AC1027.dwg", 144, 23),
-    ("open/acadsharp-mit/sample_AC1032.dwg", 144, 23),
-    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 144, 23),
-    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 144, 23),
+    ("open/acadsharp-mit/sample_AC1015.dwg", 156, 23),
+    ("open/acadsharp-mit/sample_AC1015_ascii.dxf", 156, 23),
+    ("open/acadsharp-mit/sample_AC1018.dwg", 156, 23),
+    ("open/acadsharp-mit/sample_AC1021.dwg", 156, 23),
+    ("open/acadsharp-mit/sample_AC1024.dwg", 156, 23),
+    ("open/acadsharp-mit/sample_AC1027.dwg", 156, 23),
+    ("open/acadsharp-mit/sample_AC1032.dwg", 156, 23),
+    ("open/acadsharp-mit/sample_AC1032_ascii.dxf", 156, 23),
+    ("open/acadsharp-mit/sample_AC1032_binary.dxf", 156, 23),
     ("open/contoso-cc0/Ground.dwg", 25_569, 74),
     ("open/contoso-cc0/Level_2.dwg", 17_090, 30),
     ("open/ezdxf-mit/3_us_main.dxf", 10_053, 0),
@@ -136,6 +136,10 @@ fn numbers(kind: &EntityKind) -> Vec<f64> {
             rotation,
             ..
         } => vec![origin.x, origin.y, *sx, *sy, *rotation],
+        EntityKind::Point { pos, rotation } => vec![pos.x, pos.y, *rotation],
+        EntityKind::MultiLeader { parts, .. }
+        | EntityKind::MLine { parts, .. }
+        | EntityKind::Tolerance { parts, .. } => parts.iter().flat_map(numbers).collect(),
     }
 }
 
@@ -999,7 +1003,16 @@ fn blocks_inserts_and_symbolic_styles() {
     assert_eq!(line.lineweight, LineWeightSpec::ByBlock);
     assert_eq!(line.linetype, LineTypeSpec::ByBlock);
 
-    assert_eq!(d.entities.len(), 1);
+    // The INSERT of a block that is missing is skipped; the point is an entity of its own.
+    assert_eq!(d.entities.len(), 2);
+    let point = EntityKind::Point {
+        pos: Point::ZERO,
+        rotation: 0.0,
+    };
+    assert_eq!(
+        (d.entities[1].kind.clone(), d.entities[1].kind.type_name()),
+        (point, "POINT")
+    );
     let style = &d.entities[0].style;
     assert_eq!(style.layer, "WALL");
     assert_eq!(style.color, ColorSpec::Fixed(Rgba::rgb(255, 0, 0)));
@@ -1023,8 +1036,7 @@ fn blocks_inserts_and_symbolic_styles() {
         row_spacing: 20.0,
     };
     assert_eq!(d.entities[0].kind, expected);
-    let skipped = BTreeMap::from([("INSERT".into(), 1), ("POINT".into(), 1)]);
-    assert_eq!(d.skipped_types, skipped);
+    assert_eq!(d.skipped_types, BTreeMap::from([("INSERT".into(), 1)]));
 }
 
 #[test]

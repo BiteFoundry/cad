@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use acadrust::entities::RasterImage;
 use acadrust::objects::{ImageDefinition, ObjectType};
-use acadrust::plot_style::PlotStyleTable;
+use acadrust::plot_style::{PlotStyleEntry, PlotStyleTable};
 use acadrust::types::{Handle, Vector3};
 use acadrust::{CadDocument, DxfWriter, EntityType};
 use bitefoundry_runtime::PathScope;
@@ -75,6 +75,22 @@ fn pen(rgba: Rgba, aci: Option<u8>, lineweight_mm: f32) -> RawStyle {
 
 fn thick() -> RawStyle {
     pen(Rgba::BLACK, None, 1.0)
+}
+
+/// The bytes of a `.stb` file whose plot style `Heavy` plots as ACI 1 does in [`ctb_bytes`].
+fn stb_bytes() -> Vec<u8> {
+    let mut table = PlotStyleTable::identity("named.stb");
+    table.is_stb = true;
+    let half_mm = table.lineweights.iter().position(|w| *w == 0.5).unwrap();
+    let heavy = PlotStyleEntry {
+        name: "Heavy".into(),
+        color: Some([10, 20, 30]),
+        screening: 20,
+        lineweight: half_mm as u8 + 1,
+        ..PlotStyleEntry::default()
+    };
+    table.named_entries.insert("Heavy".into(), heavy);
+    table.to_bytes().unwrap()
 }
 
 /// The bytes of a `.ctb` file whose ACI 1 plots `(10, 20, 30)` screened to 20 % with a 0.50 mm pen.
@@ -778,10 +794,25 @@ fn serve_reads_xrefs_inside_its_root_and_takes_plot_styles_and_fonts() {
         json!({ "name": "sent.ctb", "plot_styles": names })
     );
     assert_eq!(server.get("/api/plot-style").json()["plot_styles"], names);
-    let named = server.send("POST", "/api/plot-style?name=named.stb", &[], &ctb_bytes());
-    assert_eq!(named.status, 400);
-    let message = "named STB plot styles are not supported yet; upload a .ctb table";
-    assert_eq!(named.json()["error"]["message"], message);
+    // A named table is taken as well; a file that is no table is refused, empty or not.
+    let named = server.send("POST", "/api/plot-style?name=named.stb", &[], &stb_bytes());
+    assert_eq!(named.status, 200, "{:?}", named.json());
+    let with_named = json!(["named.stb", "sent.ctb", "site.ctb"]);
+    assert_eq!(named.json()["plot_styles"], with_named);
+    for bytes in [&b"not a plot style table"[..], &[]] {
+        let broken = server.send("POST", "/api/plot-style?name=broken.stb", &[], bytes);
+        assert_eq!(broken.status, 400);
+        let message = broken.json()["error"]["message"].to_string();
+        assert!(message.contains("broken.stb"), "{message}");
+        assert_eq!(
+            server.get("/api/plot-style").json()["plot_styles"],
+            with_named
+        );
+    }
+    // The line has no plot style of its own for the named table to go by.
+    let unnamed = parse_cadv(&server.viewport("t1", "&plot_style=named.stb").body);
+    assert_eq!(unnamed.flags, CADV_FLAG_PLOT_STYLE);
+    assert_eq!(unnamed.styles[0].0, [255, 0, 0, 255]);
 
     // The XREF's line is of the color index 1, which the table screens.
     let as_drawn = parse_cadv(&server.viewport("t1", "").body);
@@ -829,7 +860,7 @@ fn serve_reads_xrefs_inside_its_root_and_takes_plot_styles_and_fonts() {
     assert_eq!(workspace["folder"]["files"], files);
     assert_eq!(
         workspace["plot_styles"],
-        json!(["sent.ctb", "site.ctb", "up.ctb"])
+        json!(["named.stb", "sent.ctb", "site.ctb", "up.ctb"])
     );
     assert_eq!(workspace["shx_fonts"], json!(["txt"]));
     let body = br#"{"file": "site/host.dxf"}"#;

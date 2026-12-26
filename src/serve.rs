@@ -51,7 +51,7 @@ use crate::markup::{
 };
 use crate::mcp::{self, AgentAction, Camera3d, LiveViewerBridge};
 use crate::model::{Drawing, Unit};
-use crate::plot_style::{PlotStyleSpec, load_ctb_bytes};
+use crate::plot_style::{PlotStyleSpec, load_plot_style_bytes};
 use crate::report::{ReportLang, ReportOptions};
 use crate::shx;
 use crate::spatial::{Aabb, Point};
@@ -118,7 +118,7 @@ pub async fn run_server(args: ServeArgs) -> Result<()> {
     run_server_plotting(args, None).await
 }
 
-/// [`run_server`] with the plot style of `--ctb`: `monochrome`, `grayscale`, or a `.ctb` table
+/// [`run_server`] with the plot style of `--ctb`: `monochrome`, `grayscale`, or a `.ctb` or `.stb` table
 /// under its file name. `/api/workspace` names it as `plot_style`, for the page to start with.
 pub async fn run_server_plotting(
     args: ServeArgs,
@@ -362,7 +362,8 @@ struct WorkspaceState {
     next_folder_seq: u64,
     tabs: Vec<Arc<TabEntry>>,
     folder: Option<Arc<FolderState>>,
-    /// The `.ctb` tables by file name: uploaded, or found beside a drawing or in a folder.
+    /// The `.ctb` and `.stb` tables by file name: uploaded, or found beside a drawing or in a
+    /// folder.
     plot_styles: HashMap<String, PlotStyleSpec>,
     /// What `--ctb` named.
     plot_style: Option<String>,
@@ -1836,7 +1837,7 @@ async fn get_plot_styles(State(ws): State<Arc<Workspace>>) -> Json<Value> {
     Json(json!({ "plot_styles": plot_style_names(&ws.read()) }))
 }
 
-/// Keep a `.ctb` table under its file name, which `plot_style` then names in `/api/viewport`
+/// Keep a `.ctb` or `.stb` table under its file name, which `plot_style` then names in `/api/viewport`
 /// and `/api/export`.
 async fn post_plot_style(
     State(ws): State<Arc<Workspace>>,
@@ -1845,7 +1846,7 @@ async fn post_plot_style(
 ) -> Api<Json<Value>> {
     let (name, bytes) = sent_file(name, request).await?;
     let name = sanitize_name(&name, "plot.ctb");
-    let table = load_ctb_bytes(&name, &bytes).map_err(bad_request)?;
+    let table = load_plot_style_bytes(&name, &bytes).map_err(bad_request)?;
     let mut state = ws.write();
     state.plot_styles.insert(name.clone(), table);
     Ok(Json(
